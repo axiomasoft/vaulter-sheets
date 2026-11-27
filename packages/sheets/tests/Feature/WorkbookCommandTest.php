@@ -632,7 +632,6 @@ it('expires a committed command and unpins its evidence blob', function (): void
 });
 
 it('reads array-formula spill values after an idempotent replay with a stale If-Match', function (): void {
-    config(['vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/dist/cli.js']]);
     $url = createWorkbookTestUrl($this);
     $head = $this->getJson($url)->assertOk();
     $tag = $head->headers->get('ETag');
