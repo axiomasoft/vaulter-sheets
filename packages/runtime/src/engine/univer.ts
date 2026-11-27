@@ -401,8 +401,12 @@ export class UniverWorkbookSession {
     readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback {
         const range = this.cell(sheetId, coord);
         const formula = range.getFormula();
-        const raw = range.getRawValue();
-        const type = range.getCellData()?.t;
+        const data = range.getCellData();
+        const type = data?.t;
+        // Spills are not stored on the anchor and getRawValue() stays empty; the calculated value is on the cell.
+        const direct = range.getRawValue();
+        const spill = direct == null ? data?.v : undefined;
+        const raw = direct ?? (typeof spill === 'number' || typeof spill === 'string' || typeof spill === 'boolean' ? spill : null);
         const isBool = type === CellValueType.BOOLEAN || typeof raw === 'boolean';
         const value = raw == null ? null : isBool ? Boolean(raw) : raw;
         return {

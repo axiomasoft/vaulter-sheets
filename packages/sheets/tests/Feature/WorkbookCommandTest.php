@@ -631,6 +631,28 @@ it('expires a committed command and unpins its evidence blob', function (): void
         ->and(app(BlobPins::class)->countByOwner()[RecoverWorkbookJobs::EVIDENCE_PIN_OWNER] ?? 0)->toBe(0);
 });
 
+it('reads array-formula spill values after an idempotent replay with a stale If-Match', function (): void {
+    config(['vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/dist/cli.js']]);
+    $url = createWorkbookTestUrl($this);
+    $head = $this->getJson($url)->assertOk();
+    $tag = $head->headers->get('ETag');
+    $body = workbookTestPlan($head->json('data.marker.generation'), 'sequence', [
+        'kind' => 'set_formula', 'sheet_id' => 'detail', 'row' => 10, 'column' => 1,
+        'expected' => null, 'formula' => '=SEQUENCE(3)',
+    ]);
+    $receipt = $this->postJson($url.'/commands', $body, ['If-Match' => $tag])->assertOk();
+    $this->postJson($url.'/commands', $body, ['If-Match' => $tag])->assertOk()
+        ->assertJsonPath('data.receipt_id', $receipt->json('data.receipt_id'))
+        ->assertJsonPath('data.state', 'committed');
+    $range = $this->getJson($url.'/ranges?sheet_id=detail&range=A10:A12')->assertOk();
+    expect($range->json('data.0.cells.0.formula'))->toBe('=SEQUENCE(3)')
+        ->and($range->json('data.0.cells.0.value'))->toBe(1)
+        ->and($range->json('data.0.cells.1.formula'))->toBeNull()
+        ->and($range->json('data.0.cells.1.value'))->toBe(2)
+        ->and($range->json('data.0.cells.2.formula'))->toBeNull()
+        ->and($range->json('data.0.cells.2.value'))->toBe(3);
+});
+
 it('bounds a command body and the range query, and answers a malformed range as the caller\'s error', function (): void {
     $url = createWorkbookTestUrl($this);
     $post = fn (string $body) => $this->call('POST', $url.'/commands', server: ['CONTENT_TYPE' => 'application/json'], content: $body);

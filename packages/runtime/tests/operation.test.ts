@@ -80,6 +80,10 @@ test('reads rich literal, formula error and spill fields from a sparse selector'
     assert.equal(cells.get('B1')?.literal, null);
     assert.equal(cells.get('C1')?.value, '#DIV/0!');
     assert.equal(cells.get('C1')?.calc_error, null);
+    assert.equal(cells.get('D1')?.value, 1);
+    assert.equal(cells.get('D2')?.value, 2);
+    assert.equal(cells.get('D3')?.value, 3);
+    assert.equal(cells.get('D3')?.formula, null);
     assert.equal(cells.get('D3')?.display_text, '3');
     assert.equal(cells.get('D3')?.calculated_position, 42);
 
