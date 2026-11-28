@@ -40,7 +40,7 @@ const PLUGINS = [
 
 const VALID_LOCALES = new Set<string>(Object.values(LocaleType));
 
-function replaceDeletedSheetRef(engine: FFormula, source: string, sheetName: string, bookId: string): string {
+function replaceDeletedSheetRef(engine: FFormula, source: string, book: FWorkbook, deletedSheetId: string): string {
     let changed = false;
     const parts = engine.sequenceNodesBuilder(source).map(node => {
         if (typeof node === 'string') return node;
@@ -50,7 +50,11 @@ function replaceDeletedSheetRef(engine: FFormula, source: string, sheetName: str
         }
         if (node.nodeType === sequenceNodeType.REFERENCE) {
             const ref = deserializeRangeWithSheet(node.token);
-            if (ref.sheetName === sheetName && (!ref.unitId || ref.unitId === bookId)) {
+            if (!ref.sheetName || (ref.unitId && ref.unitId !== book.getId())) return node.token;
+            // The calculation engine prefers an exact sheet name, then the first case-insensitive match.
+            const sheet = book.getSheetByName(ref.sheetName)
+                ?? book.getSheets().find(sheet => sheet.getSheetName().toLocaleLowerCase() === ref.sheetName.toLocaleLowerCase());
+            if (sheet?.getSheetId() === deletedSheetId) {
                 changed = true;
                 return '#REF!';
             }
@@ -275,12 +279,12 @@ export class UniverWorkbookSession {
         if (this.#book.getSheets().length <= 1) {
             throw new WireError('precondition_failed', 'cannot delete the last remaining sheet', {sheet_id: sheetId});
         }
-        this.detachDefinedNames(sheetId, sheet.getSheetName());
+        this.detachDefinedNames(sheetId);
         this.#book.deleteSheet(sheet);
     }
 
     /** `=`-formulas in defined names survive Univer's own delete. Point them at #REF!. */
-    private detachDefinedNames(sheetId: string, sheetName: string): void {
+    private detachDefinedNames(sheetId: string): void {
         const names = this.#univer.__getInjector().get(IDefinedNamesService);
         const map = names.getDefinedNameMap(this.#book.getId());
         if (!map) return;
@@ -290,12 +294,12 @@ export class UniverWorkbookSession {
                 names.removeDefinedName(unitId, item.id);
                 continue;
             }
-            const next = replaceDeletedSheetRef(this.#formula, item.formulaOrRefString, sheetName, unitId);
+            const next = replaceDeletedSheetRef(this.#formula, item.formulaOrRefString, this.#book, sheetId);
             if (next === item.formulaOrRefString) continue;
             names.registerDefinedName(unitId, {
                 ...item,
                 formulaOrRefString: next,
-                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: replaceDeletedSheetRef(this.#formula, item.formulaOrRefStringWithPrefix, sheetName, unitId)}),
+                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: replaceDeletedSheetRef(this.#formula, item.formulaOrRefStringWithPrefix, this.#book, sheetId)}),
             });
         }
     }

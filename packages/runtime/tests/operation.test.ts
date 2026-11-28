@@ -17,7 +17,7 @@ function request(name: string): JsonObject {
 for (const [pattern, display] of [['yyyy-mm-dd', '2025-01-02'], [';;;', '']] as const) {
     test(`formats a date serial with the column number format ${pattern}`, () => {
         const input = request('apply');
-        const native = input.workbook.native as JsonObject;
+        const native = (input.workbook as JsonObject).native as JsonObject;
         const styles = (native.styles ?? {}) as JsonObject;
         styles.colDate = {n: {pattern}};
         native.styles = styles;
@@ -286,7 +286,7 @@ test('a defined name that points at a deleted sheet becomes #REF!', async () => 
     assert.ok(definedNames);
     const namesIn: Record<string, JsonObject> = {};
     for (const [name, expression] of Object.entries({
-        Prices: '=SUM(Detail!$C$2:$C$3)',
+        Prices: '=SUM(detail!$C$2:$C$3)',
         Caption: '="Detail!A1"',
         Mixed: '=IF(TRUE, "quoted ""Detail!A1""", SUM(Detail!A1,Summary!B2))',
         Foreign: "='[other]Detail'!A1",
