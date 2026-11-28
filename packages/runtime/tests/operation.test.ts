@@ -17,7 +17,7 @@ function request(name: string): JsonObject {
 for (const [pattern, display] of [['yyyy-mm-dd', '2025-01-02'], [';;;', '']] as const) {
     test(`formats a date serial with the column number format ${pattern}`, () => {
         const input = request('apply');
-        const native = input.workbook.native as JsonObject;
+        const native = (input.workbook as JsonObject).native as JsonObject;
         const styles = (native.styles ?? {}) as JsonObject;
         styles.colDate = {n: {pattern}};
         native.styles = styles;
