@@ -168,6 +168,48 @@ it('discards indexed cells if the head moves during the projection query', funct
         ->and($result['ranges'][0]->cells[0]->calculated_position)->toBe($after->stateVersion);
 });
 
+it('shares the retry budget between projection and runtime reads', function (): void {
+    $before = $this->documents->content($this->node);
+    expect(app(PublishCellProjection::class)->publish($this->node, $before->epoch, $before->stateVersion))->toBeTrue();
+    $schema = app(SchemaHelpers::class);
+    $db = $schema->dbConnection();
+    $owner = app(WorkbookOperations::class);
+    $moving = false;
+    $db->listen(function (QueryExecuted $query) use ($schema, $owner, $before, &$moving): void {
+        if (!$moving && str_contains($query->sql, $schema->table('sheets_projection_cells'))) {
+            $moving = true;
+            moveRangeTestHead($owner, $this->context, $before, 5, 6);
+        }
+    });
+
+    $runtime = app(WorkbookRuntime::class);
+    $reads = [];
+    $mock = Mockery::mock(WorkbookRuntime::class);
+    $mock->shouldReceive('exchange')->andReturnUsing(function (stdClass $request) use ($runtime, $owner, &$reads): stdClass {
+        $response = $runtime->exchange($request);
+        $reads[] = $request->base->position;
+        if (count($reads) === 1) {
+            $state = $this->documents->content($this->node);
+            moveRangeTestHead($owner, $this->context, $state, 6, 7);
+        }
+
+        return $response;
+    });
+    app()->instance(WorkbookRuntime::class, $mock);
+    $reader = app(WorkbookRangeReader::class);
+
+    expect(fn () => $reader->readMarkedRange($this->context, $this->node, 'detail', 'C3', 1))
+        ->toThrow(fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('contention')->and($problem->status)->toBe(503));
+    expect($reads)->toBe([$before->stateVersion + 1]);
+
+    $current = $this->documents->content($this->node);
+    $result = $reader->readMarkedRange($this->context, $this->node, 'detail', 'C3', 1);
+    expect($reads)->toBe([$before->stateVersion + 1, $before->stateVersion + 2])
+        ->and($result['marker'])->toEqual(new WorkbookMarker($current->epoch, $current->stateVersion, $current->content->contentHash()))
+        ->and($result['ranges'][0]->cells[0]->value)->toBe(7)
+        ->and($result['ranges'][0]->cells[0]->calculated_position)->toBe($current->stateVersion);
+});
+
 it('retries on a restore during runtime read and returns the restored marker and cells', function (): void {
     $initial = $this->documents->content($this->node);
     moveRangeTestHead(app(WorkbookOperations::class), $this->context, $initial, 5, 9);

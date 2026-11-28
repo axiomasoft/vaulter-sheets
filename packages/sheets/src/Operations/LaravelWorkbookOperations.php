@@ -51,7 +51,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
      */
     public function catalog(DriveContext $context, string $node): array
     {
-        $catalog = $this->projected($context, $node, function (array $head) use ($context, $node): ?array {
+        ['result' => $catalog] = $this->projected($context, $node, function (array $head) use ($context, $node): ?array {
             $snapshot = $this->projections->snapshot($head['id']);
 
             return $snapshot === null ? null : $this->catalogData($context, $node, $head['marker'], $snapshot, true, $head['protocol']);
@@ -112,7 +112,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
         if ($sheet === '' || strlen($sheet) > 255 || $bounds === null || $maxCells < 1 || $maxCells > 10_000) {
             throw new WorkbookProblem('invalid_command', 422);
         }
-        $indexed = $this->projected($context, $node, fn (array $head): array => [
+        ['result' => $indexed, 'headChanged' => $headChanged] = $this->projected($context, $node, fn (array $head): array => [
             'marker' => $head['marker'],
             'ranges' => $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells),
         ]);
@@ -126,7 +126,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
             throw new WorkbookProblem('limit_exceeded', 413);
         }
 
-        for ($attempt = 0; $attempt < 2; $attempt++) {
+        for ($attempt = $headChanged ? 1 : 0; $attempt < 2; $attempt++) {
             try {
                 $state = $this->loadWorkbook($context, $node);
             } catch (NodeNotFoundException|NotADocumentException|PermissionDeniedException|ProfileRestrictionException) {
@@ -188,7 +188,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
      */
     public function readTable(DriveContext $context, string $node, string $table, ?array $columns = null, ?array $rowIds = null): array
     {
-        $indexed = $this->projected($context, $node, function (array $head) use ($table, $columns, $rowIds): array {
+        ['result' => $indexed] = $this->projected($context, $node, function (array $head) use ($table, $columns, $rowIds): array {
             $binding = $this->projections->binding($head['id'], $table);
             $sheet = is_string($binding->sheet_id ?? null) ? $binding->sheet_id : '';
             [$rows, $selectedColumns, $ranges] = self::tableRanges($binding, $columns, $rowIds);
@@ -433,15 +433,15 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
     /**
      * @template T
      *
-     * @param  Closure(ProjectionHead): T $read
-     * @return T|null
+     * @param  Closure(ProjectionHead): T               $read
+     * @return array{result: T|null, headChanged: bool}
      */
-    private function projected(DriveContext $context, string $node, Closure $read): mixed
+    private function projected(DriveContext $context, string $node, Closure $read): array
     {
         $document = $this->authorizeDelivery($context, $node);
         $head = $this->projections->ready($document->documentId);
         if ($head === null) {
-            return null;
+            return ['result' => null, 'headChanged' => false];
         }
         $failure = null;
         try {
@@ -452,13 +452,13 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
         $current = $this->authorizeDelivery($context, $node);
         // GC can remove the old build during a multi-query read. Validate the same head again before delivery.
         if ($current->documentId !== $document->documentId || ($this->projections->ready($current->documentId)['id'] ?? null) !== $head['id']) {
-            return null;
+            return ['result' => null, 'headChanged' => true];
         }
         if ($failure !== null) {
             throw $failure;
         }
 
-        return $result;
+        return ['result' => $result, 'headChanged' => false];
     }
 
     private function authorizeDelivery(DriveContext $context, string $node): DocumentMetadata
