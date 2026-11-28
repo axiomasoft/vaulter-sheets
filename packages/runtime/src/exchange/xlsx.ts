@@ -1048,8 +1048,8 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         const pendingHyperlinks: {ref: string; rId?: string; location?: string; tooltip?: string}[] = [];
         let sheetProtection: JsonObject | null = null;
         const tablePartRIds: string[] = [];
-        const sheetSlash = sheetPath.lastIndexOf('/');
-        const sheetRelsPath = `${sheetPath.slice(0, sheetSlash)}/_rels/${sheetPath.slice(sheetSlash + 1)}.rels`;
+        const sheetDir = sheetPath.slice(0, sheetPath.lastIndexOf('/') + 1);
+        const sheetRelsPath = `${sheetDir}_rels/${sheetPath.slice(sheetDir.length)}.rels`;
         const sheetRelsXml = archive.xmlTexts.get(sheetRelsPath);
         if (sheetRelsXml) knownEntries.add(sheetRelsPath);
         const sheetRels = sheetRelsXml ? parseRelsXml(sheetRelsXml) : new Map();
@@ -1701,11 +1701,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         for (const rId of tablePartRIds) {
             const rel = sheetRels.get(rId);
             if (!rel) continue;
-            const tablePath = rel.target.startsWith('../')
-                ? `xl/${rel.target.slice(3)}`
-                : rel.target.startsWith('/')
-                    ? rel.target.slice(1)
-                    : `xl/worksheets/${rel.target}`;
+            const tablePath = normalizeZipPath(sheetDir, rel.target);
             const tableXml = archive.xmlTexts.get(tablePath);
             if (!tableXml) continue;
             knownEntries.add(tablePath);
