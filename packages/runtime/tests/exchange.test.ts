@@ -307,6 +307,25 @@ test('round-trips worksheet hyperlinks and preserves SHEET_HYPER_LINK_PLUGIN wit
     assert.equal((customRanges[0].properties as JsonObject).url, 'https://example.com/');
 });
 
+test('reads worksheet relationships from the real sheet part, not sheet1 by index', async () => {
+    const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"' +
+        ` xmlns:r="${rels}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Example</t></is></c></row></sheetData>` +
+        '<hyperlinks><hyperlink ref="A1" r:id="rId1" tooltip="Visit"/></hyperlinks></worksheet>';
+    const input = makeMinimalXlsx({
+        'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            `<Relationship Id="rId1" Type="${rels}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+        'xl/worksheets/sheet2.xml': sheet,
+        'xl/worksheets/_rels/sheet2.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            `<Relationship Id="rId1" Type="${rels}/hyperlink" Target="https://example.com/sheet2" TargetMode="External"/></Relationships>`,
+    }, sheet);
+    const {workbook, report} = await importXlsx(input, {strict_profile: true});
+    assert.equal(report.losses.some(loss => loss.property === 'hyperlink'), false);
+    const cells = (workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>;
+    const customRanges = ((cells['0']['0'].p as JsonObject).body as JsonObject).customRanges as JsonObject[];
+    assert.equal((customRanges[0].properties as JsonObject).url, 'https://example.com/sheet2');
+});
+
 test('keeps elapsed and time-only values separate from calendar dates in the 1904 system', async () => {
     const input = makeMinimalXlsx({
         'xl/styles.xml': '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +

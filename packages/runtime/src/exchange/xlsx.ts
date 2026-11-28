@@ -1048,8 +1048,8 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         const pendingHyperlinks: {ref: string; rId?: string; location?: string; tooltip?: string}[] = [];
         let sheetProtection: JsonObject | null = null;
         const tablePartRIds: string[] = [];
-        const sheetBasename = `sheet${sheetOrder.length + 1}.xml`;
-        const sheetRelsPath = `xl/worksheets/_rels/${sheetBasename}.rels`;
+        const sheetSlash = sheetPath.lastIndexOf('/');
+        const sheetRelsPath = `${sheetPath.slice(0, sheetSlash)}/_rels/${sheetPath.slice(sheetSlash + 1)}.rels`;
         const sheetRelsXml = archive.xmlTexts.get(sheetRelsPath);
         if (sheetRelsXml) knownEntries.add(sheetRelsPath);
         const sheetRels = sheetRelsXml ? parseRelsXml(sheetRelsXml) : new Map();
