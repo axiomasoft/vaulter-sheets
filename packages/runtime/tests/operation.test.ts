@@ -252,22 +252,24 @@ test('save() sorts native.resources by name then id', () => {
 
 test('a defined name that points at a deleted sheet becomes #REF!', async () => {
     const input = request('apply');
-    const native = input.workbook.native as JsonObject;
-    const resources = native.resources as JsonObject[];
-    const definedNames = resources.find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
+    const workbook = input.workbook as JsonObject;
+    const native = workbook.native as JsonObject;
+    const definedNames = (native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
     assert.ok(definedNames);
-    definedNames.data = JSON.stringify({
-        Prices: {
-            id: 'Prices',
-            name: 'Prices',
-            formulaOrRefString: '=SUM(Detail!$C$2:$C$3)',
-            localSheetId: 'AllDefaultWorkbook',
-        },
-    });
+    const namesIn: Record<string, JsonObject> = {};
+    for (const [name, expression] of Object.entries({
+        Prices: '=SUM(Detail!$C$2:$C$3)',
+        Caption: '="Detail!A1"',
+        Mixed: '=IF(TRUE, "quoted ""Detail!A1""", SUM(Detail!A1,Summary!B2))',
+        Foreign: "='[other]Detail'!A1",
+    })) {
+        namesIn[name] = {id: name, name, formulaOrRefString: expression, localSheetId: 'AllDefaultWorkbook'};
+    }
+    definedNames.data = JSON.stringify(namesIn);
     const summary = (native.sheets as JsonObject).summary as JsonObject;
     const cellData = summary.cellData as JsonObject;
     (cellData['1'] as JsonObject)['2'] = {f: '=SUM(Prices)', t: 2};
-    input.workbook.tables = [];
+    workbook.tables = [];
     (input.base as JsonObject).sha256 = sha256Canonical(input.workbook);
     input.commands = [{kind: 'delete_sheet', sheet_id: 'detail'}];
 
@@ -275,8 +277,11 @@ test('a defined name that points at a deleted sheet becomes #REF!', async () => 
     assert.equal(res.ok, true, JSON.stringify(res));
     if (!res.ok || res.operation !== 'apply') return;
     const saved = (res.workbook.native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
-    const names = JSON.parse(String(saved?.data ?? '{}')) as {Prices?: {formulaOrRefString?: string}};
+    const names = JSON.parse(String(saved?.data ?? '{}')) as Record<string, {formulaOrRefString: string}>;
     assert.equal(names.Prices?.formulaOrRefString, '=SUM(#REF!)');
+    assert.equal(names.Caption?.formulaOrRefString, '="Detail!A1"');
+    assert.equal(names.Mixed?.formulaOrRefString, '=IF(TRUE, "quoted ""Detail!A1""", SUM(#REF!,Summary!B2))');
+    assert.equal(names.Foreign?.formulaOrRefString, "='[other]Detail'!A1");
     const summaryOut = (res.workbook.native.sheets as JsonObject).summary as JsonObject;
     const total = ((summaryOut.cellData as JsonObject)['1'] as JsonObject)['2'] as JsonObject;
     assert.equal(total.v, '#REF!', JSON.stringify(total));

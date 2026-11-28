@@ -8,7 +8,7 @@
 import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
-import {ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
+import {deserializeRangeWithSheet, ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, sequenceNodeType, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
 import type {FFormula} from '@univerjs/engine-formula/facade';
 import {UniverRenderEnginePlugin} from '@univerjs/engine-render';
 import {UniverSheetsPlugin} from '@univerjs/sheets';
@@ -39,13 +39,25 @@ const PLUGINS = [
 ] as const;
 
 const VALID_LOCALES = new Set<string>(Object.values(LocaleType));
-const SHEET_CELL_REF = String.raw`\$?[A-Za-z]+\$?\d+(?::\$?[A-Za-z]+\$?\d+)?`;
 
-function replaceDeletedSheetRef(formula: string, sheetName: string): string {
-    const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const quoted = escape(sheetName.replaceAll("'", "''"));
-    const withoutQuoted = formula.replace(new RegExp(`'${quoted}'!${SHEET_CELL_REF}`, 'g'), '#REF!');
-    return withoutQuoted.replace(new RegExp(`(^|[^\\p{L}\\p{N}_.'])${escape(sheetName)}!${SHEET_CELL_REF}`, 'gu'), '$1#REF!');
+function replaceDeletedSheetRef(engine: FFormula, source: string, sheetName: string, bookId: string): string {
+    let changed = false;
+    const parts = engine.sequenceNodesBuilder(source).map(node => {
+        if (typeof node === 'string') return node;
+        if (node.nodeType === sequenceNodeType.STRING) {
+            // Univer decodes doubled quotes when tokenizing a string literal.
+            return '"' + node.token.slice(1, -1).replaceAll('"', '""') + '"';
+        }
+        if (node.nodeType === sequenceNodeType.REFERENCE) {
+            const ref = deserializeRangeWithSheet(node.token);
+            if (ref.sheetName === sheetName && (!ref.unitId || ref.unitId === bookId)) {
+                changed = true;
+                return '#REF!';
+            }
+        }
+        return node.token;
+    });
+    return changed ? (source.startsWith('=') ? '=' : '') + parts.join('') : source;
 }
 
 const BORDER_STYLE_MAP: Record<BorderStyleName, BorderStyleTypes> = {
@@ -266,12 +278,12 @@ export class UniverWorkbookSession {
                 names.removeDefinedName(unitId, item.id);
                 continue;
             }
-            const next = replaceDeletedSheetRef(item.formulaOrRefString, sheetName);
+            const next = replaceDeletedSheetRef(this.#formula, item.formulaOrRefString, sheetName, unitId);
             if (next === item.formulaOrRefString) continue;
             names.registerDefinedName(unitId, {
                 ...item,
                 formulaOrRefString: next,
-                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: next}),
+                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: replaceDeletedSheetRef(this.#formula, item.formulaOrRefStringWithPrefix, sheetName, unitId)}),
             });
         }
     }
