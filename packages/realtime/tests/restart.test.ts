@@ -12,7 +12,7 @@ import {SetCellEditVisibleOperation} from '@univerjs/sheets-ui';
 import {WebSocket, WebSocketServer} from 'ws';
 import {replay} from '../src/replay.ts';
 import {connectNativeWorkbook, shiftDraftRow} from '../src/native-adapter.ts';
-import {WEBSOCKET_SUBPROTOCOL, type ClientMessage, type WorkbookRoomState} from '../src/protocol.ts';
+import {WEBSOCKET_SUBPROTOCOL, type ClientMessage, type WorkbookDeltaUpdate, type WorkbookRoomState} from '../src/protocol.ts';
 import {createRealtimeServer, proxyList} from '../src/server.ts';
 
 const {workbook} = JSON.parse(readFileSync(new URL('../../runtime/tests/fixtures/apply-request.json', import.meta.url), 'utf8'));
@@ -184,6 +184,16 @@ async function nativeRoom(t: TestContext) {
             if (draftOpen) this.edit(editLocation.row, value);
         },
         draftOpen: () => draftOpen,
+        location: () => [editLocation.row, editLocation.column],
+        async delta(commands: WorkbookDeltaUpdate['commands']) {
+            const from = state.seq;
+            state = {...state, seq: from + 1, etag: `"9.2.${10 + from}"`};
+            socket.send(JSON.stringify({type: 'state', delta: {
+                generation: state.generation, from_seq: from, seq: state.seq, etag: state.etag,
+                marker, insertions: [], updates: [{seq: state.seq, update_id: 'structural', commands, delta: {}}],
+            }}));
+            await waitFor(() => binding.client.state?.seq === state.seq);
+        },
         async advance(seq: number, insertions: WorkbookRoomState['insertions'], reconnect = false) {
             const previous = replacements;
             state = {...state, seq, insertions, etag: `"9.2.${9 + seq}"`, workbook: shifted};
@@ -214,6 +224,20 @@ test('rejects a positional edit based on an optimistic insertion, then writes ag
     await waitFor(() => room.messages.length === 2);
     assert.equal(room.messages[1].if_match, room.client.state?.etag);
     assert.deepEqual(room.messages[1].intent.commands, [edit]);
+});
+
+test('moves a live draft across ordered axis edits and cancels it when its cell disappears', async t => {
+    const room = await nativeRoom(t);
+    room.openDraft(2);
+    await room.delta([
+        {kind: 'delete_row', sheet_id: 'detail', row: 1, count: 1},
+        {kind: 'insert_column_before', sheet_id: 'detail', column: 2, count: 2},
+        {kind: 'delete_column', sheet_id: 'summary', column: 1, count: 3},
+    ]);
+    assert.deepEqual(room.location(), [1, 4]);
+    await room.delta([{kind: 'delete_column', sheet_id: 'detail', column: 5, count: 2}]);
+    assert.equal(room.draftOpen(), false);
+    assert.equal(room.conflicts(), 1);
 });
 
 test('discards a retained editor draft when a reconnect cannot recover row history', {timeout: 5000}, async t => {
