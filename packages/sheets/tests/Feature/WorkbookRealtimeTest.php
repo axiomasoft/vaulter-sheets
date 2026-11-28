@@ -109,3 +109,56 @@ it('checks current rights for every room token and refuses writes using a reader
     $this->postJson($url.'/realtime/session')->assertNotFound();
     expect(DB::table('v_collaboration_updates')->count())->toBe(0);
 });
+
+it('rebases a journal cell through an ordered row and column history', function (bool $legacy): void {
+    $this->artisan('migrate:fresh')->assertSuccessful();
+    $this->actingAs($this->user);
+    $drive = Vaulter::drive(DriveTestHelpers::host())->model()->getKey();
+    $fixture = json_decode(file_get_contents(dirname(__DIR__, 3).'/runtime/tests/fixtures/apply-request.json'), true, flags: JSON_THROW_ON_ERROR);
+    $fixture['workbook']['profile'] = WorkbookCodec::profile();
+    $fixture['workbook']['tables'] = [];
+    $node = $this->postJson(V1::url('drives/'.$drive.'/documents'), [
+        'name' => 'Structural history', 'type' => 'vaulter/spreadsheet', 'content' => $fixture['workbook'],
+    ])->assertCreated()->json('data.id');
+    $url = '/api/vaulter-sheets/v1/workbooks/'.$node;
+    $etag = $this->getJson($url)->assertOk()->headers->get('ETag');
+    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['If-Match' => $etag])->assertOk();
+    $session = $this->postJson($url.'/realtime/session')->assertOk()->json('data');
+    $headers = ['X-Vaulter-Sheets-Owner' => RealtimeTestCase::OWNER_KEY, 'Authorization' => 'Bearer '.$session['token']];
+    $port = '/api/vaulter-sheets/v1/realtime/owner/';
+    $owner = ['room' => $session['options']['room'], 'owner_id' => (string) Str::uuid()];
+    $load = $this->postJson($port.'acquire', $owner, $headers)->assertOk()->json();
+    $append = fn (string $id, int $seq, string $policy, array $commands) => $this->postJson($port.'append', $owner + [
+        'owner_fence' => $load['owner_fence'], 'base_seq' => $seq, 'if_match' => $load['etag'],
+        'intent' => ['command_id' => $id, 'expected_generation' => $session['generation'], 'policy' => $policy, 'commands' => $commands],
+    ], $headers);
+    $insert = ['kind' => 'insert_row_before', 'sheet_id' => 'summary', 'row' => 7, 'count' => 2];
+    $changes = [
+        $insert,
+        ['kind' => 'delete_row', 'sheet_id' => 'summary', 'row' => 6, 'count' => 3],
+        ['kind' => 'insert_column_before', 'sheet_id' => 'summary', 'column' => 7, 'count' => 4],
+        ['kind' => 'delete_column', 'sheet_id' => 'summary', 'column' => 5, 'count' => 1],
+    ];
+    $receipt = $append('axes', 0, 'exact_base', $changes)->assertOk()->json();
+    expect($receipt['insertions'])->toEqual([$insert]);
+    if ($legacy) {
+        unset($receipt['axis_changes'], $receipt['update']);
+        DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($receipt, JSON_THROW_ON_ERROR)]);
+    }
+
+    $point = ['kind' => 'set_number', 'sheet_id' => 'summary', 'row' => 8, 'column' => 8, 'expected' => null, 'value' => 42];
+    $append('point', 1, 'rebase_cells', [$point])->assertOk()
+        ->assertJsonPath('update.commands.0.row', 7)->assertJsonPath('update.commands.0.column', 11);
+    $append('split', 2, 'rebase_cells', [[
+        'kind' => 'set_values', 'sheet_id' => 'summary', 'row' => 10, 'column' => 6,
+        'expected' => [[null, null]], 'values' => [[['number' => 2], ['number' => 3]]],
+    ]])->assertConflict()->assertJsonPath('detail.reason', 'split_range');
+    $point['column'] = 5;
+    $append('deleted', 2, 'rebase_cells', [$point])->assertConflict()->assertJsonPath('code', 'version_conflict');
+
+    if ($legacy) {
+        DB::table('v_collaboration_updates')->where('seq', 1)->delete();
+        $point['column'] = 9;
+        $append('compacted', 2, 'rebase_cells', [$point])->assertConflict()->assertJsonPath('code', 'version_conflict');
+    }
+})->with([false, true]);

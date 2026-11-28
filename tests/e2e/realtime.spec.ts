@@ -158,3 +158,43 @@ for (const order of ['insert-first', 'price-first']) {
         await Promise.all([a.close(), b.close(), c.close()]);
     });
 }
+
+test('the mounted sheet restores a previously patched cell during a structural snapshot', async ({page}) => {
+    const {workbook: book} = JSON.parse(readFileSync(new URL('../../packages/runtime/tests/fixtures/apply-request.json', import.meta.url), 'utf8'));
+    book.native.sheetOrder = ['detail'];
+    book.native.sheets = {detail: book.native.sheets.detail};
+    const sheet = book.native.sheets.detail;
+    sheet.cellData = {0: {0: {t: 2, v: 1}}, 1: {0: {t: 2, v: 1}}};
+    book.native.resources = [];
+    book.tables = [];
+    const marker = {generation: 1, position: 1, sha256: 'a'.repeat(64)};
+    let send!: (message: object) => void;
+    await page.routeWebSocket('**/v1/rooms/render', route => {
+        send = message => route.send(JSON.stringify(message));
+        route.onMessage(message => {
+            if (JSON.parse(String(message)).type === 'open') {
+                send({type: 'state', state: {generation: 1, seq: 0, etag: 'v0', marker, workbook: book, insertions: []}});
+            }
+        });
+    });
+    await page.goto('/realtime.html');
+    await page.evaluate(book => window.mountRoomView(book), book);
+    await expect(page.locator('[data-renders]')).toBeVisible();
+    const update = (seq: number, payload: object) => send({type: 'state', delta: {
+        generation: 1, seq, from_seq: seq - 1, etag: 'v' + seq, marker, insertions: [],
+        updates: [{seq, update_id: String(seq), ...payload}],
+    }});
+    update(1, {commands: [], delta: {sheets: {detail: {cells: {0: {0: {t: 2, v: 2}}}}}}});
+    await expect.poll(() => page.evaluate(() => window.renderedA1())).toBe(2);
+
+    delete sheet.cellData[1];
+    sheet.rowCount--;
+    update(2, {commands: [{kind: 'delete_row', sheet_id: 'detail', row: 1, count: 1}], workbook: book});
+    await expect.poll(() => page.evaluate(() => window.renderedA1())).toBe(1);
+
+    expect(await page.evaluate(() => window.editA1())).toBe(true);
+    sheet.rowData = {0: {h: 42}};
+    update(3, {commands: [], workbook: book});
+    await expect(page.locator('[data-renders]')).toHaveAttribute('data-conflict', 'draft_conflict');
+    await expect(page.locator('[data-renders]')).toHaveAttribute('data-renders', '3');
+});

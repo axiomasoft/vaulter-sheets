@@ -31,6 +31,7 @@ use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Support\StrongEtag;
 use Vaulter\Sheets\Support\WorkbookClock;
+use Vaulter\Support\Identity;
 
 /** Owner port for a typed Sheets intent, shared by browser writes and in-process callers. */
 #[Spi(SpiKind::Call)]
@@ -126,9 +127,10 @@ final readonly class AppendWorkbookMutation
             'v' => 1, 'update_id' => $id, 'seq' => $seq, 'commands' => $effective->commands, 'delta' => $delta,
         ]);
         $update = new UpdateEnvelope($command->generation, $id, $payload, hash('sha256', $payload));
+        $axisChanges = self::axisChanges($effective->commands);
         $insertions = array_values(array_filter($effective->commands, static fn (stdClass $item): bool => $item->kind === 'insert_row_before'));
 
-        $result = $this->database->transaction(function (Connection $db) use ($context, $node, $owner, $fence, $base, $command, $call, $id, $receiptId, $marker, $runtime, $native, $projection, $checkpoint, $update, $insertions): array {
+        $result = $this->database->transaction(function (Connection $db) use ($context, $node, $owner, $fence, $base, $command, $call, $id, $receiptId, $marker, $runtime, $native, $projection, $checkpoint, $update, $insertions, $axisChanges): array {
             $document = $this->lockWritable($context, $node, $call);
             $this->assertGeneration($document, $command);
             $head = $this->journal->assertOwner($document, $owner, $fence);
@@ -149,6 +151,7 @@ final readonly class AppendWorkbookMutation
             $evidence = [
                 'state' => 'committed', 'command_id' => $command->id, 'receipt_id' => $receiptId,
                 'marker' => $next, 'etag' => $next->etag($node), 'seq' => $seq, 'insertions' => $insertions,
+                'axis_changes' => $axisChanges,
                 'structural_sheets' => array_values(array_unique(array_map(static fn (stdClass $item): mixed => $item->sheet_id, $insertions), SORT_REGULAR)),
                 'changed_ranges' => $runtime->changed_ranges ?? [], 'checks' => $runtime->checks ?? new stdClass,
             ];
@@ -215,8 +218,12 @@ final readonly class AppendWorkbookMutation
             if ((string) ($cursor + 1) !== self::string($row->committed_position ?? null) || !$evidence instanceof stdClass || !is_array($evidence->insertions ?? null)) {
                 throw new WorkbookProblem('version_conflict', 409);
             }
-            foreach ($evidence->insertions as $insertion) {
-                $this->shiftRows($items, $insertion);
+            $changes = $evidence->axis_changes ?? $this->legacyAxisChanges($db, $document, $row);
+            if (!is_array($changes)) {
+                throw new WorkbookProblem('version_conflict', 409);
+            }
+            foreach ($changes as $change) {
+                $this->shiftAxis($items, $change);
             }
             $cursor++;
         }
@@ -227,24 +234,90 @@ final readonly class AppendWorkbookMutation
         return new WorkbookCommand($command->id, $command->policy, $command->generation, $marker->etag($document->nodeId), $items);
     }
 
-    /** @param list<stdClass> $items */
-    private function shiftRows(array $items, mixed $insertion): void
+    /** @param array<mixed> $commands
+     * @return list<stdClass>
+     */
+    private static function axisChanges(array $commands): array
     {
-        if (!$insertion instanceof stdClass || !is_int($insertion->row ?? null) || !is_int($insertion->count ?? null)) {
+        return array_values(array_filter($commands, static fn (mixed $command): bool => $command instanceof stdClass
+            && in_array($command->kind ?? null, ['insert_row_before', 'delete_row', 'insert_column_before', 'delete_column'], true)));
+    }
+
+    /** Older receipts contain only insertions. Recover command order from the matching journal entry.
+     * @return list<stdClass>
+     */
+    private function legacyAxisChanges(Connection $db, LockedDocumentState $document, stdClass $row): array
+    {
+        $entry = $db->table($this->schema->table('collaboration_updates'))->where('document_id', Identity::key($document->documentId))
+            ->where('generation', $document->generation)->where('update_id', $row->id)->first();
+        $bytes = $entry->payload ?? null;
+        if (is_resource($bytes)) {
+            $bytes = stream_get_contents($bytes);
+        }
+        if (is_string($bytes) && !in_array($entry->payload_raw ?? false, [true, 1, '1', 't'], true)) {
+            $bytes = base64_decode($bytes, true);
+        }
+        if (!is_string($bytes) || hash('sha256', $bytes) !== ($entry->sha256 ?? null)) {
             throw new WorkbookProblem('version_conflict', 409);
         }
+        $payload = StrictJson::decode($bytes);
+        if (!$payload instanceof stdClass || ($payload->update_id ?? null) !== $row->id || !is_array($payload->commands ?? null)) {
+            throw new WorkbookProblem('version_conflict', 409);
+        }
+
+        return self::axisChanges($payload->commands);
+    }
+
+    /** @param list<stdClass> $items */
+    private function shiftAxis(array $items, mixed $change): void
+    {
+        $kind = $change instanceof stdClass ? ($change->kind ?? null) : null;
+        $axis = match ($kind) {
+            'insert_row_before', 'delete_row' => 'row',
+            'insert_column_before', 'delete_column' => 'column',
+            default => throw new WorkbookProblem('version_conflict', 409),
+        };
+        $at = $change->{$axis} ?? null;
+        $count = $change->count ?? null;
+        if (!is_int($at) || $at < 1 || !is_int($count) || $count < 1 || !is_string($change->sheet_id ?? null)) {
+            throw new WorkbookProblem('version_conflict', 409);
+        }
+        $delete = $kind === 'delete_row' || $kind === 'delete_column';
         foreach ($items as $item) {
-            // Without parsing explicit cross-sheet references, a stale formula cannot be moved safely.
-            if (($item->kind ?? null) === 'set_formula') {
+            // A formula can reference the affected sheet even when the destination is elsewhere.
+            if ($item->kind === 'set_formula') {
                 throw new WorkbookProblem('version_conflict', 409, ['reason' => 'formula_rebase']);
             }
-            if ($item->sheet_id !== $insertion->sheet_id || !is_int($item->row ?? null)) {
+            if ($item->sheet_id !== $change->sheet_id) {
                 continue;
             }
-            if ($item->row >= $insertion->row) {
-                $item->row += $insertion->count;
-            } elseif (is_array($item->values ?? null) && $item->row + count($item->values) > $insertion->row) {
+            if ($item->kind === 'set_freeze') {
+                if ($item->{$axis.'_count'} >= $at) {
+                    throw new WorkbookProblem('version_conflict', 409);
+                }
+
+                continue;
+            }
+            $range = in_array($item->kind, ['set_format', 'merge_cells', 'unmerge_cells'], true);
+            $startKey = $range ? 'start_'.$axis : $axis;
+            $start = $item->{$startKey};
+            $end = $range ? $item->{'end_'.$axis} : $start;
+            if (!is_int($start) || !is_int($end)) {
+                throw new WorkbookProblem('version_conflict', 409);
+            }
+            if ($item->kind === 'set_values' && is_array($item->values) && is_array($item->values[0] ?? null)) {
+                $end += count($axis === 'row' ? $item->values : $item->values[0]) - 1;
+            }
+            if ($at > $end) {
+                continue;
+            }
+            if ($at > $start || ($delete && $start < $at + $count)) {
                 throw new WorkbookProblem('version_conflict', 409, ['reason' => 'split_range']);
+            }
+            $offset = $delete ? -$count : $count;
+            $item->{$startKey} = $start + $offset;
+            if ($range) {
+                $item->{'end_'.$axis} = $end + $offset;
             }
         }
     }
