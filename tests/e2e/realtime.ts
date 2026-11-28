@@ -37,3 +37,42 @@ window.connectWorkbook = (node, actor, endpoint) => {
     window.workbookClient = client;
     return client;
 };
+
+declare global {
+    interface Window {
+        mountRoomView: typeof mountRoomView;
+        renderedA1(): unknown;
+        editA1(): boolean;
+    }
+}
+
+async function mountRoomView(workbook: import('../../packages/vue/src/api/workbooks').Workbook) {
+    const {mountWorkbook} = await import('../../packages/vue/src/editor/mountWorkbook');
+    const {FUniver} = await import('@univerjs/core/facade');
+    const createApi = FUniver.newAPI;
+    FUniver.newAPI = function (instance) {
+        const api = createApi.call(this, instance);
+        window.renderedA1 = () => api.getActiveWorkbook()?.getActiveSheet().getRange(0, 0).getCellData()?.v;
+        window.editA1 = () => {
+            const book = api.getActiveWorkbook()!;
+            book.getActiveSheet().getRange(0, 0).activate();
+            return book.startEditing() && book.isCellEditing();
+        };
+        return api;
+    };
+    try {
+        const container = document.createElement('div');
+        container.style.cssText = 'width:800px;height:500px';
+        document.body.appendChild(container);
+        mountWorkbook(container, workbook, () => true, () => {}, () => {}, {
+            realtime: {
+                session: async () => ({endpoint: 'ws://localhost/v1/rooms/render', generation: 1, token: 'fixture', mode: 'write'}),
+                onState: () => { container.dataset.renders = String(Number(container.dataset.renders ?? 0) + 1); },
+                onConflict: code => { container.dataset.conflict = code; },
+            },
+        });
+    } finally {
+        FUniver.newAPI = createApi;
+    }
+}
+window.mountRoomView = mountRoomView;

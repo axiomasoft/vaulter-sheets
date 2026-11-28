@@ -537,7 +537,7 @@ export function mountWorkbook(
     }
     element.addEventListener('paste', paste, {capture: true})
 
-    const syncSnapshot = (accepted: Workbook, isEditable: boolean): boolean => {
+    const syncSnapshot = (accepted: Workbook, isEditable: boolean, fromRendered = false): boolean => {
       const nextNative = accepted.native as unknown as IWorkbookData
       if (
         accepted.format_version !== currentSnapshot.format_version
@@ -548,8 +548,12 @@ export function mountWorkbook(
       ) {
         return false
       }
+      // Realtime deltas and optimistic commands write straight into Univer between full snapshots.
+      const previousSheet = (sheetId: string) => fromRendered
+        ? workbook.getSheetBySheetId(sheetId)?.getSheet().getSnapshot()
+        : native.sheets?.[sheetId]
       for (const sheetId of nextNative.sheetOrder ?? []) {
-        const prevSheet = native.sheets?.[sheetId]
+        const prevSheet = previousSheet(sheetId)
         const nextSheet = nextNative.sheets?.[sheetId]
         if (!prevSheet || !nextSheet || !workbook.getSheetBySheetId(sheetId)) return false
         if (
@@ -576,7 +580,7 @@ export function mountWorkbook(
         const flags = {fromCollab: true, onlyLocal: true}
         const unitId = workbook.getId()
         for (const sheetId of nextNative.sheetOrder ?? []) {
-          const prevSheet = native.sheets[sheetId]
+          const prevSheet = previousSheet(sheetId)!
           const nextSheet = nextNative.sheets[sheetId]
           if (typeof nextSheet.rowCount === 'number' && nextSheet.rowCount !== prevSheet.rowCount) {
             api.syncExecuteCommand(SetWorksheetRowCountMutation.id, {unitId, subUnitId: sheetId, rowCount: nextSheet.rowCount}, flags)
@@ -635,11 +639,16 @@ export function mountWorkbook(
             const cell = sheet?.getRange(row0, col0)?.getCellData()
             return cellContent(cell ?? null)
           },
-          replace(nextWorkbook) {
+          async replace(nextWorkbook) {
             const nextWb = nextWorkbook as unknown as Workbook
-            if (!syncSnapshot(nextWb, editable())) {
+            if (!syncSnapshot(nextWb, editable(), true)) {
               syncing = true
               try {
+                if (workbook.isCellEditing()) {
+                  rt.onConflict?.('draft_conflict')
+                  await workbook.abortEditingAsync()
+                  if (disposed) return
+                }
                 api.disposeUnit(workbook.getId())
                 workbook.dispose()
                 currentSnapshot = nextWb
