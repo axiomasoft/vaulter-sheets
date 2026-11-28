@@ -14,6 +14,27 @@ function request(name: string): JsonObject {
     return input;
 }
 
+test('formats a date serial with the column number format', () => {
+    const input = request('apply');
+    const native = input.workbook.native as JsonObject;
+    const styles = (native.styles ?? {}) as JsonObject;
+    styles.colDate = {n: {pattern: 'yyyy-mm-dd'}};
+    native.styles = styles;
+    const detail = (native.sheets as JsonObject).detail as JsonObject;
+    detail.columnData = {'0': {s: 'colDate'}};
+    const rows = detail.cellData as JsonObject;
+    (rows['1'] as JsonObject)['0'] = {t: 2, v: 45659};
+    const session = UniverWorkbookSession.open(native);
+    try {
+        const cell = session.readback('detail', {row: 2, column: 1});
+        assert.equal(cell.number_format, 'yyyy-mm-dd');
+        assert.equal(cell.value, 45659);
+        assert.equal(cell.display_text, '2025-01-02');
+    } finally {
+        session.dispose();
+    }
+});
+
 test('bounds the cells inserted on an unbound sheet before applying the row insertion', async () => {
     const input = request('apply');
     const workbook = input.workbook as JsonObject;
