@@ -46,7 +46,7 @@ function displayText(shown: string, pattern: string | null, value: CellReadback[
     }
     try {
         const formatted = numfmt.format(pattern, value);
-        return typeof formatted === 'string' && formatted !== '' ? formatted : shown;
+        return typeof formatted === 'string' ? formatted : shown;
     } catch {
         return shown;
     }
