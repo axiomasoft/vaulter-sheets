@@ -20,19 +20,21 @@ use Vaulter\Sheets\Actions\CommitWorkbookCommand;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookRangeReader;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Projections\ReadCellProjection;
+use Vaulter\Sheets\Queries\ReadWorkbookRange;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 
 /**
  * @phpstan-import-type ProjectionHead from ReadCellProjection
  * @phpstan-import-type Rectangle from ReadCellProjection
  */
-final readonly class LaravelWorkbookOperations implements WorkbookOperations
+final readonly class LaravelWorkbookOperations implements WorkbookOperations, WorkbookRangeReader
 {
     public function __construct(
         private DocumentsManager $documents,
@@ -95,17 +97,88 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations
      */
     public function readRange(DriveContext $context, string $node, string $sheet, string $range, int $limit): array
     {
+        return $this->readMarkedRange($context, $node, $sheet, $range, $limit)['ranges'];
+    }
+
+    public function readMarkedRange(
+        DriveContext $context,
+        string $node,
+        string $sheet,
+        string $range,
+        int $maxCells,
+        array $fields = [],
+    ): array {
         $bounds = ReadCellProjection::bounds($range);
-        if ($sheet === '' || strlen($sheet) > 255 || $bounds === null) {
+        if ($sheet === '' || strlen($sheet) > 255 || $bounds === null || $maxCells < 1 || $maxCells > 10_000) {
             throw new WorkbookProblem('invalid_command', 422);
         }
-        $indexed = $this->projected($context, $node, fn (array $head): array => $this->projections->ranges($head, $sheet, [$range => $bounds], $limit));
+        $indexed = $this->projected($context, $node, fn (array $head): array => [
+            'marker' => $head['marker'],
+            'ranges' => $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells),
+        ]);
         if ($indexed !== null) {
+            $indexed['ranges'] = ReadWorkbookRange::selectFields($indexed['ranges'], $fields);
+
             return $indexed;
         }
-        $state = $this->loadWorkbook($context, $node);
+        [$firstRow, $firstColumn, $lastRow, $lastColumn] = $bounds;
+        if (($lastRow - $firstRow + 1) * ($lastColumn - $firstColumn + 1) > $maxCells) {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
 
-        return $this->read($context, $node, self::marker($state), $this->codec->snapshot($state->content), $sheet, [$range => $bounds], $limit);
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            try {
+                $state = $this->loadWorkbook($context, $node);
+            } catch (NodeNotFoundException|NotADocumentException|PermissionDeniedException|ProfileRestrictionException) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            $marker = self::marker($state);
+            $snapshot = $this->codec->snapshot($state->content);
+            $failure = null;
+            try {
+                $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
+                self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
+            } catch (WorkbookProblem $failure) {
+                $ranges = [];
+            }
+            $current = $this->authorizeDelivery($context, $node);
+            if ($current->documentId !== $state->documentId || $current->generation !== $marker->generation
+                || $current->stateVersion !== $marker->position) {
+                continue;
+            }
+            if ($failure !== null) {
+                throw $failure;
+            }
+
+            return ['marker' => $marker, 'ranges' => ReadWorkbookRange::selectFields($ranges, $fields)];
+        }
+
+        throw new WorkbookProblem('contention', 503);
+    }
+
+    /**
+     * @param list<stdClass> $ranges
+     * @param Rectangle      $bounds
+     */
+    private static function validateRangeReadback(array $ranges, string $sheet, string $range, array $bounds, int $position): void
+    {
+        [$firstRow, $firstColumn, $lastRow, $lastColumn] = $bounds;
+        $width = $lastColumn - $firstColumn + 1;
+        $part = $ranges[0] ?? null;
+        $cells = $part->cells ?? null;
+        if (count($ranges) !== 1 || ($part->sheet_id ?? null) !== $sheet || ($part->range ?? null) !== $range
+            || !is_array($cells) || !array_is_list($cells) || count($cells) !== ($lastRow - $firstRow + 1) * $width) {
+            throw new WorkbookProblem('runtime_failed', 503);
+        }
+        foreach ($cells as $index => $cell) {
+            $row = $firstRow + intdiv($index, $width);
+            $column = $firstColumn + $index % $width;
+            if (!$cell instanceof stdClass || ($cell->sheet_id ?? null) !== $sheet || ($cell->row ?? null) !== $row
+                || ($cell->column ?? null) !== $column || ($cell->a1 ?? null) !== ReadCellProjection::address($column, $row)
+                || ($cell->calculated_position ?? null) !== $position) {
+                throw new WorkbookProblem('runtime_failed', 503);
+            }
+        }
     }
 
     /**
@@ -134,7 +207,10 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations
         $sheet = is_string($binding->sheet_id ?? null) ? $binding->sheet_id : '';
         [, , $ranges] = self::tableRanges($binding, $columns, $rowIds);
 
-        return ['marker' => $marker, 'table' => $binding, 'ranges' => $this->read($context, $node, $marker, $snapshot, $sheet, $ranges)];
+        $result = $this->read($marker, $snapshot, $sheet, $ranges);
+        $this->authorizeDelivery($context, $node);
+
+        return ['marker' => $marker, 'table' => $binding, 'ranges' => $result];
     }
 
     /**
@@ -312,7 +388,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations
      * @param  array<string, Rectangle> $ranges
      * @return list<stdClass>
      */
-    private function read(DriveContext $context, string $node, WorkbookMarker $marker, stdClass $snapshot, string $sheet, array $ranges, int $limit = 10_000): array
+    private function read(WorkbookMarker $marker, stdClass $snapshot, string $sheet, array $ranges, int $limit = 10_000): array
     {
         if (count($ranges) > 64) {
             throw new WorkbookProblem('limit_exceeded', 413);
@@ -333,7 +409,6 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations
             $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
             $result = self::objectList($rawRanges);
         }
-        $this->authorizeDelivery($context, $node);
 
         return $result;
     }

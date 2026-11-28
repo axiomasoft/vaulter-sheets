@@ -9,6 +9,7 @@ use Illuminate\Contracts\Foundation\Application;
 use Vaulter\Modules\ModuleBindings;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookRangeReader;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
 use Vaulter\Sheets\Exchange\HttpWorkbookExchangeRuntime;
@@ -30,6 +31,7 @@ final class SheetsBindings implements ModuleBindings
             'driver' => 'database', 'table' => 'jobs', 'queue' => 'sheets-exchange', 'retry_after' => 90, 'after_commit' => true,
         ]);
         $app->scoped(WorkbookOperations::class, LaravelWorkbookOperations::class);
+        $app->scoped(WorkbookRangeReader::class, LaravelWorkbookOperations::class);
         if (!$app->bound(WorkbookRecoveryContext::class)) {
             $app->scoped(WorkbookRecoveryContext::class, LaravelWorkbookRecoveryContext::class);
         }
