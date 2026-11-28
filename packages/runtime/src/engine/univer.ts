@@ -416,7 +416,7 @@ export class UniverWorkbookSession {
             column: coord.column,
             formula: formula === '' ? null : formula,
             value,
-            literal: formula === '' ? value : null,
+            literal: formula === '' && direct != null ? value : null,
             display_text: range.getDisplayValue(),
             number_format: range.getNumberFormat() || null,
             calc_error: formula !== '' && type !== CellValueType.FORCE_STRING
