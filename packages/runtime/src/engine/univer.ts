@@ -5,7 +5,7 @@
  * FFormula.executeCalculation/onCalculationResultApplied, FWorkbook.save) and from
  * bench/probes/sheets-headless/smoke.mjs, which calls them the same way.
  */
-import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, type IStyleData, type IWorkbookData} from '@univerjs/core';
+import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, numfmt, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
 import {deserializeRangeWithSheet, ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, sequenceNodeType, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
@@ -58,6 +58,18 @@ function replaceDeletedSheetRef(engine: FFormula, source: string, sheetName: str
         return node.token;
     });
     return changed ? (source.startsWith('=') ? '=' : '') + parts.join('') : source;
+}
+
+function displayText(shown: string, pattern: string | null, value: CellReadback['value']): string {
+    if (!pattern || typeof value !== 'number' || !Number.isFinite(value) || shown !== String(value)) {
+        return shown;
+    }
+    try {
+        const formatted = numfmt.format(pattern, value);
+        return typeof formatted === 'string' ? formatted : shown;
+    } catch {
+        return shown;
+    }
 }
 
 const BORDER_STYLE_MAP: Record<BorderStyleName, BorderStyleTypes> = {
@@ -459,7 +471,7 @@ export class UniverWorkbookSession {
             formula: formula === '' ? null : formula,
             value,
             literal: formula === '' && direct != null ? value : null,
-            display_text: range.getDisplayValue(),
+            display_text: displayText(range.getDisplayValue(), range.getNumberFormat() || null, value),
             number_format: range.getNumberFormat() || null,
             calc_error: formula !== '' && type !== CellValueType.FORCE_STRING
                 && typeof value === 'string' && ERROR_TYPE_SET.has(value as ErrorType) ? value : null,
