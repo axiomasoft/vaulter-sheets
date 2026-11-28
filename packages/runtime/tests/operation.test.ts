@@ -250,6 +250,38 @@ test('save() sorts native.resources by name then id', () => {
     }
 });
 
+test('a defined name that points at a deleted sheet becomes #REF!', async () => {
+    const input = request('apply');
+    const native = input.workbook.native as JsonObject;
+    const resources = native.resources as JsonObject[];
+    const definedNames = resources.find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
+    assert.ok(definedNames);
+    definedNames.data = JSON.stringify({
+        Prices: {
+            id: 'Prices',
+            name: 'Prices',
+            formulaOrRefString: '=SUM(Detail!$C$2:$C$3)',
+            localSheetId: 'AllDefaultWorkbook',
+        },
+    });
+    const summary = (native.sheets as JsonObject).summary as JsonObject;
+    const cellData = summary.cellData as JsonObject;
+    (cellData['1'] as JsonObject)['2'] = {f: '=SUM(Prices)', t: 2};
+    input.workbook.tables = [];
+    (input.base as JsonObject).sha256 = sha256Canonical(input.workbook);
+    input.commands = [{kind: 'delete_sheet', sheet_id: 'detail'}];
+
+    const res = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    if (!res.ok || res.operation !== 'apply') return;
+    const saved = (res.workbook.native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
+    const names = JSON.parse(String(saved?.data ?? '{}')) as {Prices?: {formulaOrRefString?: string}};
+    assert.equal(names.Prices?.formulaOrRefString, '=SUM(#REF!)');
+    const summaryOut = (res.workbook.native.sheets as JsonObject).summary as JsonObject;
+    const total = ((summaryOut.cellData as JsonObject)['1'] as JsonObject)['2'] as JsonObject;
+    assert.equal(total.v, '#REF!', JSON.stringify(total));
+});
+
 test('executes set_boolean, structural row/column/sheet ops, format, merge/unmerge, and freeze in FORCED mode', async () => {
     const input = request('apply');
     const wb = input.workbook as JsonObject;

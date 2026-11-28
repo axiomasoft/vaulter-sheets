@@ -8,7 +8,7 @@
 import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
-import {ERROR_TYPE_SET, FormulaDataModel, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
+import {ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
 import type {FFormula} from '@univerjs/engine-formula/facade';
 import {UniverRenderEnginePlugin} from '@univerjs/engine-render';
 import {UniverSheetsPlugin} from '@univerjs/sheets';
@@ -39,6 +39,14 @@ const PLUGINS = [
 ] as const;
 
 const VALID_LOCALES = new Set<string>(Object.values(LocaleType));
+const SHEET_CELL_REF = String.raw`\$?[A-Za-z]+\$?\d+(?::\$?[A-Za-z]+\$?\d+)?`;
+
+function replaceDeletedSheetRef(formula: string, sheetName: string): string {
+    const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const quoted = escape(sheetName.replaceAll("'", "''"));
+    const withoutQuoted = formula.replace(new RegExp(`'${quoted}'!${SHEET_CELL_REF}`, 'g'), '#REF!');
+    return withoutQuoted.replace(new RegExp(`(^|[^\\p{L}\\p{N}_.'])${escape(sheetName)}!${SHEET_CELL_REF}`, 'gu'), '$1#REF!');
+}
 
 const BORDER_STYLE_MAP: Record<BorderStyleName, BorderStyleTypes> = {
     none: BorderStyleTypes.NONE,
@@ -243,7 +251,29 @@ export class UniverWorkbookSession {
         if (this.#book.getSheets().length <= 1) {
             throw new WireError('precondition_failed', 'cannot delete the last remaining sheet', {sheet_id: sheetId});
         }
+        this.detachDefinedNames(sheetId, sheet.getSheetName());
         this.#book.deleteSheet(sheet);
+    }
+
+    /** `=`-formulas in defined names survive Univer's own delete. Point them at #REF!. */
+    private detachDefinedNames(sheetId: string, sheetName: string): void {
+        const names = this.#univer.__getInjector().get(IDefinedNamesService);
+        const map = names.getDefinedNameMap(this.#book.getId());
+        if (!map) return;
+        const unitId = this.#book.getId();
+        for (const item of Object.values(map)) {
+            if (item.localSheetId === sheetId) {
+                names.removeDefinedName(unitId, item.id);
+                continue;
+            }
+            const next = replaceDeletedSheetRef(item.formulaOrRefString, sheetName);
+            if (next === item.formulaOrRefString) continue;
+            names.registerDefinedName(unitId, {
+                ...item,
+                formulaOrRefString: next,
+                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: next}),
+            });
+        }
     }
 
     private rangeRect(sheetId: string, startRow: number, startColumn: number, endRow: number, endColumn: number, maxCells?: number): FRange {
