@@ -25,6 +25,13 @@ export interface WorkbookRoomState {
     insertions: Pick<Extract<Command, {kind: 'insert_row_before'}>, 'sheet_id' | 'row' | 'count'>[] | null;
 }
 
+export type AxisChange = Extract<Command, {kind: 'insert_row_before' | 'delete_row' | 'insert_column_before' | 'delete_column'}>;
+
+export function isAxisChange(command: Command): command is AxisChange {
+    return command.kind === 'insert_row_before' || command.kind === 'delete_row'
+        || command.kind === 'insert_column_before' || command.kind === 'delete_column';
+}
+
 export interface WorkbookIntent {
     command_id: string;
     expected_generation: number;

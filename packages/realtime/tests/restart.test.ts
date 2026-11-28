@@ -695,3 +695,19 @@ test('presence carries the admitted token\'s subject and a room-given client id,
     assert.notEqual(aliceAsSeen.client_id, 'shared');
     assert.notEqual(aliceAsSeen.client_id, bobAsSeen.client_id);
 });
+
+test('holds positional edits while a row deletion or column shift is pending', async t => {
+    for (const change of [
+        {kind: 'delete_row', sheet_id: 'detail', row: 2, count: 1},
+        {kind: 'insert_column_before', sheet_id: 'detail', column: 2, count: 1},
+        {kind: 'delete_column', sheet_id: 'detail', column: 2, count: 1},
+    ] as const) {
+        const room = await nativeRoom(t);
+        room.client.submit([change], 'exact_base');
+        await waitFor(() => room.messages.length === 1);
+        assert.throws(() => room.edit(3, 42), CanceledError);
+        assert.throws(() => room.client.submit([
+            {kind: 'set_number', sheet_id: 'detail', row: 4, column: 3, value: 42, expected: null},
+        ], 'rebase_cells'), /pending/);
+    }
+});
