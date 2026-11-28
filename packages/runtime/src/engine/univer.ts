@@ -8,7 +8,7 @@
 import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
-import {ERROR_TYPE_SET, FormulaDataModel, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
+import {deserializeRangeWithSheet, ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, sequenceNodeType, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
 import type {FFormula} from '@univerjs/engine-formula/facade';
 import {UniverRenderEnginePlugin} from '@univerjs/engine-render';
 import {UniverSheetsPlugin} from '@univerjs/sheets';
@@ -39,6 +39,26 @@ const PLUGINS = [
 ] as const;
 
 const VALID_LOCALES = new Set<string>(Object.values(LocaleType));
+
+function replaceDeletedSheetRef(engine: FFormula, source: string, sheetName: string, bookId: string): string {
+    let changed = false;
+    const parts = engine.sequenceNodesBuilder(source).map(node => {
+        if (typeof node === 'string') return node;
+        if (node.nodeType === sequenceNodeType.STRING) {
+            // Univer decodes doubled quotes when tokenizing a string literal.
+            return '"' + node.token.slice(1, -1).replaceAll('"', '""') + '"';
+        }
+        if (node.nodeType === sequenceNodeType.REFERENCE) {
+            const ref = deserializeRangeWithSheet(node.token);
+            if (ref.sheetName === sheetName && (!ref.unitId || ref.unitId === bookId)) {
+                changed = true;
+                return '#REF!';
+            }
+        }
+        return node.token;
+    });
+    return changed ? (source.startsWith('=') ? '=' : '') + parts.join('') : source;
+}
 
 const BORDER_STYLE_MAP: Record<BorderStyleName, BorderStyleTypes> = {
     none: BorderStyleTypes.NONE,
@@ -243,7 +263,29 @@ export class UniverWorkbookSession {
         if (this.#book.getSheets().length <= 1) {
             throw new WireError('precondition_failed', 'cannot delete the last remaining sheet', {sheet_id: sheetId});
         }
+        this.detachDefinedNames(sheetId, sheet.getSheetName());
         this.#book.deleteSheet(sheet);
+    }
+
+    /** `=`-formulas in defined names survive Univer's own delete. Point them at #REF!. */
+    private detachDefinedNames(sheetId: string, sheetName: string): void {
+        const names = this.#univer.__getInjector().get(IDefinedNamesService);
+        const map = names.getDefinedNameMap(this.#book.getId());
+        if (!map) return;
+        const unitId = this.#book.getId();
+        for (const item of Object.values(map)) {
+            if (item.localSheetId === sheetId) {
+                names.removeDefinedName(unitId, item.id);
+                continue;
+            }
+            const next = replaceDeletedSheetRef(this.#formula, item.formulaOrRefString, sheetName, unitId);
+            if (next === item.formulaOrRefString) continue;
+            names.registerDefinedName(unitId, {
+                ...item,
+                formulaOrRefString: next,
+                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: replaceDeletedSheetRef(this.#formula, item.formulaOrRefStringWithPrefix, sheetName, unitId)}),
+            });
+        }
     }
 
     private rangeRect(sheetId: string, startRow: number, startColumn: number, endRow: number, endColumn: number, maxCells?: number): FRange {
