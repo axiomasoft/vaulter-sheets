@@ -161,12 +161,13 @@ final readonly class CommitWorkbookCommand
     public function status(DriveContext $context, string $node, string $command): array
     {
         $snapshot = $this->documents->forContext($context)->content($node);
-        if (!$this->access->canEdit($context, $node) || $snapshot->type !== SpreadsheetDocumentType::KEY) {
+        if ($snapshot->type !== SpreadsheetDocumentType::KEY) {
             throw new WorkbookProblem('resource_unavailable', 404);
         }
         $db = $this->schema->dbConnection();
         $row = $this->records($db)->where($this->scope($context, $snapshot->documentId, $command))->first();
-        if (!$row instanceof stdClass) {
+        // Documents::content enforces live view before the receipt lookup, which is scoped to the original actor.
+        if (!$row instanceof stdClass || (($row->state ?? null) !== 'committed' && !$this->access->canEdit($context, $node))) {
             throw new WorkbookProblem('resource_unavailable', 404);
         }
 
