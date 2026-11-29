@@ -306,14 +306,16 @@ final readonly class PublishCellProjection implements OutboxConsumer
                     throw new WorkbookProblem('runtime_failed', 503);
                 }
                 $formula = is_string($cell->formula ?? null) ? $cell->formula : null;
+                $literal = $cell->literal ?? null;
                 $value = $cell->value ?? null;
                 $error = is_string($cell->calc_error ?? null) ? $cell->calc_error : null;
                 $rows[] = [
                     'build_id' => $build, 'sheet_id' => $selector['sheet_id'],
                     'row_no' => self::integer($cell->row ?? null), 'column_no' => self::integer($cell->column ?? null),
-                    'kind' => $formula !== null ? 'formula' : ($value === null ? 'blank' : 'literal'),
-                    'formula' => $formula, 'literal' => $formula === null && $value !== null ? json_encode($value, JSON_THROW_ON_ERROR) : null,
+                    'kind' => $formula !== null ? 'formula' : ($literal === null ? 'blank' : 'literal'),
+                    'formula' => $formula, 'literal' => $literal !== null ? json_encode($literal, JSON_THROW_ON_ERROR) : null,
                     'calculated' => $formula !== null && $error === null ? json_encode($value, JSON_THROW_ON_ERROR) : null,
+                    'spill_value' => $formula === null && $literal === null && $value !== null ? json_encode($value, JSON_THROW_ON_ERROR) : null,
                     'calc_error' => $error, 'display_text' => $cell->display_text,
                     'number_format' => is_string($cell->number_format ?? null) ? $cell->number_format : null,
                 ];

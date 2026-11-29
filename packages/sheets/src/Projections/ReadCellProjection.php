@@ -21,7 +21,7 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
  */
 final readonly class ReadCellProjection
 {
-    public const int VERSION = 1;
+    public const int VERSION = 2;
 
     public function __construct(private VaulterDatabase $database, private SchemaHelpers $schema) {}
 
@@ -137,7 +137,7 @@ final readonly class ReadCellProjection
                     $readback[] = (object) [
                         'sheet_id' => $sheet, 'a1' => self::address($column, $row), 'row' => $row, 'column' => $column,
                         'formula' => $cell->formula ?? null,
-                        'value' => $cell->calc_error ?? self::scalar($cell->calculated ?? null) ?? $literal,
+                        'value' => $cell->calc_error ?? self::scalar($cell->calculated ?? $cell->spill_value ?? null) ?? $literal,
                         'literal' => $literal, 'calc_error' => $cell->calc_error ?? null,
                         'number_format' => is_string($format) ? $format : null, 'display_text' => $cell->display_text ?? '',
                         'calculated_position' => $head['marker']->position,

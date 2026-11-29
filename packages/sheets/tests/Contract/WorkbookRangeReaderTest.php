@@ -20,6 +20,7 @@ use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Projections\PublishCellProjection;
+use Vaulter\Sheets\Projections\ReadCellProjection;
 use Vaulter\Sheets\Runtime\RuntimeWire;
 use Vaulter\Testing\Fixtures\TestUser;
 
@@ -129,6 +130,37 @@ it('reads the indexed marker and row-major cells without using Node', function (
     expect($filtered['ranges'][0]->cells)->toBe([
         ['sheet_id' => 'detail', 'a1' => 'D2', 'row' => 2, 'column' => 4, 'display_text' => $part->cells[1]->display_text],
     ])->and($head->value('build_id'))->toBe($build);
+});
+
+it('rebuilds an old projection and reads spill, literal, and formula cells without using Node', function (): void {
+    $workbook = $this->workbook;
+    $workbook['native']['sheets']['detail']['cellData'][3][1] = ['f' => '=SEQUENCE(3)'];
+    $workbook['native']['sheets']['detail']['cellData'][5] = [
+        2 => ['t' => 2, 'v' => 3],
+        3 => ['f' => '=1+2'],
+    ];
+    $node = $this->documents->create('Range with spill', 'vaulter/spreadsheet', $workbook)->id;
+    $state = $this->documents->content($node);
+    $publisher = app(PublishCellProjection::class);
+    $projection = app(ReadCellProjection::class);
+    expect($publisher->publish($node, $state->epoch, $state->stateVersion))->toBeTrue();
+    $old = $projection->ready($state->documentId);
+    expect($old)->not->toBeNull();
+
+    $db = app(SchemaHelpers::class)->dbConnection();
+    $projection->table($db, 'builds')->where('id', $old['id'])->update(['projector_version' => 1]);
+    $projection->table($db, 'cells')->where('build_id', $old['id'])->where('sheet_id', 'detail')
+        ->where('row_no', 6)->where('column_no', 2)->update(['kind' => 'literal', 'literal' => '3', 'spill_value' => null]);
+    expect($projection->ready($state->documentId))->toBeNull()
+        ->and($publisher->publish($node, $state->epoch, $state->stateVersion))->toBeTrue();
+    $ready = $projection->ready($state->documentId);
+    expect($ready)->not->toBeNull()->and($ready['id'])->not->toBe($old['id']);
+
+    app()->instance(WorkbookRuntime::class, Mockery::mock(WorkbookRuntime::class)->shouldNotReceive('exchange')->getMock());
+    $cells = app(WorkbookRangeReader::class)->readMarkedRange($this->context, $node, 'detail', 'B6:D6', 3)['ranges'][0]->cells;
+    expect(array_column($cells, 'value'))->toBe([3, 3, 3])
+        ->and(array_column($cells, 'literal'))->toBe([null, 3, null])
+        ->and(array_column($cells, 'formula'))->toBe([null, null, '=1+2']);
 });
 
 it('refuses invalid selectors, limit and physical bounds in the marked port', function (string $sheet, string $range, int $limit, int $status, string $code): void {
