@@ -137,6 +137,18 @@ test('an open reference reacts to Download and View revocation and keeps its sav
       expect(received['vaulter-workbook-purpose']).toBeUndefined()
     }
   }
+  const expectRangeDenied = async (step: string, response: Response, purpose: 'preview' | 'export') => {
+    record(step, response, purpose, 404)
+    // The browser reader returns at the headers on denial. Read the error contract
+    // through the API client, which buffers the full response even on HTTP errors.
+    const denied = await request.get(response.url(), {headers: participant, timeout: 10_000})
+    expect(denied.status()).toBe(404)
+    expect(denied.headers()['content-type']).toContain('application/problem+json')
+    const body = await denied.text()
+    expect(JSON.parse(body)).toMatchObject({code: 'resource_unavailable'})
+    expect(body).not.toMatch(/450|390/)
+    expect(body).not.toContain(title)
+  }
   const preview = page.locator('[data-workbook-preview]')
   const link = page.locator('[data-editor] a')
   const expectLink = async () => {
@@ -196,11 +208,7 @@ test('an open reference reacts to Download and View revocation and keeps its sav
     expect((await previewOnly.json()).data[0].cells.map((cell: {value: unknown}) => cell.value)).toEqual([450, 390])
     const noDownload = page.waitForResponse(response => matchesRange('export')(response.url()))
     expect(await readBrowserExport()).toBe('Unavailable')
-    const rejectedExport = await noDownload
-    record('preview-only-export', rejectedExport, 'export', 404)
-    expect(await rejectedExport.json()).toMatchObject({code: 'resource_unavailable'})
-    expect(await rejectedExport.text()).not.toMatch(/450|390/)
-    expect(await rejectedExport.text()).not.toContain(title)
+    await expectRangeDenied('preview-only-export', await noDownload, 'export')
     await expect(preview.locator('[data-workbook-values]')).toHaveText('450|390')
 
     await access(request, node, 'none')
@@ -221,17 +229,13 @@ test('an open reference reacts to Download and View revocation and keeps its sav
     } finally {
       release.resolve()
     }
-    const rejectedPreview = await revokedPreview
-    record('no-view-preview', rejectedPreview, 'preview', 404)
-    expect(await rejectedPreview.json()).toMatchObject({code: 'resource_unavailable'})
-    expect(await rejectedPreview.text()).not.toMatch(/450|390/)
-    expect(await rejectedPreview.text()).not.toContain(title)
+    await expectRangeDenied('no-view-preview', await revokedPreview, 'preview')
     await expect(preview.locator('[data-workbook-unavailable]')).toBeVisible()
     await expectNoPreview()
 
     const revokedExport = page.waitForResponse(response => matchesRange('export')(response.url()))
     expect(await readBrowserExport()).toBe('Unavailable')
-    record('no-view-export', await revokedExport, 'export', 404)
+    await expectRangeDenied('no-view-export', await revokedExport, 'export')
     const read = await request.post('/api/vaulter-ai/v1/operations', {
       headers: participant,
       data: {version: 1, operation: 'office.read', input: {resource_id: textId, selector: {kind: 'text_block', block_id: 'budget-reference'}}},
