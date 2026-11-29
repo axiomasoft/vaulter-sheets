@@ -238,6 +238,23 @@ describe('createWorkbookRangeReader', () => {
     expect(await pending).toEqual({status: 'unavailable'})
     expect(fetchImpl.mock.calls[1]).toEqual(fetchImpl.mock.calls[0])
   })
+
+  it.each([
+    {purpose: 'preview', contentType: 'text/html', body: '<html>Sign in</html>'},
+    {purpose: 'export', contentType: 'text/html', body: '<html>Sign in</html>'},
+    {purpose: 'preview', contentType: 'application/json', body: '{"data":{}}'},
+  ] as const)('rejects a $purpose response outside the range contract after awaiting a host title ($contentType)', async ({purpose, contentType, body}) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({data: [{cells: [{a1: 'D2', value: 20}]}]}, {headers: {'Vaulter-Workbook-Purpose': purpose}}))
+      .mockResolvedValueOnce(new Response(body, {status: 200, headers: {'Content-Type': contentType, 'Vaulter-Workbook-Purpose': purpose}}))
+    const readTitle = vi.fn(async () => title)
+    const readRange = createWorkbookRangeReader({fetch: fetchImpl, readTitle})
+    const request = {...target, purpose}
+
+    expect(await readRange(request)).toEqual({status: 'unavailable'})
+    expect(readTitle).toHaveBeenCalledWith(target.nodeId, request)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('WorkbookPreview', () => {
