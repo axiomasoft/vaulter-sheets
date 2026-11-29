@@ -116,13 +116,13 @@ test('an open reference reacts to Download and View revocation and keeps its sav
   const rangePath = `/api/vaulter-sheets/v1/workbooks/${node}/ranges`
   const participant = {Accept: 'application/json', 'X-Fixture-Actor': '2'}
   const owner = {...participant, 'X-Fixture-Actor': '1'}
-  const rangeUrl = (purpose: 'preview' | 'export') => `${rangePath}?sheet_id=detail&range=E2%3AE3&fields=value&purpose=${purpose}`
+  const rangeUrl = (purpose: 'preview' | 'export' | 'other') => `${rangePath}?sheet_id=detail&range=E2%3AE3&fields=value&purpose=${purpose}`
   const matchesRange = (purpose: 'preview' | 'export') => (url: string | URL) => {
     const parsed = new URL(url)
     return parsed.pathname === rangePath && parsed.searchParams.get('purpose') === purpose
   }
   const headers: Record<string, {url: string; status: number; cacheControl: string | undefined; purpose: string | undefined}> = {}
-  const record = (step: string, response: APIResponse | Response, purpose: 'preview' | 'export', status: 200 | 404) => {
+  const record = (step: string, response: APIResponse | Response, purpose: string, status: 200 | 404 | 422) => {
     const received = response.headers()
     headers[step] = {
       url: response.url(), status: response.status(),
@@ -168,6 +168,9 @@ test('an open reference reacts to Download and View revocation and keeps its sav
     const initialExport = page.waitForResponse(response => matchesRange('export')(response.url()))
     expect(await readBrowserExport()).toBe(`${title}|450|390`)
     record('view-and-download-export', await initialExport, 'export', 200)
+    const invalidRange = await request.get(rangeUrl('other'), {headers: participant})
+    record('invalid-purpose', invalidRange, 'other', 422)
+    expect(await invalidRange.json()).toMatchObject({code: 'invalid_command'})
 
     const saved = JSON.parse(await page.locator('[data-document]').innerText())
     expect(saved.content[0]).toMatchObject({

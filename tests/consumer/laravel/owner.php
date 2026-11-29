@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Composer\Autoload\ClassLoader;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Application as Laravel;
 use Illuminate\Http\Request;
@@ -36,6 +37,11 @@ if (getenv('APP_ENV') !== 'testing' || !in_array($_SERVER['REMOTE_ADDR'] ?? '127
     http_response_code(404);
     exit;
 }
+
+// The fixture exercises this checkout even when vendor is shared with another worktree.
+$sheetsLoader = new ClassLoader;
+$sheetsLoader->addPsr4('Vaulter\\Sheets\\', dirname(__DIR__, 3).'/packages/sheets/src');
+$sheetsLoader->register(prepend: true);
 
 $suiteDatabaseEnv = vaulter_sheets_capture_suite_database_env();
 $officeSource = getenv('SHEETS_REFERENCE_AI_DIR');
