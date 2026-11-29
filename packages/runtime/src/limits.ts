@@ -51,7 +51,7 @@ function parseIntLimit(
         return fallback;
     }
     const trimmed = raw.trim();
-    if (!/^-?\d+$/.test(trimmed)) {
+    if (!/^(?:0|-?[1-9]\d*)$/.test(trimmed)) {
         throw new RuntimeConfigError(`${name} must be an integer between ${min} and ${max}`);
     }
     const parsed = Number(trimmed);

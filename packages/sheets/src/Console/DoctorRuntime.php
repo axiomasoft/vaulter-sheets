@@ -271,16 +271,17 @@ final class DoctorRuntime extends Command
         ];
 
         $process = new Process($command, env: $limits->childEnvironment());
-        $process->setInput(RuntimeWire::request($request));
         $process->setTimeout(self::PROBE_TIMEOUT_SECONDS);
         $process->disableOutput();
         $stdout = '';
+        $maxStdoutBytes = min($limits->messageBytes, self::MAX_CAPABILITIES_BYTES);
 
         try {
-            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $limits): void {
+            $process->setInput(RuntimeWire::request($request));
+            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $maxStdoutBytes): void {
                 if ($channel === Process::OUT) {
                     $stdout .= $chunk;
-                    if (strlen($stdout) > $limits->messageBytes) {
+                    if (strlen($stdout) > $maxStdoutBytes) {
                         throw new WorkbookProblem('runtime_failed', 503);
                     }
                 }
@@ -315,74 +316,88 @@ final class DoctorRuntime extends Command
      */
     private function runLegacyExchangeProbes(array $formats, WorkbookExchangeRuntime $exchangeRuntime): bool
     {
-        foreach ($formats as $format) {
-            try {
-                if ($format === 'csv') {
-                    $csvIn = "a,b\n1,42\n";
-                    $imp = $exchangeRuntime->exchange((object) [
-                        'version' => 1,
-                        'request_id' => (string) Str::uuid(),
-                        'operation' => 'import',
-                        'format' => 'csv',
-                        'profile_id' => WorkbookCodec::PROFILE,
-                        'input_b64' => base64_encode($csvIn),
-                        'input_sha256' => hash('sha256', $csvIn),
-                        'options' => new stdClass,
-                    ]);
-                    $wbJson = ExchangeWire::decodeOutput($imp);
-                    $wbObj = StrictJson::decode($wbJson);
-                    if (!$wbObj instanceof stdClass || $this->cellValue($wbObj, 'sheet_1', '1', '1') !== 42) {
-                        return false;
+        $prevTimeout = config('vaulter-sheets.runtime_timeout_seconds', 25);
+        $prevProbeMax = config('vaulter-sheets.runtime_probe_max_bytes');
+        config([
+            'vaulter-sheets.runtime_timeout_seconds' => self::PROBE_TIMEOUT_SECONDS,
+            'vaulter-sheets.runtime_probe_max_bytes' => self::MAX_CAPABILITIES_BYTES,
+        ]);
+
+        try {
+            foreach ($formats as $format) {
+                try {
+                    if ($format === 'csv') {
+                        $csvIn = "a,b\n1,42\n";
+                        $imp = $exchangeRuntime->exchange((object) [
+                            'version' => 1,
+                            'request_id' => (string) Str::uuid(),
+                            'operation' => 'import',
+                            'format' => 'csv',
+                            'profile_id' => WorkbookCodec::PROFILE,
+                            'input_b64' => base64_encode($csvIn),
+                            'input_sha256' => hash('sha256', $csvIn),
+                            'options' => new stdClass,
+                        ]);
+                        $wbJson = ExchangeWire::decodeOutput($imp);
+                        $wbObj = StrictJson::decode($wbJson);
+                        if (!$wbObj instanceof stdClass || $this->cellValue($wbObj, 'sheet_1', '1', '1') !== 42) {
+                            return false;
+                        }
+                        $exp = $exchangeRuntime->exchange((object) [
+                            'version' => 1,
+                            'request_id' => (string) Str::uuid(),
+                            'operation' => 'export',
+                            'format' => 'csv',
+                            'profile_id' => WorkbookCodec::PROFILE,
+                            'input_b64' => base64_encode($wbJson),
+                            'input_sha256' => hash('sha256', $wbJson),
+                            'options' => new stdClass,
+                        ]);
+                        $csvOut = ExchangeWire::decodeOutput($exp);
+                        if (!str_contains($csvOut, '42')) {
+                            return false;
+                        }
+                    } else {
+                        $wb = $this->probeWorkbook(['t' => 2, 'v' => 42]);
+                        $wbJson = CanonicalJson::encode($wb);
+                        $exp = $exchangeRuntime->exchange((object) [
+                            'version' => 1,
+                            'request_id' => (string) Str::uuid(),
+                            'operation' => 'export',
+                            'format' => 'xlsx',
+                            'profile_id' => WorkbookCodec::PROFILE,
+                            'input_b64' => base64_encode($wbJson),
+                            'input_sha256' => hash('sha256', $wbJson),
+                            'options' => new stdClass,
+                        ]);
+                        $xlsxBytes = ExchangeWire::decodeOutput($exp);
+                        if (!str_starts_with($xlsxBytes, 'PK')) {
+                            return false;
+                        }
+                        $imp = $exchangeRuntime->exchange((object) [
+                            'version' => 1,
+                            'request_id' => (string) Str::uuid(),
+                            'operation' => 'import',
+                            'format' => 'xlsx',
+                            'profile_id' => WorkbookCodec::PROFILE,
+                            'input_b64' => base64_encode($xlsxBytes),
+                            'input_sha256' => hash('sha256', $xlsxBytes),
+                            'options' => new stdClass,
+                        ]);
+                        $importedObj = StrictJson::decode(ExchangeWire::decodeOutput($imp));
+                        if (!$importedObj instanceof stdClass || $this->cellValue($importedObj, 'sheet_1', '0', '0') !== 42) {
+                            return false;
+                        }
                     }
-                    $exp = $exchangeRuntime->exchange((object) [
-                        'version' => 1,
-                        'request_id' => (string) Str::uuid(),
-                        'operation' => 'export',
-                        'format' => 'csv',
-                        'profile_id' => WorkbookCodec::PROFILE,
-                        'input_b64' => base64_encode($wbJson),
-                        'input_sha256' => hash('sha256', $wbJson),
-                        'options' => new stdClass,
-                    ]);
-                    $csvOut = ExchangeWire::decodeOutput($exp);
-                    if (!str_contains($csvOut, '42')) {
-                        return false;
-                    }
-                } else {
-                    $wb = $this->probeWorkbook(['t' => 2, 'v' => 42]);
-                    $wbJson = CanonicalJson::encode($wb);
-                    $exp = $exchangeRuntime->exchange((object) [
-                        'version' => 1,
-                        'request_id' => (string) Str::uuid(),
-                        'operation' => 'export',
-                        'format' => 'xlsx',
-                        'profile_id' => WorkbookCodec::PROFILE,
-                        'input_b64' => base64_encode($wbJson),
-                        'input_sha256' => hash('sha256', $wbJson),
-                        'options' => new stdClass,
-                    ]);
-                    $xlsxBytes = ExchangeWire::decodeOutput($exp);
-                    if (!str_starts_with($xlsxBytes, 'PK')) {
-                        return false;
-                    }
-                    $imp = $exchangeRuntime->exchange((object) [
-                        'version' => 1,
-                        'request_id' => (string) Str::uuid(),
-                        'operation' => 'import',
-                        'format' => 'xlsx',
-                        'profile_id' => WorkbookCodec::PROFILE,
-                        'input_b64' => base64_encode($xlsxBytes),
-                        'input_sha256' => hash('sha256', $xlsxBytes),
-                        'options' => new stdClass,
-                    ]);
-                    $importedObj = StrictJson::decode(ExchangeWire::decodeOutput($imp));
-                    if (!$importedObj instanceof stdClass || $this->cellValue($importedObj, 'sheet_1', '0', '0') !== 42) {
-                        return false;
-                    }
+                } catch (WorkbookProblem|WireException) {
+                    return false;
                 }
-            } catch (WorkbookProblem|WireException) {
-                return false;
             }
+        } finally {
+            config([
+                'vaulter-sheets.runtime_timeout_seconds' => $prevTimeout,
+                'vaulter-sheets.runtime_probe_max_bytes' => $prevProbeMax,
+            ]);
         }
 
         return true;

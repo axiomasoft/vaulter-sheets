@@ -26,7 +26,11 @@ async function main(): Promise<void> {
     assertInstalledProfile();
     const limits = parseRuntimeLimits();
     if (process.argv.includes('--capabilities')) {
-        const probe = await processFrame(createReadinessProbe(), Math.max(limits.messageBytes, 4096));
+        const probe = await processFrame(
+            createReadinessProbe(),
+            Math.max(limits.messageBytes, 4096),
+            Math.max(limits.snapshotBytes, 4096),
+        );
         if (!isReadinessProbeResult(probe)) {
             throw new Error('vaulter-sheets-runtime readiness probe failed');
         }
@@ -44,7 +48,7 @@ async function main(): Promise<void> {
         }
         chunks.push(chunk);
     }
-    const response = await processFrame(Buffer.concat(chunks), limits.messageBytes);
+    const response = await processFrame(Buffer.concat(chunks), limits.messageBytes, limits.snapshotBytes);
     const serialized = JSON.stringify(response) + '\n';
     if (Buffer.byteLength(serialized, 'utf8') > limits.messageBytes) {
         process.stdout.write(compactLimitError(response.request_id, 'response exceeds byte limit', limits.messageBytes));

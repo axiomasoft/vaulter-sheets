@@ -30,6 +30,8 @@ final class NodeWorkbookExchangeRuntime implements WorkbookExchangeRuntime
 
         $timeoutRaw = config('vaulter-sheets.runtime_timeout_seconds', 25);
         $timeout = is_int($timeoutRaw) || is_float($timeoutRaw) ? (float) $timeoutRaw : 25.0;
+        $probeMax = config('vaulter-sheets.runtime_probe_max_bytes');
+        $maxStdoutBytes = is_int($probeMax) && $probeMax > 0 ? min($limits->messageBytes, $probeMax) : $limits->messageBytes;
 
         $process = new Process($command, env: $limits->childEnvironment());
         $process->setInput($payload);
@@ -37,10 +39,10 @@ final class NodeWorkbookExchangeRuntime implements WorkbookExchangeRuntime
         $stdout = '';
         $process->disableOutput();
         try {
-            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $limits): void {
+            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $maxStdoutBytes): void {
                 if ($channel === Process::OUT) {
                     $stdout .= $chunk;
-                    if (strlen($stdout) > $limits->messageBytes) {
+                    if (strlen($stdout) > $maxStdoutBytes) {
                         throw new WorkbookProblem('runtime_failed', 503);
                     }
                 }

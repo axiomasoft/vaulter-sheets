@@ -156,6 +156,79 @@ test('VX01 enforces M=1048576, H=65536 and directional limits I/S/O', async () =
         smallLimits,
     );
     assert.equal(overExportResp.ok ? null : overExportResp.error.code, 'limit_exceeded');
+
+    // VX01 rejects payload > I even when metadata carries non-empty input_b64, and forbids input_b64 ambiguity
+    const tinyImportLimits = parseRuntimeLimits({
+        SHEETS_MAX_MESSAGE_BYTES: '1048576',
+        SHEETS_MAX_SNAPSHOT_BYTES: '2048',
+        SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '4',
+        SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '1024',
+        SHEETS_EXCHANGE_FORMATS: 'csv',
+    });
+    const smallCsv = Buffer.from('a\n1\n', 'utf8'); // 4 bytes <= I=4
+    const fiveByteCsv = Buffer.from('a,b\n1', 'utf8'); // 5 bytes > I=4
+    const ambiguousOverI = encodeExchangeStreamFrame(
+        {
+            version: 1,
+            request_id: 'ambiguous-over-i',
+            operation: 'import',
+            format: 'csv',
+            profile_id: WIRE_PROFILE.id,
+            input_b64: smallCsv.toString('base64'),
+            input_sha256: sha256Hex(smallCsv),
+            options: {},
+        },
+        fiveByteCsv,
+    );
+    const ambiguousOverIRes = await processExchangeFrame(ambiguousOverI, tinyImportLimits.formats, tinyImportLimits);
+    assert.equal(ambiguousOverIRes.ok ? null : ambiguousOverIRes.error.code, 'limit_exceeded');
+
+    const ambiguousSameSize = encodeExchangeStreamFrame(
+        {
+            version: 1,
+            request_id: 'ambiguous-same',
+            operation: 'import',
+            format: 'csv',
+            profile_id: WIRE_PROFILE.id,
+            input_b64: smallCsv.toString('base64'),
+            input_sha256: sha256Hex(smallCsv),
+            options: {},
+        },
+        smallCsv,
+    );
+    const ambiguousSameRes = await processExchangeFrame(ambiguousSameSize, smallLimits.formats, smallLimits);
+    assert.equal(ambiguousSameRes.ok ? null : ambiguousSameRes.error.code, 'invalid_message');
+
+    const emptyPayloadWithB64 = encodeExchangeStreamFrame(
+        {
+            version: 1,
+            request_id: 'empty-payload-b64',
+            operation: 'import',
+            format: 'csv',
+            profile_id: WIRE_PROFILE.id,
+            input_b64: smallCsv.toString('base64'),
+            input_sha256: sha256Hex(smallCsv),
+            options: {},
+        },
+        Buffer.alloc(0),
+    );
+    const emptyPayloadRes = await processExchangeFrame(emptyPayloadWithB64, smallLimits.formats, smallLimits);
+    assert.equal(emptyPayloadRes.ok ? null : emptyPayloadRes.error.code, 'invalid_message');
+
+    const overExportPayloadVx01 = encodeExchangeStreamFrame(
+        {
+            version: 1,
+            request_id: 'vx01-over-s',
+            operation: 'export',
+            format: 'csv',
+            profile_id: WIRE_PROFILE.id,
+            input_sha256: sha256Hex(Buffer.from(JSON.stringify(workbook))),
+            options: {},
+        },
+        Buffer.from(JSON.stringify(workbook)),
+    );
+    const overExportVx01Res = await processExchangeFrame(overExportPayloadVx01, smallSnapshot.formats, smallSnapshot);
+    assert.equal(overExportVx01Res.ok ? null : overExportVx01Res.error.code, 'limit_exceeded');
 });
 
 test('parseRuntimeLimits validates defaults, inheritance, formats sorting, and strict bounds', () => {
@@ -197,9 +270,15 @@ test('parseRuntimeLimits validates defaults, inheritance, formats sorting, and s
 
     for (const badEnv of [
         {SHEETS_MAX_SNAPSHOT_BYTES: '0'},
+        {SHEETS_MAX_SNAPSHOT_BYTES: '0500'},
+        {SHEETS_MAX_SNAPSHOT_BYTES: '00'},
         {SHEETS_MAX_MESSAGE_BYTES: '1023'},
+        {SHEETS_MAX_MESSAGE_BYTES: '016384'},
         {SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '0'},
+        {SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '0500'},
         {SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '0'},
+        {SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '0500'},
+        {SHEETS_EXCHANGE_MAX_BYTES: '0500'},
         {SHEETS_EXCHANGE_MAX_BYTES: '2097152.9'},
         {SHEETS_EXCHANGE_MAX_BYTES: 'lots'},
         {SHEETS_EXCHANGE_FORMATS: 'csv,ods'},

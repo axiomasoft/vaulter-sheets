@@ -240,7 +240,7 @@ final readonly class WorkbookLimits
             $parsed = $raw;
         } elseif (is_string($raw)) {
             $trimmed = trim($raw);
-            if ($trimmed !== '' && preg_match('/^-?\d+$/D', $trimmed) === 1) {
+            if ($trimmed !== '' && preg_match('/^(?:0|-?[1-9]\d*)$/D', $trimmed) === 1) {
                 $filtered = filter_var($trimmed, FILTER_VALIDATE_INT);
                 if (is_int($filtered)) {
                     $parsed = $filtered;

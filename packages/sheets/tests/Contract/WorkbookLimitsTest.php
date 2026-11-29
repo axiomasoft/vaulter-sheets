@@ -116,14 +116,20 @@ it('resolves defaults, incomplete published config, inheritance, sorting and str
     $invalidCases = [
         ['max_snapshot_bytes' => 0],
         ['max_snapshot_bytes' => '0'],
+        ['max_snapshot_bytes' => '0500'],
+        ['max_snapshot_bytes' => '00'],
         ['max_snapshot_bytes' => '12.5'],
         ['max_snapshot_bytes' => 'abc'],
         ['max_message_bytes' => 1023],
+        ['max_message_bytes' => '016384'],
         ['max_message_bytes' => 134_217_729],
         ['max_message_bytes' => 16_384, 'max_snapshot_bytes' => 16_384],
         ['exchange' => ['max_import_bytes' => 0]],
+        ['exchange' => ['max_import_bytes' => '0500']],
         ['exchange' => ['max_export_bytes' => 0]],
+        ['exchange' => ['max_export_bytes' => '0500']],
         ['exchange' => ['max_bytes' => 0]],
+        ['exchange' => ['max_bytes' => '0500']],
         ['exchange' => ['formats' => 'csv,ods']],
         ['exchange' => ['formats' => ['ods']]],
         ['max_message_bytes' => 1_048_576, 'max_snapshot_bytes' => 983_033, 'exchange' => ['formats' => ['csv'], 'max_import_bytes' => 983_032, 'max_export_bytes' => 983_032]],
@@ -534,4 +540,228 @@ it('enforces M=16384 transport boundaries in PHP CLI, HTTP gzip, and VX01 wire',
     $overMetaResp = 'VX01'.pack('N', 65_537).str_repeat(' ', 65_537);
     expect(static fn (): stdClass => ExchangeWire::response($overMetaResp, (object) ['request_id' => 'vx', 'operation' => 'export', 'format' => 'csv']))
         ->toThrow(WorkbookProblem::class, 'limit_exceeded');
+});
+
+it('streams multi-member and >M compressed gzip payloads up to M uncompressed bytes in BoundedHttpStream', function (): void {
+    $limit = 1_024;
+    $tokenFile = tempnam(sys_get_temp_dir(), 'sheets-http-gzip-');
+    expect($tokenFile)->toBeString();
+    file_put_contents($tokenFile, 'test-token');
+
+    try {
+        config([
+            'vaulter-sheets.runtime_url' => 'http://gzip-limits.test',
+            'vaulter-sheets.runtime_token_file' => $tokenFile,
+            'vaulter-sheets.max_message_bytes' => $limit,
+            'vaulter-sheets.max_snapshot_bytes' => $limit - 1,
+            'vaulter-sheets.exchange.formats' => [],
+        ]);
+
+        // Use a valid 1024-byte JSON+LF payload whose incompressible random value makes gzencode > 1024 bytes.
+        $basePayload = [
+            'version' => 1,
+            'request_id' => 'gz-1',
+            'ok' => true,
+            'operation' => 'read',
+            'base_sha256' => str_repeat('a', 64),
+            'calculation' => ['state' => 'ready', 'source_sha256' => str_repeat('a', 64)],
+            'data' => ['ranges' => [['sheet_id' => 'grid', 'range' => 'B1:B1', 'cells' => [['a1' => 'B1', 'value' => '']]]]],
+        ];
+        $emptyLen = strlen(json_encode($basePayload, JSON_THROW_ON_ERROR)."\n");
+        $chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_';
+        $randomVal = '';
+        for ($i = 0; $i < $limit - $emptyLen; $i++) {
+            $randomVal .= $chars[random_int(0, 63)];
+        }
+        $basePayload['data']['ranges'][0]['cells'][0]['value'] = $randomVal;
+        $exactLine = json_encode($basePayload, JSON_THROW_ON_ERROR)."\n";
+        expect(strlen($exactLine))->toBe($limit);
+
+        $gzExpandedWire = gzencode($exactLine, 0);
+        expect(is_string($gzExpandedWire))->toBeTrue()
+            ->and(strlen($gzExpandedWire))->toBe(1_047);
+
+        // Multi-member gzip <= M (part1 = 15 bytes, total = 1024 bytes)
+        $part1 = substr($exactLine, 0, 15);
+        $part2 = substr($exactLine, 15);
+        $multiOk = gzencode($part1).gzencode($part2);
+        expect(is_string($multiOk))->toBeTrue();
+
+        // Multi-member gzip where compressed is small (< 1024) but total decompressed is 1039 (> 1024)
+        $compressibleLine = str_replace($randomVal, str_repeat('z', strlen($randomVal) + 15), $exactLine);
+        expect(strlen($compressibleLine))->toBe(1_039);
+        $multiOver = gzencode(substr($compressibleLine, 0, 15)).gzencode(substr($compressibleLine, 15));
+        expect(is_string($multiOver))->toBeTrue()
+            ->and(strlen($multiOver))->toBeLessThan($limit);
+
+        // Truncated gzip and trailing garbage after a valid gzip member
+        $truncated = substr((string) $gzExpandedWire, 0, -4);
+        $trailingGarbage = $gzExpandedWire.'NOTGZIP';
+
+        $shortReq = (object) [
+            'version' => 1,
+            'request_id' => 'gz-1',
+            'operation' => 'read',
+            'profile_id' => WorkbookCodec::PROFILE,
+            'base' => (object) ['generation' => 0, 'position' => 0, 'sha256' => str_repeat('a', 64)],
+            'workbook' => (object) ['format_version' => 2, 'profile' => WorkbookCodec::profile(), 'native' => (object) [], 'tables' => []],
+            'selector' => (object) ['ranges' => [(object) ['sheet_id' => 'grid', 'range' => 'B1:B1']]],
+        ];
+
+        $mode = 'wire_over_m';
+        Http::fake([
+            'gzip-limits.test/v1/operations' => static function () use (&$mode, $gzExpandedWire, $multiOk, $multiOver, $truncated, $trailingGarbage) {
+                return match ($mode) {
+                    'wire_over_m' => Http::response((string) $gzExpandedWire, 200, ['Content-Encoding' => 'gzip']),
+                    'multi_ok' => Http::response($multiOk, 200, ['Content-Encoding' => 'gzip']),
+                    'multi_over' => Http::response($multiOver, 200, ['Content-Encoding' => 'gzip']),
+                    'truncated' => Http::response($truncated, 200, ['Content-Encoding' => 'gzip']),
+                    'garbage' => Http::response($trailingGarbage, 200, ['Content-Encoding' => 'gzip']),
+                };
+            },
+        ]);
+
+        expect(app(HttpWorkbookRuntime::class)->exchange($shortReq)->ok)->toBeTrue();
+
+        $mode = 'multi_ok';
+        $multiRes = app(HttpWorkbookRuntime::class)->exchange($shortReq);
+        expect($multiRes->ok)->toBeTrue()
+            ->and($multiRes->data->ranges[0]->cells[0]->value)->toBe($randomVal);
+
+        foreach (['multi_over', 'truncated', 'garbage'] as $badMode) {
+            $mode = $badMode;
+            expect(static fn () => app(HttpWorkbookRuntime::class)->exchange($shortReq))
+                ->toThrow(WorkbookProblem::class, 'runtime_failed');
+        }
+    } finally {
+        @unlink($tokenFile);
+    }
+});
+
+it('handles M=1024 S=1023 and enforces diagnostic timeout and stdout caps in doctor-runtime after legacy detection', function (): void {
+    $legacyCliScript = writeTempNodeScript(<<<'JS_WRAP'
+    const fs = require('node:fs');
+    const input = fs.readFileSync(0, 'utf8');
+    if (input === '') {
+        process.stdout.write(JSON.stringify({version: 1, request_id: null, ok: false, error: {code: 'invalid_message', message: 'lf'}}) + '\n');
+        process.exit(0);
+    }
+    const req = JSON.parse(input);
+    process.stdout.write(JSON.stringify({
+        version: 1, request_id: req.request_id, ok: true, operation: 'read', base_sha256: req.base.sha256,
+        calculation: {state: 'ready', source_sha256: req.base.sha256},
+        data: {ranges: [{sheet_id: 'health', range: 'A1:A1', cells: [{a1: 'A1', value: 2}]}]},
+    }) + '\n');
+    JS_WRAP);
+
+    $oversizedProbeCli = writeTempNodeScript(<<<'JS_WRAP'
+    const fs = require('node:fs');
+    const input = fs.readFileSync(0, 'utf8');
+    if (input === '') {
+        process.stdout.write(JSON.stringify({version: 1, request_id: null, ok: false, error: {code: 'invalid_message', message: 'lf'}}) + '\n');
+        process.exit(0);
+    }
+    process.stdout.write('x'.repeat(8192) + '\n');
+    JS_WRAP);
+
+    $slowExchangeScript = writeTempNodeScript('setTimeout(() => {}, 10000);');
+    $oversizedExchangeScript = writeTempNodeScript('process.stdout.write("x".repeat(8192) + "\\n");');
+
+    try {
+        // 1. Valid minimal config M=1024, S=1023 against new CLI -> runtime ok (exit 0)
+        config([
+            'vaulter-sheets.runtime_url' => null,
+            'vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/src/cli.ts'],
+            'vaulter-sheets.max_message_bytes' => 1_024,
+            'vaulter-sheets.max_snapshot_bytes' => 1_023,
+            'vaulter-sheets.exchange.formats' => [],
+        ]);
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime ok')
+            ->assertExitCode(0);
+
+        // 2. Valid minimal config M=1024, S=1023 against legacy CLI -> catches probe WorkbookProblem cleanly -> runtime_unavailable (exit 1)
+        config(['vaulter-sheets.runtime_command' => ['node', $legacyCliScript]]);
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime_unavailable')
+            ->assertExitCode(1);
+
+        // 3. Legacy CLI read probe stdout exceeding 4096 bytes under M=8 MiB is stopped cleanly
+        config([
+            'vaulter-sheets.runtime_command' => ['node', $oversizedProbeCli],
+            'vaulter-sheets.max_snapshot_bytes' => 7 * 1024 * 1024,
+            'vaulter-sheets.max_message_bytes' => 8 * 1024 * 1024,
+        ]);
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime_unavailable')
+            ->assertExitCode(1);
+
+        // 4. Legacy exchange probe inherits 5s timeout (not 25s) and 4096B stdout bound, and restores runtime_timeout_seconds
+        config([
+            'vaulter-sheets.runtime_command' => ['node', $legacyCliScript],
+            'vaulter-sheets.runtime_timeout_seconds' => 25,
+            'vaulter-sheets.exchange.formats' => ['csv'],
+            'vaulter-sheets.exchange.max_import_bytes' => 1_048_576,
+            'vaulter-sheets.exchange.max_export_bytes' => 1_048_576,
+            'vaulter-sheets.exchange.command' => ['node', $oversizedExchangeScript],
+        ]);
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime_unavailable')
+            ->assertExitCode(1);
+        expect(config('vaulter-sheets.runtime_timeout_seconds'))->toBe(25)
+            ->and(config('vaulter-sheets.runtime_probe_max_bytes'))->toBeNull();
+
+        config(['vaulter-sheets.exchange.command' => ['node', $slowExchangeScript]]);
+        $startedAt = microtime(true);
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime_unavailable')
+            ->assertExitCode(1);
+        $elapsed = microtime(true) - $startedAt;
+        expect($elapsed)->toBeLessThan(9.0)
+            ->and(config('vaulter-sheets.runtime_timeout_seconds'))->toBe(25);
+    } finally {
+        @unlink($legacyCliScript);
+        @unlink($oversizedProbeCli);
+        @unlink($slowExchangeScript);
+        @unlink($oversizedExchangeScript);
+    }
+});
+
+it('enforces S and supports sparse read > 7 MiB at default M=64 MiB through NodeWorkbookRuntime', function (): void {
+    config([
+        'vaulter-sheets.runtime_url' => null,
+        'vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/src/cli.ts'],
+        'vaulter-sheets.max_message_bytes' => 16_384,
+        'vaulter-sheets.max_snapshot_bytes' => 500,
+        'vaulter-sheets.exchange.formats' => [],
+    ]);
+    expect(static fn () => app(NodeWorkbookRuntime::class)->exchange(limitsReadRequest('x', 'A1:A1')))
+        ->toThrow(WorkbookProblem::class, 'limit_exceeded');
+
+    config([
+        'vaulter-sheets.max_message_bytes' => 67_108_864,
+        'vaulter-sheets.max_snapshot_bytes' => 33_554_432,
+    ]);
+    $workbook = limitsReadWorkbook('');
+    $grid = $workbook->native->sheets->grid;
+    $grid->rowCount = 250;
+    $cellData = new stdClass;
+    $cellValue = str_repeat('v', 35_000);
+    for ($r = 0; $r < 240; $r++) {
+        $cellData->{(string) $r} = (object) ['0' => (object) ['v' => $cellValue, 't' => 1]];
+    }
+    $grid->cellData = $cellData;
+    $sparseReq = (object) [
+        'version' => 1,
+        'request_id' => 'php-sparse-big',
+        'operation' => 'read',
+        'profile_id' => WorkbookCodec::PROFILE,
+        'base' => (object) ['generation' => 0, 'position' => 0, 'sha256' => CanonicalJson::sha256($workbook)],
+        'workbook' => $workbook,
+        'selector' => (object) ['ranges' => [(object) ['sheet_id' => 'grid', 'range' => 'A1:A240']], 'sparse' => true],
+    ];
+    $sparseRes = app(NodeWorkbookRuntime::class)->exchange($sparseReq);
+    expect($sparseRes->ok)->toBeTrue()
+        ->and(count($sparseRes->data->ranges[0]->cells))->toBe(240)
+        ->and(strlen(CanonicalJson::encode($sparseRes)))->toBeGreaterThan(7 * 1024 * 1024);
 });

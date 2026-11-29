@@ -32,6 +32,8 @@ final class HttpWorkbookExchangeRuntime implements WorkbookExchangeRuntime
         $payload = ExchangeWire::streamRequest($request);
         $timeoutRaw = config('vaulter-sheets.runtime_timeout_seconds', 25);
         $timeout = is_int($timeoutRaw) || is_float($timeoutRaw) ? (float) $timeoutRaw : 25.0;
+        $probeMax = config('vaulter-sheets.runtime_probe_max_bytes');
+        $maxResponseBytes = is_int($probeMax) && $probeMax > 0 ? min($limits->messageBytes, $probeMax) : $limits->messageBytes;
 
         try {
             $response = Http::withToken($token)
@@ -45,8 +47,8 @@ final class HttpWorkbookExchangeRuntime implements WorkbookExchangeRuntime
                 ->post($url.'/v1/exchange');
 
             return match ($response->status()) {
-                200 => ExchangeWire::response(BoundedHttpStream::read($response, $limits->messageBytes), $request),
-                404 => self::handleNotFound(BoundedHttpStream::read($response, $limits->messageBytes)),
+                200 => ExchangeWire::response(BoundedHttpStream::read($response, $maxResponseBytes), $request),
+                404 => self::handleNotFound(BoundedHttpStream::read($response, $maxResponseBytes)),
                 413 => throw new WorkbookProblem('limit_exceeded', 413),
                 504 => throw new WorkbookProblem('calculation_pending', 503),
                 default => throw new WorkbookProblem('runtime_failed', 503),

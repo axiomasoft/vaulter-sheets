@@ -4,13 +4,35 @@ import {WireError, parseStrict, type Json, type Response} from './protocol.ts';
 
 export const MAX_MESSAGE_BYTES = DEFAULT_MESSAGE_BYTES;
 
+function compactResponseLimitError(requestId: string | null, maxMessageBytes: number): Response {
+    const withId: Response = {
+        version: 1,
+        request_id: requestId,
+        ok: false,
+        error: {code: 'limit_exceeded', message: 'response exceeds byte limit'},
+    };
+    if (Buffer.byteLength(JSON.stringify(withId) + '\n', 'utf8') <= maxMessageBytes) {
+        return withId;
+    }
+    return {
+        version: 1,
+        request_id: null,
+        ok: false,
+        error: {code: 'limit_exceeded', message: 'response exceeds byte limit'},
+    };
+}
+
 export async function processFrame(
     bytes: Uint8Array,
-    maxMessageBytes: number = parseRuntimeLimits().messageBytes,
+    maxMessageBytes?: number,
+    maxSnapshotBytes?: number,
 ): Promise<Response> {
+    const defaults = (maxMessageBytes === undefined || maxSnapshotBytes === undefined) ? parseRuntimeLimits() : null;
+    const resolvedMessageBytes = maxMessageBytes ?? defaults!.messageBytes;
+    const resolvedSnapshotBytes = maxSnapshotBytes ?? defaults!.snapshotBytes;
     let requestId: string | null = null;
     try {
-        if (bytes.length > maxMessageBytes) throw new WireError('limit_exceeded', 'message exceeds byte limit');
+        if (bytes.length > resolvedMessageBytes) throw new WireError('limit_exceeded', 'message exceeds byte limit');
         if (bytes.at(-1) !== 10) throw new WireError('invalid_message', 'message must end with LF');
         let text: string;
         try {
@@ -23,7 +45,14 @@ export async function processFrame(
         if (message && typeof message === 'object' && !Array.isArray(message) && typeof message.request_id === 'string') {
             requestId = message.request_id;
         }
-        return await runOperation(message);
+        const response = await runOperation(message, undefined, undefined, {
+            messageBytes: resolvedMessageBytes,
+            snapshotBytes: resolvedSnapshotBytes,
+        });
+        if (Buffer.byteLength(JSON.stringify(response) + '\n', 'utf8') > resolvedMessageBytes) {
+            return compactResponseLimitError(requestId, resolvedMessageBytes);
+        }
+        return response;
     } catch (error) {
         if (!(error instanceof WireError)) throw error;
         return {version: 1, request_id: requestId, ok: false, error: {code: error.code, message: error.message, ...(error.detail ? {detail: error.detail} : {})}};

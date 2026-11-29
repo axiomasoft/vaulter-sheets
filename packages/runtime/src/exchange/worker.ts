@@ -150,6 +150,7 @@ export async function runExchange(
     message: Json,
     enabledFormats: readonly ExchangeFormat[],
     limits: RuntimeLimits = parseRuntimeLimits(),
+    binaryPayload?: Buffer,
 ): Promise<ExchangeResponse> {
     const request = decodeExchangeRequest(message);
     if (request.profile_id !== WIRE_PROFILE.id) {
@@ -160,7 +161,10 @@ export async function runExchange(
     }
 
     const maxInputBytes = request.operation === 'import' ? limits.importBytes : limits.snapshotBytes;
-    const inputBytes = decodeBase64Strict(request.input_b64, maxInputBytes);
+    if (binaryPayload !== undefined && binaryPayload.length > maxInputBytes) {
+        throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${maxInputBytes} bytes`);
+    }
+    const inputBytes = binaryPayload ?? decodeBase64Strict(request.input_b64, maxInputBytes);
     const actualSha = createHash('sha256').update(inputBytes).digest('hex');
     if (actualSha !== request.input_sha256) {
         throw new ExchangeError('base_mismatch', 'input bytes do not match input_sha256', {expected: request.input_sha256, actual: actualSha});
@@ -216,14 +220,24 @@ export async function processExchangeFrame(
         const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         if (buf.length >= 4 && buf.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC)) {
             const {meta, payload} = decodeExchangeStreamFrame(buf, limits.messageBytes, limits.metadataReserveBytes);
-            if (meta && typeof meta === 'object' && !Array.isArray(meta) && typeof meta.request_id === 'string') {
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+                throw new ExchangeError('invalid_message', 'exchange message must be an object');
+            }
+            if (typeof meta.request_id === 'string') {
                 requestId = meta.request_id;
             }
-            const metaObj = (meta && typeof meta === 'object' && !Array.isArray(meta)) ? {...meta} as JsonObject : {};
-            if (metaObj.input_b64 === undefined || metaObj.input_b64 === '') {
-                metaObj.input_b64 = payload.toString('base64');
+            const metaObj = {...meta} as JsonObject;
+            if (metaObj.operation === 'import' && payload.length > limits.importBytes) {
+                throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${limits.importBytes} bytes`);
             }
-            return await runExchange(metaObj, enabledFormats, limits);
+            if (metaObj.operation === 'export' && payload.length > limits.snapshotBytes) {
+                throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${limits.snapshotBytes} bytes`);
+            }
+            if (metaObj.input_b64 !== undefined && metaObj.input_b64 !== '') {
+                throw new ExchangeError('invalid_message', 'VX01 frame must not include non-empty input_b64 in metadata');
+            }
+            metaObj.input_b64 = '';
+            return await runExchange(metaObj, enabledFormats, limits, payload);
         }
         if (bytes.length > limits.messageBytes) {
             throw new ExchangeError('limit_exceeded', 'exchange message exceeds byte limit');

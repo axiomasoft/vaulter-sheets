@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {fork, spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {request as httpRequest} from 'node:http';
 import type {AddressInfo} from 'node:net';
@@ -11,7 +11,7 @@ import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {processFrame} from '../src/frame.ts';
 import {parseRuntimeLimits} from '../src/limits.ts';
 import {decodeRequest} from '../src/operation.ts';
-import {sha256Canonical, type JsonObject} from '../src/protocol.ts';
+import {canonicalize, sha256Canonical, type JsonObject} from '../src/protocol.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE} from '../src/profile.ts';
 import {createRuntimeHttpServer} from '../src/server.ts';
 
@@ -698,5 +698,125 @@ test('enforces M=16384 transport boundaries (including LF), UTF-8 bytes, gzip, C
         assert.equal(JSON.parse(httpDoubleLf.body.toString('utf8')).error.code, 'invalid_message');
     } finally {
         await serverHandle.close();
+    }
+});
+
+test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads > 7 MiB at M=64 MiB, and enforces M in worker before IPC', async () => {
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+
+    // 1. S=500, M=16384 rejects a ~960B canonical workbook on read and CLI/HTTP, while capabilities/readyz remain healthy
+    const smallReqObj = readWithPadding('x', 'A1:A1', 'small-s');
+    const smallReqFrame = frame(smallReqObj);
+    const overSnapDirect = await processFrame(smallReqFrame, 16_384, 500);
+    assert.equal(overSnapDirect.ok ? null : overSnapDirect.error.code, 'limit_exceeded');
+
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const smallSnapEnv = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: '16384',
+        SHEETS_MAX_SNAPSHOT_BYTES: '500',
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const capsSmallS = spawnSync(process.execPath, [cliPath, '--capabilities'], {
+        input: '',
+        env: smallSnapEnv,
+        timeout: 15_000,
+    });
+    assert.equal(capsSmallS.status, 0, capsSmallS.stderr.toString('utf8'));
+    assert.equal(JSON.parse(capsSmallS.stdout.toString('utf8')).limits.snapshot_bytes, 500);
+
+    const cliOverSnap = spawnSync(process.execPath, [cliPath], {
+        input: smallReqFrame,
+        env: smallSnapEnv,
+        timeout: 15_000,
+    });
+    assert.equal(cliOverSnap.status, 0);
+    assert.equal(JSON.parse(cliOverSnap.stdout.toString('utf8')).error.code, 'limit_exceeded');
+
+    // Candidate snapshot exceeding S on apply is also rejected
+    const applyReq = request('apply');
+    const applyCanonicalLen = Buffer.byteLength(canonicalize(applyReq.workbook), 'utf8');
+    applyReq.commands = [{kind: 'set_text', sheet_id: 'detail', row: 10, column: 1, expected: null, value: 'x'.repeat(500)}];
+    const applyOverCandidate = await processFrame(frame(applyReq), 65_536, applyCanonicalLen + 100);
+    assert.equal(applyOverCandidate.ok ? null : applyOverCandidate.error.code, 'limit_exceeded');
+
+    // 2. Default M=64 MiB allows sparse read > 7 MiB (240 populated cells ~8.5 MiB)
+    const bigSparseReq = readWithPadding('', 'A1:A240', 'sparse-big');
+    const bigWb = bigSparseReq.workbook as JsonObject;
+    const grid = ((bigWb.native as JsonObject).sheets as JsonObject).grid as JsonObject;
+    grid.rowCount = 250;
+    const cellPayload = 'v'.repeat(35_000);
+    const cellData: Record<string, JsonObject> = {};
+    for (let r = 0; r < 240; r++) {
+        cellData[String(r)] = {'0': {v: cellPayload, t: 1}};
+    }
+    grid.cellData = cellData;
+    (bigSparseReq.base as JsonObject).sha256 = sha256Canonical(bigWb);
+
+    const regularBigRes = await processFrame(frame(bigSparseReq));
+    assert.equal(regularBigRes.ok, true, JSON.stringify(regularBigRes));
+    const regularBigBytes = frame(regularBigRes).length;
+    assert.ok(regularBigBytes > 7 * 1024 * 1024, `expected > 7 MiB, got ${regularBigBytes}`);
+
+    (bigSparseReq.selector as JsonObject).sparse = true;
+    const sparseBigRes = await processFrame(frame(bigSparseReq));
+    assert.equal(sparseBigRes.ok, true, sparseBigRes.ok ? '' : sparseBigRes.error.message);
+    if (sparseBigRes.ok && sparseBigRes.operation === 'read') {
+        assert.equal(sparseBigRes.data.ranges[0].cells.length, 240);
+        assert.ok(frame(sparseBigRes).length > 7 * 1024 * 1024);
+    }
+
+    // Sparse read exceeding a smaller configured M returns limit_exceeded
+    const sparseOverM = await processFrame(frame(bigSparseReq), 8_500_000);
+    assert.equal(sparseOverM.ok ? null : sparseOverM.error.code, 'limit_exceeded');
+
+    // 3. Worker checks full UTF-8 response frame + LF before IPC process.send
+    const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/worker.ts');
+    const overRespReq = frame(readWithPadding('y'.repeat(9_000), 'B1:B1', 'ipc-over'));
+    assert.ok(overRespReq.length < 16_384);
+    const child = fork(workerPath, {serialization: 'advanced'});
+    try {
+        const ipcMessage = await new Promise<{response?: unknown; limitExceeded?: boolean; requestId?: string | null}>((resolveMsg, rejectMsg) => {
+            child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean; requestId?: string | null}));
+            child.once('error', rejectMsg);
+            child.send({frame: overRespReq, maxBytes: 16_384, maxSnapshotBytes: 32_768});
+        });
+        assert.equal(ipcMessage.limitExceeded, true);
+        assert.equal(ipcMessage.requestId, 'ipc-over');
+        assert.equal(ipcMessage.response, undefined);
+    } finally {
+        child.kill();
+    }
+
+    // Also verify M=1024, S=1023 on CLI --capabilities and HTTP /readyz
+    const minEnv = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: '1024',
+        SHEETS_MAX_SNAPSHOT_BYTES: '1023',
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const capsMin = spawnSync(process.execPath, [cliPath, '--capabilities'], {
+        input: '',
+        env: minEnv,
+        timeout: 15_000,
+    });
+    assert.equal(capsMin.status, 0, capsMin.stderr.toString('utf8'));
+    assert.equal(JSON.parse(capsMin.stdout.toString('utf8')).limits.snapshot_bytes, 1023);
+
+    const minServer = createRuntimeHttpServer({
+        token: 'test-token',
+        limits: parseRuntimeLimits(minEnv),
+        poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 1_024},
+    });
+    await new Promise<void>(resolveListen => minServer.server.listen(0, '127.0.0.1', resolveListen));
+    try {
+        await minServer.readyPromise;
+        assert.equal(minServer.ready(), true);
+        const {port} = minServer.server.address() as AddressInfo;
+        const ready = await fetch(`http://127.0.0.1:${port}/readyz`);
+        assert.equal(ready.status, 200);
+        assert.equal((await ready.json()).limits.snapshot_bytes, 1023);
+    } finally {
+        await minServer.close();
     }
 });

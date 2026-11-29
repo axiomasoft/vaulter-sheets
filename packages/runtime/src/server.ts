@@ -49,6 +49,7 @@ class TransportError extends Error {
 interface Task {
     frame: Buffer;
     maxBytes?: number;
+    maxSnapshotBytes?: number;
     resolve: (response: Response) => void;
     reject: (error: TransportError) => void;
 }
@@ -69,10 +70,16 @@ export class Pool {
         this.config = config;
     }
 
-    run(frame: Buffer, maxBytes?: number): Promise<Response> {
+    run(frame: Buffer, maxBytes?: number, maxSnapshotBytes?: number): Promise<Response> {
         if (this.waiting.length >= this.config.maxQueue) return Promise.reject(new TransportError(503));
         return new Promise((resolve, reject) => {
-            this.waiting.push({frame, ...(maxBytes !== undefined ? {maxBytes} : {}), resolve, reject});
+            this.waiting.push({
+                frame,
+                ...(maxBytes !== undefined ? {maxBytes} : {}),
+                ...(maxSnapshotBytes !== undefined ? {maxSnapshotBytes} : {}),
+                resolve,
+                reject,
+            });
             this.dispatch();
         });
     }
@@ -93,7 +100,13 @@ export class Pool {
         });
         const worker: Worker = {child, tasks: 0};
         this.workers.add(worker);
-        child.on('message', (message: {response?: Response}) => this.finish(worker, message.response ? 200 : 503, message.response));
+        child.on('message', (message: {response?: Response; limitExceeded?: boolean}) => {
+            if (message.limitExceeded) {
+                this.finish(worker, 413);
+                return;
+            }
+            this.finish(worker, message.response ? 200 : 503, message.response);
+        });
         child.on('exit', () => this.finish(worker, 503));
         child.on('error', () => this.finish(worker, 503));
         return worker;
@@ -104,7 +117,7 @@ export class Pool {
         clearTimeout(worker.timer);
         const task = worker.active;
         worker.active = undefined;
-        if (status !== 200 || worker.tasks >= this.config.recycleEvery) {
+        if ((status !== 200 && status !== 413) || worker.tasks >= this.config.recycleEvery) {
             this.workers.delete(worker);
             worker.child.kill();
         }
@@ -122,7 +135,11 @@ export class Pool {
             worker.active = task;
             worker.tasks++;
             worker.timer = setTimeout(() => this.finish(worker, 504), this.config.timeoutMs);
-            worker.child.send({frame: task.frame, ...(task.maxBytes !== undefined ? {maxBytes: task.maxBytes} : {})}, error => {
+            worker.child.send({
+                frame: task.frame,
+                ...(task.maxBytes !== undefined ? {maxBytes: task.maxBytes} : {}),
+                ...(task.maxSnapshotBytes !== undefined ? {maxSnapshotBytes: task.maxSnapshotBytes} : {}),
+            }, error => {
                 if (error && worker.active === task) this.finish(worker, 503);
             });
         }
@@ -194,7 +211,11 @@ export function createRuntimeHttpServer(options: {
     const handleExchange = createExchangeHttpHandler(limits.formats, limits);
     let ready = false;
 
-    const readyPromise = pool.run(createReadinessProbe(), Math.max(limits.messageBytes, 4096)).then(result => {
+    const readyPromise = pool.run(
+        createReadinessProbe(),
+        Math.max(limits.messageBytes, 4096),
+        Math.max(limits.snapshotBytes, 4096),
+    ).then(result => {
         ready = isReadinessProbeResult(result);
     }, () => {
         ready = false;
@@ -233,7 +254,7 @@ export function createRuntimeHttpServer(options: {
         try {
             const start = performance.now();
             const frame = await readRuntimeBody(request, limits.messageBytes);
-            const result = await pool.run(frame, limits.messageBytes);
+            const result = await pool.run(frame, limits.messageBytes, limits.snapshotBytes);
             process.stderr.write(JSON.stringify({request_id: result.request_id, profile: WIRE_PROFILE.id,
                 duration_ms: Math.round(performance.now() - start), bytes: frame.length,
                 result: result.ok ? result.operation : result.error.code}) + '\n');
