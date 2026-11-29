@@ -31,6 +31,7 @@ export async function processFrame(
     const resolvedMessageBytes = maxMessageBytes ?? defaults!.messageBytes;
     const resolvedSnapshotBytes = maxSnapshotBytes ?? defaults!.snapshotBytes;
     let requestId: string | null = null;
+    let response: Response;
     try {
         if (bytes.length > resolvedMessageBytes) throw new WireError('limit_exceeded', 'message exceeds byte limit');
         if (bytes.at(-1) !== 10) throw new WireError('invalid_message', 'message must end with LF');
@@ -45,16 +46,21 @@ export async function processFrame(
         if (message && typeof message === 'object' && !Array.isArray(message) && typeof message.request_id === 'string') {
             requestId = message.request_id;
         }
-        const response = await runOperation(message, undefined, undefined, {
+        response = await runOperation(message, undefined, undefined, {
             messageBytes: resolvedMessageBytes,
             snapshotBytes: resolvedSnapshotBytes,
         });
-        if (Buffer.byteLength(JSON.stringify(response) + '\n', 'utf8') > resolvedMessageBytes) {
-            return compactResponseLimitError(requestId, resolvedMessageBytes);
-        }
-        return response;
     } catch (error) {
         if (!(error instanceof WireError)) throw error;
-        return {version: 1, request_id: requestId, ok: false, error: {code: error.code, message: error.message, ...(error.detail ? {detail: error.detail} : {})}};
+        response = {
+            version: 1,
+            request_id: requestId,
+            ok: false,
+            error: {code: error.code, message: error.message, ...(error.detail ? {detail: error.detail} : {})},
+        };
     }
+    if (Buffer.byteLength(JSON.stringify(response) + '\n', 'utf8') > resolvedMessageBytes) {
+        return compactResponseLimitError(requestId, resolvedMessageBytes);
+    }
+    return response;
 }

@@ -15,7 +15,7 @@ process.on('message', async (message: {frame: Buffer; maxBytes?: number; maxSnap
             && response.error.message === 'response exceeds byte limit';
         await setImmediate();
         if (isResponseLimitError || Buffer.byteLength(serialized, 'utf8') > maxMessageBytes) {
-            process.send?.({limitExceeded: true, requestId: response.request_id});
+            process.send?.({limitExceeded: true});
             return;
         }
         process.send?.({response});

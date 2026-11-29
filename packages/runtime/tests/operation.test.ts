@@ -774,21 +774,22 @@ test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads >
     const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/worker.ts');
     const overRespReq = frame(readWithPadding('y'.repeat(9_000), 'B1:B1', 'ipc-over'));
     assert.ok(overRespReq.length < 16_384);
-    const child = fork(workerPath, {serialization: 'advanced'});
-    try {
-        const ipcMessage = await new Promise<{response?: unknown; limitExceeded?: boolean; requestId?: string | null}>((resolveMsg, rejectMsg) => {
-            child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean; requestId?: string | null}));
-            child.once('error', rejectMsg);
-            child.send({frame: overRespReq, maxBytes: 16_384, maxSnapshotBytes: 32_768});
-        });
-        assert.equal(ipcMessage.limitExceeded, true);
-        assert.equal(ipcMessage.requestId, 'ipc-over');
-        assert.equal(ipcMessage.response, undefined);
-    } finally {
-        child.kill();
-    }
+    const runWorkerIpc = async (payload: {frame: Buffer; maxBytes: number; maxSnapshotBytes: number}) => {
+        const child = fork(workerPath, {serialization: 'advanced'});
+        try {
+            return await new Promise<{response?: unknown; limitExceeded?: boolean; requestId?: string | null}>((resolveMsg, rejectMsg) => {
+                child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean; requestId?: string | null}));
+                child.once('error', rejectMsg);
+                child.send(payload);
+            });
+        } finally {
+            child.kill();
+        }
+    };
+    const ipcMessage = await runWorkerIpc({frame: overRespReq, maxBytes: 16_384, maxSnapshotBytes: 32_768});
+    assert.deepEqual(ipcMessage, {limitExceeded: true});
 
-    // Also verify M=1024, S=1023 on CLI --capabilities and HTTP /readyz
+    // Also verify M=1024, S=1023 on CLI --capabilities, HTTP /readyz, and WireError with long request_id
     const minEnv = {
         ...process.env,
         SHEETS_MAX_MESSAGE_BYTES: '1024',
@@ -803,6 +804,36 @@ test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads >
     assert.equal(capsMin.status, 0, capsMin.stderr.toString('utf8'));
     assert.equal(JSON.parse(capsMin.stdout.toString('utf8')).limits.snapshot_bytes, 1023);
 
+    const longIdPrefix = '{"version":2,"request_id":"';
+    const longIdSuffix = '"}\n';
+    const longId = 'r'.repeat(1024 - longIdPrefix.length - longIdSuffix.length);
+    const longIdErrFrame = Buffer.from(longIdPrefix + longId + longIdSuffix, 'utf8');
+    assert.equal(longIdErrFrame.length, 1024);
+
+    const directLongIdErr = await processFrame(longIdErrFrame, 1024, 1023);
+    assert.equal(directLongIdErr.ok, false);
+    if (!directLongIdErr.ok) {
+        assert.equal(directLongIdErr.error.code, 'limit_exceeded');
+        assert.equal(directLongIdErr.request_id, null);
+    }
+    assert.ok(frame(directLongIdErr).length <= 1024);
+
+    const ipcLongIdErr = await runWorkerIpc({frame: longIdErrFrame, maxBytes: 1024, maxSnapshotBytes: 1023});
+    assert.deepEqual(ipcLongIdErr, {limitExceeded: true});
+    assert.ok(Buffer.byteLength(JSON.stringify(ipcLongIdErr), 'utf8') <= 1024);
+
+    const cliLongIdErr = spawnSync(process.execPath, [cliPath], {
+        input: longIdErrFrame,
+        env: minEnv,
+        timeout: 15_000,
+    });
+    assert.equal(cliLongIdErr.status, 0, cliLongIdErr.stderr.toString('utf8'));
+    assert.ok(cliLongIdErr.stdout.length <= 1024);
+    const parsedCliLongIdErr = JSON.parse(cliLongIdErr.stdout.toString('utf8'));
+    assert.equal(parsedCliLongIdErr.ok, false);
+    assert.equal(parsedCliLongIdErr.error.code, 'limit_exceeded');
+    assert.equal(parsedCliLongIdErr.request_id, null);
+
     const minServer = createRuntimeHttpServer({
         token: 'test-token',
         limits: parseRuntimeLimits(minEnv),
@@ -815,7 +846,12 @@ test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads >
         const {port} = minServer.server.address() as AddressInfo;
         const ready = await fetch(`http://127.0.0.1:${port}/readyz`);
         assert.equal(ready.status, 200);
-        assert.equal((await ready.json()).limits.snapshot_bytes, 1023);
+        assert.equal((await ready.json() as {limits: {snapshot_bytes: number}}).limits.snapshot_bytes, 1023);
+
+        const httpLongIdErr = await rawHttpPost(port, '/v1/operations', longIdErrFrame);
+        assert.equal(httpLongIdErr.status, 413);
+        assert.ok(httpLongIdErr.body.length <= 1024);
+        assert.equal(JSON.parse(httpLongIdErr.body.toString('utf8')).error, 'limit_exceeded');
     } finally {
         await minServer.close();
     }
