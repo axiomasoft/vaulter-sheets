@@ -2,10 +2,17 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {
+    DEFAULT_EXCHANGE_BYTES,
+    DEFAULT_MESSAGE_BYTES,
+    DEFAULT_SNAPSHOT_BYTES,
+    parseRuntimeLimits,
+    RuntimeConfigError,
+} from '../src/limits.ts';
 import {WIRE_PROFILE} from '../src/profile.ts';
 import type {JsonObject} from '../src/protocol.ts';
 import {
-    encodeExchangeStreamFrame, getMaxExchangeBinaryBytes, processExchangeFrame,
+    decodeExchangeStreamFrame, encodeExchangeStreamFrame, processExchangeFrame,
 } from '../src/exchange/worker.ts';
 
 // The exchange worker takes a request from the PHP host either as one JSON line or as a VX01 binary frame,
@@ -93,23 +100,113 @@ test('a VX01 frame carries the request as metadata and the input as raw bytes af
     long.writeUInt32BE(frame.length, 4);
     assert.equal((await refusal(long)).code, 'invalid_message');
     assert.equal((await refusal(Buffer.from('VX01'))).code, 'invalid_message');
-    assert.equal((await refusal(Buffer.concat([Buffer.from('VX01'), Buffer.alloc(4), Buffer.alloc(getMaxExchangeBinaryBytes() + 8 * 1024 * 1024)]))).code, 'limit_exceeded');
+    assert.equal((await refusal(Buffer.concat([Buffer.from('VX01'), Buffer.alloc(4), Buffer.alloc(DEFAULT_MESSAGE_BYTES)]))).code, 'limit_exceeded');
 });
 
-test('SHEETS_EXCHANGE_MAX_BYTES is clamped to 1 MiB .. 128 MiB and falls back to 32 MiB', () => {
-    const before = process.env.SHEETS_EXCHANGE_MAX_BYTES;
-    const at = (value: string | undefined) => {
-        if (value === undefined) delete process.env.SHEETS_EXCHANGE_MAX_BYTES;
-        else process.env.SHEETS_EXCHANGE_MAX_BYTES = value;
-        return getMaxExchangeBinaryBytes();
-    };
-    try {
-        assert.equal(at(undefined), 32 * 1024 * 1024);
-        assert.equal(at('2097152.9'), 2 * 1024 * 1024);
-        assert.equal(at(String(1024 * 1024 - 1)), 32 * 1024 * 1024);
-        assert.equal(at('lots'), 32 * 1024 * 1024);
-        assert.equal(at(String(512 * 1024 * 1024)), 128 * 1024 * 1024);
-    } finally {
-        at(before);
+test('VX01 enforces M=1048576, H=65536 and directional limits I/S/O', async () => {
+    const outer = 1_048_576;
+    const reserve = 65_536;
+    const maxPayload = outer - 8 - reserve; // 983032
+    const emptyMeta = JSON.stringify({padding: ''});
+    const meta = {padding: 'x'.repeat(reserve - Buffer.byteLength(emptyMeta, 'utf8'))};
+    const okFrame = encodeExchangeStreamFrame(meta, Buffer.alloc(maxPayload));
+    assert.equal(okFrame.length, outer);
+    const decoded = decodeExchangeStreamFrame(okFrame, outer, reserve);
+    assert.equal(decoded.payload.length, maxPayload);
+
+    const overMeta = {padding: meta.padding + 'y'};
+    assert.throws(() => decodeExchangeStreamFrame(encodeExchangeStreamFrame(overMeta, Buffer.alloc(maxPayload - 1)), outer, reserve), {
+        code: 'limit_exceeded',
+    });
+    assert.throws(() => decodeExchangeStreamFrame(encodeExchangeStreamFrame(meta, Buffer.alloc(maxPayload + 1)), outer, reserve), {
+        code: 'limit_exceeded',
+    });
+
+    const smallLimits = parseRuntimeLimits({
+        SHEETS_MAX_MESSAGE_BYTES: '1048576',
+        SHEETS_MAX_SNAPSHOT_BYTES: '2048',
+        SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '32',
+        SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '32',
+        SHEETS_EXCHANGE_FORMATS: 'csv',
+    });
+    const okImport = await processExchangeFrame(line(request({}, Buffer.from('a,b\n1,2\n'))), smallLimits.formats, smallLimits);
+    assert.equal(okImport.ok, true);
+    const overImport = await processExchangeFrame(line(request({}, Buffer.from('a,b\n' + 'x'.repeat(30) + '\n'))), smallLimits.formats, smallLimits);
+    assert.equal(overImport.ok ? null : overImport.error.code, 'limit_exceeded');
+
+    const smallSnapshot = parseRuntimeLimits({
+        SHEETS_MAX_MESSAGE_BYTES: '1048576',
+        SHEETS_MAX_SNAPSHOT_BYTES: '500',
+        SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '1024',
+        SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '1024',
+        SHEETS_EXCHANGE_FORMATS: 'csv',
+    });
+    const overImportSnap = await processExchangeFrame(line(request({}, Buffer.from('a,b\n1,2\n'))), smallSnapshot.formats, smallSnapshot);
+    assert.equal(overImportSnap.ok ? null : overImportSnap.error.code, 'limit_exceeded');
+    const overExportReq = await processExchangeFrame(
+        line(request({operation: 'export'}, Buffer.from(JSON.stringify(workbook)))),
+        smallSnapshot.formats,
+        smallSnapshot,
+    );
+    assert.equal(overExportReq.ok ? null : overExportReq.error.code, 'limit_exceeded');
+
+    const overExportResp = await processExchangeFrame(
+        line(request({operation: 'export'}, Buffer.from(JSON.stringify(workbook)))),
+        smallLimits.formats,
+        smallLimits,
+    );
+    assert.equal(overExportResp.ok ? null : overExportResp.error.code, 'limit_exceeded');
+});
+
+test('parseRuntimeLimits validates defaults, inheritance, formats sorting, and strict bounds', () => {
+    const defaults = parseRuntimeLimits({});
+    assert.deepEqual(defaults, {
+        snapshotBytes: DEFAULT_SNAPSHOT_BYTES,
+        messageBytes: DEFAULT_MESSAGE_BYTES,
+        importBytes: DEFAULT_EXCHANGE_BYTES,
+        exportBytes: DEFAULT_EXCHANGE_BYTES,
+        formats: [],
+        metadataReserveBytes: 65_536,
+    });
+
+    const inherited = parseRuntimeLimits({
+        SHEETS_EXCHANGE_MAX_BYTES: '1048576',
+        SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '2097152',
+        SHEETS_EXCHANGE_FORMATS: ' xlsx , CSV , xlsx ',
+    });
+    assert.equal(inherited.importBytes, 1_048_576);
+    assert.equal(inherited.exportBytes, 2_097_152);
+    assert.deepEqual(inherited.formats, ['csv', 'xlsx']);
+
+    const disabledProfile = parseRuntimeLimits({
+        SHEETS_MAX_MESSAGE_BYTES: '16384',
+        SHEETS_MAX_SNAPSHOT_BYTES: '16383',
+        SHEETS_EXCHANGE_FORMATS: '',
+    });
+    assert.equal(disabledProfile.snapshotBytes, 16_383);
+    assert.deepEqual(disabledProfile.formats, []);
+
+    const edgeExchange = parseRuntimeLimits({
+        SHEETS_MAX_MESSAGE_BYTES: '1048576',
+        SHEETS_MAX_SNAPSHOT_BYTES: '983032',
+        SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '983032',
+        SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '983032',
+        SHEETS_EXCHANGE_FORMATS: 'csv',
+    });
+    assert.equal(edgeExchange.metadataReserveBytes, 65_536);
+
+    for (const badEnv of [
+        {SHEETS_MAX_SNAPSHOT_BYTES: '0'},
+        {SHEETS_MAX_MESSAGE_BYTES: '1023'},
+        {SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '0'},
+        {SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '0'},
+        {SHEETS_EXCHANGE_MAX_BYTES: '2097152.9'},
+        {SHEETS_EXCHANGE_MAX_BYTES: 'lots'},
+        {SHEETS_EXCHANGE_FORMATS: 'csv,ods'},
+        {SHEETS_MAX_MESSAGE_BYTES: '1048576', SHEETS_MAX_SNAPSHOT_BYTES: '983033', SHEETS_EXCHANGE_FORMATS: 'csv'},
+        {SHEETS_MAX_MESSAGE_BYTES: '1048576', SHEETS_MAX_SNAPSHOT_BYTES: '983032', SHEETS_EXCHANGE_MAX_IMPORT_BYTES: '983033', SHEETS_EXCHANGE_FORMATS: 'csv'},
+        {SHEETS_MAX_MESSAGE_BYTES: '1048576', SHEETS_MAX_SNAPSHOT_BYTES: '983032', SHEETS_EXCHANGE_MAX_EXPORT_BYTES: '1048575', SHEETS_EXCHANGE_FORMATS: 'csv'},
+    ]) {
+        assert.throws(() => parseRuntimeLimits(badEnv), RuntimeConfigError, JSON.stringify(badEnv));
     }
 });

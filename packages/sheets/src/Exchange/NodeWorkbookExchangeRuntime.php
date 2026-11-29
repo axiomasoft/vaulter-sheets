@@ -8,6 +8,7 @@ use stdClass;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Exception\RuntimeException;
 use Symfony\Component\Process\Process;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
 use Vaulter\Sheets\Data\WorkbookProblem;
 
@@ -24,27 +25,22 @@ final class NodeWorkbookExchangeRuntime implements WorkbookExchangeRuntime
             $command = ['vaulter-sheets-exchange'];
         }
 
-        $rawFormats = config('vaulter-sheets.exchange.formats', []);
-        $formats = is_array($rawFormats)
-            ? array_values(array_filter(array_map(
-                static fn (mixed $item): string => is_string($item) ? strtolower(trim($item)) : '',
-                $rawFormats,
-            ), static fn (string $f): bool => in_array($f, ['csv', 'xlsx'], true)))
-            : [];
+        $limits = WorkbookLimits::fromConfig();
+        $payload = ExchangeWire::streamRequest($request);
 
         $timeoutRaw = config('vaulter-sheets.runtime_timeout_seconds', 25);
         $timeout = is_int($timeoutRaw) || is_float($timeoutRaw) ? (float) $timeoutRaw : 25.0;
 
-        $process = new Process($command, env: ['SHEETS_EXCHANGE_FORMATS' => implode(',', $formats)]);
-        $process->setInput(ExchangeWire::streamRequest($request));
+        $process = new Process($command, env: $limits->childEnvironment());
+        $process->setInput($payload);
         $process->setTimeout($timeout);
         $stdout = '';
         $process->disableOutput();
         try {
-            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout): void {
+            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $limits): void {
                 if ($channel === Process::OUT) {
                     $stdout .= $chunk;
-                    if (strlen($stdout) > ExchangeWire::limit()) {
+                    if (strlen($stdout) > $limits->messageBytes) {
                         throw new WorkbookProblem('runtime_failed', 503);
                     }
                 }

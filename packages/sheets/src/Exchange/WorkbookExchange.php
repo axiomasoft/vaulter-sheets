@@ -32,6 +32,7 @@ use Vaulter\Media\Contracts\Cas\ContentStore;
 use Vaulter\Media\Contracts\Cas\StagedObject;
 use Vaulter\Media\ValueObjects\Cas\BlobScope;
 use Vaulter\Schema\SchemaHelpers;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
@@ -74,22 +75,7 @@ final readonly class WorkbookExchange
      */
     public function enabledFormats(): array
     {
-        $configured = config('vaulter-sheets.exchange.formats', []);
-        if (!is_array($configured)) {
-            return [];
-        }
-        $formats = [];
-        foreach ($configured as $item) {
-            if (!is_string($item)) {
-                continue;
-            }
-            $norm = strtolower(trim($item));
-            if (($norm === 'csv' || $norm === 'xlsx') && !in_array($norm, $formats, true)) {
-                $formats[] = $norm;
-            }
-        }
-
-        return $formats;
+        return WorkbookLimits::fromConfig()->formats;
     }
 
     /**
@@ -133,6 +119,7 @@ final readonly class WorkbookExchange
      */
     public function register(DriveContext $context, string $node, stdClass $body, ?DriveContext $sourceContext = null): array
     {
+        $limits = WorkbookLimits::fromConfig();
         $requestKey = $body->request_key ?? null;
         $kind = $body->kind ?? null;
         $format = $body->format ?? null;
@@ -153,7 +140,7 @@ final readonly class WorkbookExchange
             }
         }
 
-        if (!in_array($format, $this->enabledFormats(), true)) {
+        if (!in_array($format, $limits->formats, true)) {
             throw new WorkbookProblem('format_disabled', 422, ['format' => $format]);
         }
 
@@ -172,7 +159,7 @@ final readonly class WorkbookExchange
             $this->assertCapacity($this->database->connection(), $actor, $scope, $maxActive);
             $file = $this->openImportSource($context, $wbState, $source, $sourceContext);
             try {
-                $maxBytes = $this->intConfig('vaulter-sheets.exchange.max_import_bytes', 32 * 1024 * 1024);
+                $maxBytes = $limits->importBytes;
                 if ($file->size > $maxBytes) {
                     throw new WorkbookProblem('limit_exceeded', 413);
                 }
@@ -682,7 +669,7 @@ final readonly class WorkbookExchange
     ): void {
         $jobId = self::str($job->id ?? null);
         $format = self::str($job->format ?? null);
-        $maxImportBytes = $this->intConfig('vaulter-sheets.exchange.max_import_bytes', 32 * 1024 * 1024);
+        $maxImportBytes = WorkbookLimits::fromConfig()->importBytes;
         $sourceBytes = $this->readBlobBytes(self::str($job->source_blob_id ?? null), $maxImportBytes);
 
         if ($format === 'xlsx') {
@@ -847,7 +834,7 @@ final readonly class WorkbookExchange
     ): void {
         $jobId = self::str($job->id ?? null);
         $format = self::str($job->format ?? null);
-        $maxExportBytes = $this->intConfig('vaulter-sheets.exchange.max_export_bytes', 32 * 1024 * 1024);
+        $maxExportBytes = WorkbookLimits::fromConfig()->exportBytes;
         $sourceBytes = $this->readBlobBytes(self::str($job->source_blob_id ?? null), $this->codec->maxSizeBytes());
 
         $response = $this->runtime->exchange((object) [

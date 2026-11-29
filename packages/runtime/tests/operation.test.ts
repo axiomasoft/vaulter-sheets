@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
+import {request as httpRequest} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {dirname, resolve} from 'node:path';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {gunzipSync} from 'node:zlib';
 import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {processFrame} from '../src/frame.ts';
+import {parseRuntimeLimits} from '../src/limits.ts';
 import {decodeRequest} from '../src/operation.ts';
 import {sha256Canonical, type JsonObject} from '../src/protocol.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE} from '../src/profile.ts';
+import {createRuntimeHttpServer} from '../src/server.ts';
 
 function request(name: string): JsonObject {
     const input = JSON.parse(readFileSync(new URL(`./fixtures/${name}-request.json`, import.meta.url), 'utf8'));
@@ -497,4 +505,198 @@ test('rejects ambiguous or swapped binary expectations before writing', async ()
     command.expected_inputs = [{left: first.right, right: first.left}, second];
     const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
     assert.equal(result.ok ? null : result.error.code, 'precondition_failed');
+});
+
+function readWithPadding(padding: string, range: string, id = 'p'): JsonObject {
+    const source = JSON.parse(readFileSync(new URL('./fixtures/budget-v2.json', import.meta.url), 'utf8')) as JsonObject;
+    const native = source.native as JsonObject;
+    native.sheetOrder = ['grid'];
+    const grid = (native.sheets as JsonObject).grid as JsonObject;
+    native.sheets = {grid};
+    grid.cellData = {0: {1: {v: padding, t: 1}}};
+    source.tables = [];
+    source.profile = WIRE_PROFILE;
+    return {
+        version: 1,
+        request_id: id,
+        operation: 'read',
+        profile_id: WIRE_PROFILE.id,
+        base: {generation: 0, position: 0, sha256: sha256Canonical(source)},
+        workbook: source,
+        selector: {ranges: [{sheet_id: 'grid', range}]},
+    };
+}
+
+function rawHttpPost(
+    port: number,
+    path: string,
+    body: Buffer,
+    headers: Record<string, string> = {},
+): Promise<{status: number; headers: Record<string, string | string[] | undefined>; body: Buffer}> {
+    return new Promise((resolvePromise, reject) => {
+        const req = httpRequest({
+            host: '127.0.0.1',
+            port,
+            path,
+            method: 'POST',
+            headers: {
+                Authorization: 'Bearer test-token',
+                'Content-Type': 'application/json',
+                'Content-Length': String(body.length),
+                ...headers,
+            },
+        }, res => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolvePromise({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+            }));
+        });
+        req.on('error', reject);
+        req.end(body);
+    });
+}
+
+test('enforces M=16384 transport boundaries (including LF), UTF-8 bytes, gzip, CLI and HTTP', async () => {
+    const limit = 16_384;
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+    const emptyBytes = frame(readWithPadding('', 'A1:A1')).length;
+
+    assert.equal(frame(readWithPadding('я', 'A1:A1')).length - emptyBytes, 2);
+
+    const exactReq = frame(readWithPadding('x'.repeat(limit - emptyBytes), 'A1:A1'));
+    assert.equal(exactReq.length, limit);
+    const exactFrameRes = await processFrame(exactReq, limit);
+    assert.equal(exactFrameRes.ok, true);
+    assert.ok(frame(exactFrameRes).length < limit);
+
+    const overReq = frame(readWithPadding('x'.repeat(limit + 1 - emptyBytes), 'A1:A1'));
+    assert.equal(overReq.length, limit + 1);
+    const overFrameRes = await processFrame(overReq, limit);
+    assert.equal(overFrameRes.ok ? null : overFrameRes.error.code, 'limit_exceeded');
+
+    assert.equal((await processFrame(exactReq.subarray(0, -1), limit)).ok ? null : 'invalid_message', 'invalid_message');
+    const doubleLf = Buffer.concat([frame(readWithPadding('a', 'A1:A1')), Buffer.from('\n', 'utf8')]);
+    const doubleLfRes = await processFrame(doubleLf, limit);
+    assert.equal(doubleLfRes.ok ? null : doubleLfRes.error.code, 'invalid_message');
+
+    // Construct short requests whose responses are exact M and M+1 bytes.
+    const measure = async (padding: string, id: string): Promise<Buffer> => {
+        const res = await processFrame(frame(readWithPadding(padding, 'B1:B1', id)), limit * 2);
+        assert.equal(res.ok, true);
+        return frame(res);
+    };
+    const baseline = (await measure('x', 'p')).length;
+    const step = (await measure('xx', 'p')).length - baseline;
+    assert.ok(step > 0);
+    const exactRespReq = (() => {
+        const diff = limit - baseline;
+        return frame(readWithPadding('x'.repeat(1 + Math.floor(diff / step)), 'B1:B1', 'p'.repeat(1 + (diff % step))));
+    })();
+    const overRespReq = (() => {
+        const diff = limit + 1 - baseline;
+        return frame(readWithPadding('x'.repeat(1 + Math.floor(diff / step)), 'B1:B1', 'r'.repeat(1 + (diff % step))));
+    })();
+    assert.ok(exactRespReq.length < limit && overRespReq.length < limit);
+    assert.equal((await processFrame(exactRespReq, limit * 2).then(frame)).length, limit);
+    assert.equal((await processFrame(overRespReq, limit * 2).then(frame)).length, limit + 1);
+
+    // CLI boundary checks with M=16384, S=16383, formats=[]
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const env = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: String(limit),
+        SHEETS_MAX_SNAPSHOT_BYTES: String(limit - 1),
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const runCli = (args: string[], input: Buffer | string) => spawnSync(process.execPath, [cliPath, ...args], {
+        input,
+        env,
+        timeout: 15_000,
+    });
+
+    const capsRun = runCli(['--capabilities'], '');
+    assert.equal(capsRun.status, 0, capsRun.stderr.toString('utf8'));
+    assert.match(capsRun.stdout.toString('utf8'), /^[^\r\n]+\n$/);
+    const cliCaps = JSON.parse(capsRun.stdout.toString('utf8'));
+    assert.deepEqual(cliCaps, {
+        ready: true,
+        limits: {snapshot_bytes: limit - 1, message_bytes: limit, import_bytes: 33_554_432, export_bytes: 33_554_432},
+        formats: [],
+    });
+
+    const cliExactReq = runCli([], exactReq);
+    assert.equal(cliExactReq.status, 0);
+    assert.equal(JSON.parse(cliExactReq.stdout.toString('utf8')).ok, true);
+
+    const cliOverReq = runCli([], overReq);
+    assert.equal(cliOverReq.status, 0);
+    assert.ok(cliOverReq.stdout.length < 1024);
+    assert.equal(JSON.parse(cliOverReq.stdout.toString('utf8')).error.code, 'limit_exceeded');
+
+    const cliExactResp = runCli([], exactRespReq);
+    assert.equal(cliExactResp.status, 0);
+    assert.equal(cliExactResp.stdout.length, limit);
+    assert.equal(JSON.parse(cliExactResp.stdout.toString('utf8')).ok, true);
+
+    const cliOverResp = runCli([], overRespReq);
+    assert.equal(cliOverResp.status, 0);
+    assert.ok(cliOverResp.stdout.length < 1024);
+    const parsedOverResp = JSON.parse(cliOverResp.stdout.toString('utf8'));
+    assert.equal(parsedOverResp.ok, false);
+    assert.equal(parsedOverResp.error.code, 'limit_exceeded');
+    assert.equal(parsedOverResp.request_id, JSON.parse(overRespReq.toString('utf8')).request_id);
+
+    // HTTP server boundary checks
+    const limits = parseRuntimeLimits(env);
+    const serverHandle = createRuntimeHttpServer({
+        token: 'test-token',
+        limits,
+        poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 1_024},
+    });
+    await new Promise<void>(resolveListen => serverHandle.server.listen(0, '127.0.0.1', resolveListen));
+    try {
+        await serverHandle.readyPromise;
+        assert.equal(serverHandle.ready(), true);
+        const {port} = serverHandle.server.address() as AddressInfo;
+
+        const readyRes = await fetch(`http://127.0.0.1:${port}/readyz`);
+        assert.equal(readyRes.status, 200);
+        assert.deepEqual(await readyRes.json(), cliCaps);
+
+        const httpExactReq = await rawHttpPost(port, '/v1/operations', exactReq);
+        assert.equal(httpExactReq.status, 200);
+        assert.equal(JSON.parse(httpExactReq.body.toString('utf8')).ok, true);
+
+        const httpOverReq = await rawHttpPost(port, '/v1/operations', overReq);
+        assert.equal(httpOverReq.status, 413);
+        assert.equal(JSON.parse(httpOverReq.body.toString('utf8')).error, 'limit_exceeded');
+
+        const httpExactRespPlain = await rawHttpPost(port, '/v1/operations', exactRespReq);
+        assert.equal(httpExactRespPlain.status, 200);
+        assert.equal(httpExactRespPlain.body.length, limit);
+        assert.equal(JSON.parse(httpExactRespPlain.body.toString('utf8')).ok, true);
+
+        const httpExactRespGzip = await rawHttpPost(port, '/v1/operations', exactRespReq, {'Accept-Encoding': 'gzip'});
+        assert.equal(httpExactRespGzip.status, 200);
+        assert.equal(httpExactRespGzip.headers['content-encoding'], 'gzip');
+        assert.ok(httpExactRespGzip.body.length < limit);
+        assert.equal(gunzipSync(httpExactRespGzip.body).length, limit);
+
+        const httpOverResp = await rawHttpPost(port, '/v1/operations', overRespReq, {'Accept-Encoding': 'gzip'});
+        assert.equal(httpOverResp.status, 413);
+        assert.equal(JSON.parse(httpOverResp.body.toString('utf8')).error, 'limit_exceeded');
+
+        const httpNoLf = await rawHttpPost(port, '/v1/operations', exactReq.subarray(0, -1));
+        assert.equal(httpNoLf.status, 200);
+        assert.equal(JSON.parse(httpNoLf.body.toString('utf8')).error.code, 'invalid_message');
+
+        const httpDoubleLf = await rawHttpPost(port, '/v1/operations', doubleLf);
+        assert.equal(httpDoubleLf.status, 200);
+        assert.equal(JSON.parse(httpDoubleLf.body.toString('utf8')).error.code, 'invalid_message');
+    } finally {
+        await serverHandle.close();
+    }
 });

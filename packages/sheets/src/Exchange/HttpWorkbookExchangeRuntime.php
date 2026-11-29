@@ -6,11 +6,12 @@ namespace Vaulter\Sheets\Exchange;
 
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
-use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 use stdClass;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Runtime\BoundedHttpStream;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
 
@@ -27,6 +28,8 @@ final class HttpWorkbookExchangeRuntime implements WorkbookExchangeRuntime
         if ($token === '' || $url === '') {
             throw new WorkbookProblem('runtime_failed', 503);
         }
+        $limits = WorkbookLimits::fromConfig();
+        $payload = ExchangeWire::streamRequest($request);
         $timeoutRaw = config('vaulter-sheets.runtime_timeout_seconds', 25);
         $timeout = is_int($timeoutRaw) || is_float($timeoutRaw) ? (float) $timeoutRaw : 25.0;
 
@@ -36,24 +39,18 @@ final class HttpWorkbookExchangeRuntime implements WorkbookExchangeRuntime
                     'Accept' => 'application/vnd.vaulter.exchange-stream',
                     'Accept-Encoding' => 'gzip',
                 ])
-                ->withOptions(['allow_redirects' => false, 'stream' => true])
+                ->withOptions(['allow_redirects' => false, 'decode_content' => false, 'stream' => true])
                 ->timeout($timeout)
-                ->withBody(ExchangeWire::streamRequest($request), 'application/vnd.vaulter.exchange-stream')
+                ->withBody($payload, 'application/vnd.vaulter.exchange-stream')
                 ->post($url.'/v1/exchange');
-            $stream = $response->toPsrResponse()->getBody();
-            try {
-                $body = self::boundedBody($stream);
 
-                return match ($response->status()) {
-                    200 => ExchangeWire::response($body, $request),
-                    404 => self::handleNotFound($body),
-                    413 => throw new WorkbookProblem('limit_exceeded', 413),
-                    504 => throw new WorkbookProblem('calculation_pending', 503),
-                    default => throw new WorkbookProblem('runtime_failed', 503),
-                };
-            } finally {
-                $stream->close();
-            }
+            return match ($response->status()) {
+                200 => ExchangeWire::response(BoundedHttpStream::read($response, $limits->messageBytes), $request),
+                404 => self::handleNotFound(BoundedHttpStream::read($response, $limits->messageBytes)),
+                413 => throw new WorkbookProblem('limit_exceeded', 413),
+                504 => throw new WorkbookProblem('calculation_pending', 503),
+                default => throw new WorkbookProblem('runtime_failed', 503),
+            };
         } catch (ConnectionException|RuntimeException $error) {
             throw $error instanceof WorkbookProblem ? $error : new WorkbookProblem('runtime_failed', 503);
         }
@@ -97,23 +94,5 @@ final class HttpWorkbookExchangeRuntime implements WorkbookExchangeRuntime
         }
 
         throw new WorkbookProblem('runtime_failed', 503);
-    }
-
-    private static function boundedBody(StreamInterface $stream): string
-    {
-        $limit = ExchangeWire::limit();
-        $result = '';
-        while (!$stream->eof()) {
-            $chunk = $stream->read(min(65_536, $limit + 1 - strlen($result)));
-            if ($chunk === '') {
-                break;
-            }
-            $result .= $chunk;
-            if (strlen($result) > $limit) {
-                throw new WorkbookProblem('runtime_failed', 503);
-            }
-        }
-
-        return $result;
     }
 }

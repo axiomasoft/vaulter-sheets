@@ -9,6 +9,7 @@ use Override;
 use Packman\Attributes\Api;
 use Vaulter\Collaboration\VaulterCollaborationServiceProvider;
 use Vaulter\Modules\OffersModules;
+use Vaulter\Sheets\Console\DoctorRuntime;
 use Vaulter\Sheets\Realtime\SheetsRealtimeModule;
 
 /**
@@ -39,6 +40,7 @@ final class VaulterSheetsServiceProvider extends ServiceProvider
             return;
         }
 
+        $this->commands([DoctorRuntime::class]);
         $this->markModuleProviderBooted();
     }
 }

@@ -1,12 +1,16 @@
+import {DEFAULT_MESSAGE_BYTES, parseRuntimeLimits} from './limits.ts';
 import {runOperation} from './operation.ts';
 import {WireError, parseStrict, type Json, type Response} from './protocol.ts';
 
-export const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_MESSAGE_BYTES = DEFAULT_MESSAGE_BYTES;
 
-export async function processFrame(bytes: Uint8Array): Promise<Response> {
+export async function processFrame(
+    bytes: Uint8Array,
+    maxMessageBytes: number = parseRuntimeLimits().messageBytes,
+): Promise<Response> {
     let requestId: string | null = null;
     try {
-        if (bytes.length > MAX_MESSAGE_BYTES + 1) throw new WireError('limit_exceeded', 'message exceeds byte limit');
+        if (bytes.length > maxMessageBytes) throw new WireError('limit_exceeded', 'message exceeds byte limit');
         if (bytes.at(-1) !== 10) throw new WireError('invalid_message', 'message must end with LF');
         let text: string;
         try {

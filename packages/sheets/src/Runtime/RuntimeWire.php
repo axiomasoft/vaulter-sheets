@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Runtime;
 
 use stdClass;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Data\WorkbookProblem;
 
 final class RuntimeWire
@@ -21,9 +22,7 @@ final class RuntimeWire
 
     public static function limit(): int
     {
-        $limit = config('vaulter-sheets.max_message_bytes', 8 * 1024 * 1024);
-
-        return is_int($limit) && $limit > 0 ? $limit : 8 * 1024 * 1024;
+        return WorkbookLimits::fromConfig()->messageBytes;
     }
 
     public static function response(string $line, stdClass $request): stdClass
