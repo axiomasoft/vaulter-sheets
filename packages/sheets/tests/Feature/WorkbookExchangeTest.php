@@ -23,6 +23,8 @@ use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Console\RecoverWorkbookJobs;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
+use Vaulter\Sheets\Contracts\WorkbookRangeReader;
+use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\ExchangeWire;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
@@ -705,6 +707,70 @@ it('enforces ACL isolation and re-checks download ability on export status and d
     $this->getJson($url.'/exchanges/'.$readerJob)->assertNotFound()->assertJsonPath('code', 'resource_unavailable');
     $this->getJson($url.'/exchanges/'.$readerJob.'/download')->assertNotFound()->assertJsonPath('code', 'resource_unavailable');
 });
+
+it('checks range purpose, live access and non-cacheable responses without exchange formats', function (): void {
+    $url = createExchangeWorkbookUrl($this);
+    $node = basename($url);
+    $range = $url.'/ranges?sheet_id=detail&range=D2:D3&fields=value';
+    config(['vaulter-drive.access.permission_driver' => 'database', 'vaulter-sheets.exchange.formats' => []]);
+    $access = $this->driveHandle->asSystem('reference range access test')->access();
+    $subject = Subject::ofModel($this->reader);
+    $reader = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::READER));
+    $this->actingAs($this->reader);
+
+    foreach (['' => 'preview', '&purpose=preview' => 'preview', '&purpose=export' => 'export'] as $query => $purpose) {
+        $response = $this->getJson($range.$query)->assertOk()
+            ->assertHeader('Vaulter-Workbook-Purpose', $purpose)
+            ->assertJsonPath('data.0.cells.0.value', 20);
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue()
+            ->and($response->headers->hasCacheControlDirective('private'))->toBeTrue();
+    }
+    foreach (['purpose=other', 'purpose=', 'purpose=preview%20', 'purpose[]=preview'] as $query) {
+        $response = $this->getJson($range.'&'.$query)->assertUnprocessable()->assertJsonPath('code', 'invalid_command');
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+    }
+
+    $access->revoke($node, $reader);
+    $previewer = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::PREVIEWER));
+    $this->getJson($range.'&purpose=preview')->assertOk()->assertJsonPath('data.0.cells.1.value', 15);
+    $response = $this->getJson($range.'&purpose=export')->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+    expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+
+    $access->revoke($node, $previewer);
+    foreach (['preview', 'export'] as $purpose) {
+        $response = $this->getJson($range.'&purpose='.$purpose)->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+    }
+});
+
+it('rechecks range access after obtaining cells', function (string $purpose): void {
+    $url = createExchangeWorkbookUrl($this);
+    $node = basename($url);
+    config(['vaulter-drive.access.permission_driver' => 'database']);
+    $access = $this->driveHandle->asSystem('reference delivery test')->access();
+    $subject = Subject::ofModel($this->reader);
+    $reader = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::READER));
+    $this->actingAs($this->reader);
+
+    $ranges = Mockery::mock(WorkbookRangeReader::class);
+    $ranges->shouldReceive('readMarkedRange')->once()->andReturnUsing(static function () use ($access, $node, $reader, $subject, $purpose): array {
+        $access->revoke($node, $reader);
+        if ($purpose === 'export') {
+            $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::PREVIEWER));
+        }
+
+        return [
+            'marker' => new WorkbookMarker(1, 1, str_repeat('0', 64)),
+            'ranges' => [(object) ['title' => 'Private budget', 'cells' => [(object) ['a1' => 'E2', 'value' => 450]]]],
+        ];
+    });
+    app()->instance(WorkbookRangeReader::class, $ranges);
+
+    $response = $this->getJson($url.'/ranges?sheet_id=detail&range=E2&purpose='.$purpose)
+        ->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+    expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue()
+        ->and($response->getContent())->not->toContain('Private budget', '450');
+})->with(['preview', 'export']);
 
 it('packs and unpacks > 5 MiB VX01 exchange frames and enforces ZipArchiveGuard::inspectStream', function (): void {
     $payload = str_repeat('A', 5 * 1024 * 1024 + 1024);

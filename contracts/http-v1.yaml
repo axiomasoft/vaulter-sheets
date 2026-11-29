@@ -60,7 +60,10 @@ paths:
       parameters:
         - in: header
           name: If-Match
-          description: Required for exact_base (structural/sheet commands: insert_row_before, delete_row, insert_column_before, delete_column, add_sheet, rename_sheet, delete_sheet) and rebase_cells (set_number, set_text, set_boolean, set_formula, set_values, set_format, merge_cells, unmerge_cells, set_freeze). Omit for revalidate_by_id (fill_formula).
+          description: >-
+            Required for exact_base (structural/sheet commands: insert_row_before, delete_row, insert_column_before,
+            delete_column, add_sheet, rename_sheet, delete_sheet) and rebase_cells (set_number, set_text, set_boolean,
+            set_formula, set_values, set_format, merge_cells, unmerge_cells, set_freeze). Omit for revalidate_by_id (fill_formula).
           schema: {type: string}
       requestBody:
         required: true
@@ -82,11 +85,11 @@ paths:
         '200': {description: Committed or replayed receipt}
         '202': {description: Command is running}
         '404': {$ref: '#/components/responses/unavailable'}
-        '409': {description: Version, generation, scope or idempotency conflict}
+        '409': {description: 'Version, generation, scope or idempotency conflict'}
         '410': {description: Replay window expired}
         '413': {description: Message or workbook limit exceeded}
         '422': {description: Invalid or unsupported operation}
-        '503': {description: Runtime failure, timeout or contention}
+        '503': {description: 'Runtime failure, timeout or contention'}
   /workbooks/{node}/commands/{command}:
     parameters:
       - $ref: '#/components/parameters/node'
@@ -126,10 +129,35 @@ paths:
           explode: false
           description: Select cell fields. Defaults to value and formula, with coordinates included in every response.
           schema: {type: array, items: {enum: [value, formula, literal, display_text, number_format, calc_error, calculated_position]}}
+        - in: query
+          name: purpose
+          description: Preview requires View. Export requires View and Download, independent of enabled exchange formats.
+          schema: {type: string, enum: [preview, export], default: preview}
       responses:
-        '200': {description: Calculated bounded range}
-        '404': {$ref: '#/components/responses/unavailable'}
-        '422': {description: Invalid range or sheet identifier (invalid_command)}
+        '200':
+          description: Calculated bounded range
+          headers:
+            Cache-Control: &rangeCache
+              required: true
+              schema: {type: string, example: 'private, no-store'}
+            Vaulter-Workbook-Purpose:
+              required: true
+              schema: {type: string, enum: [preview, export]}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: {type: array, items: {type: object}}
+        '404':
+          description: Workbook, range, or required access is unavailable (resource_unavailable).
+          headers:
+            Cache-Control: *rangeCache
+        '422':
+          description: Invalid range query, including an unsupported or array-valued purpose (invalid_command).
+          headers:
+            Cache-Control: *rangeCache
         '503': {description: Calculation pending or unavailable}
   /workbooks/{node}/exchanges:
     parameters:
@@ -282,7 +310,7 @@ paths:
         '401': {description: Owner credential or room token is invalid}
         '403': {description: Room grant is read-only}
         '404': {$ref: '#/components/responses/unavailable'}
-        '409': {description: Fence, base sequence, or generation conflict}
+        '409': {description: 'Fence, base sequence, or generation conflict'}
         '412': {description: Room binding does not match the credential}
         '413': {description: Owner body exceeds 1 MiB}
         '422': {description: Owner body failed validation}

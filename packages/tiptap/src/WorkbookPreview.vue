@@ -8,6 +8,7 @@ const props = defineProps({
   readRange: {type: Function as unknown as () => WorkbookRangeReader | undefined, default: undefined},
   refreshIntervalMs: {type: Number, default: 0},
   refreshTrigger: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
+  accessRevision: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
 })
 
 const emit = defineEmits<{
@@ -58,22 +59,26 @@ function formatCell(cell: WorkbookCell | undefined): string {
   return String(cell.value)
 }
 
-async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'): Promise<void> {
+function clearPreview(nextState: 'loading' | 'unavailable') {
+  title.value = ''
+  cells.value = []
+  state.value = nextState
+}
+
+async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual', reset = false): Promise<void> {
   const current = ++requestVersion
   const target = props.target
   if (props.invalid || target === null || props.readRange === undefined) {
-    title.value = ''
-    cells.value = []
-    state.value = 'unavailable'
+    clearPreview('unavailable')
     return
   }
+  if (reset) clearPreview('loading')
   try {
-    const result = settleRange(await props.readRange({nodeId: target.nodeId, sheetId: target.sheetId, range: target.range, purpose: 'preview'}))
+    const read = await props.readRange({nodeId: target.nodeId, sheetId: target.sheetId, range: target.range, purpose: 'preview'})
     if (current !== requestVersion) return
+    const result = settleRange(read)
     if (result.status !== 'ready') {
-      title.value = ''
-      cells.value = []
-      state.value = 'unavailable'
+      clearPreview('unavailable')
       emit('refresh', {target, result, trigger})
       return
     }
@@ -83,9 +88,7 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
     emit('refresh', {target, result, trigger})
   } catch {
     if (current !== requestVersion) return
-    title.value = ''
-    cells.value = []
-    state.value = 'unavailable'
+    clearPreview('unavailable')
   }
 }
 
@@ -99,35 +102,48 @@ function setupPolling() {
   }
 }
 
-function onWorkbookChanged(event: Event) {
+function affectsTarget(event: Event): boolean {
   const detail = (event as CustomEvent<{nodeId?: string}>).detail
-  if (!detail?.nodeId || detail.nodeId === props.target?.nodeId) {
-    void refresh('auto')
-  }
+  return !detail?.nodeId || detail.nodeId === props.target?.nodeId
+}
+
+function onWorkbookChanged(event: Event) {
+  if (affectsTarget(event)) void refresh('auto')
+}
+
+function onReferenceAccessChanged(event: Event) {
+  if (affectsTarget(event)) void refresh('auto', true)
 }
 
 onMounted(() => {
-  void refresh('mount')
-  setupPolling()
   if (typeof window !== 'undefined') {
     window.addEventListener('vaulter-sheets:workbook-changed', onWorkbookChanged)
+    window.addEventListener('vaulter-sheets:reference-access-changed', onReferenceAccessChanged)
   }
+  void refresh('mount')
+  setupPolling()
 })
 
 watch(
-  [() => props.target?.nodeId, () => props.target?.sheetId, () => props.target?.range, () => props.invalid, () => props.readRange, () => props.refreshTrigger],
-  () => {
-    void refresh('props')
-  },
+  [
+    () => props.target, () => props.target?.nodeId, () => props.target?.sheetId, () => props.target?.range,
+    () => props.invalid, () => props.readRange, () => props.accessRevision,
+  ],
+  () => { void refresh('props', true) },
+  {flush: 'sync'},
 )
+
+watch(() => props.refreshTrigger, () => { void refresh('props') })
 
 watch(() => props.refreshIntervalMs, setupPolling)
 
 onBeforeUnmount(() => {
   requestVersion++
+  clearPreview('unavailable')
   clearInterval(pollTimer)
   if (typeof window !== 'undefined') {
     window.removeEventListener('vaulter-sheets:workbook-changed', onWorkbookChanged)
+    window.removeEventListener('vaulter-sheets:reference-access-changed', onReferenceAccessChanged)
   }
 })
 

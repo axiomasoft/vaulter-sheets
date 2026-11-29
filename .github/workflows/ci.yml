@@ -356,14 +356,16 @@ jobs:
       - name: Realtime
         run: bash scripts/ci/realtime.sh
 
-      - name: Reference
-        run: bash scripts/ci/reference.sh
-
       - name: Workbook browser
         run: bash scripts/ci/workbook-browser.sh
 
       - name: Office sheets
         run: bash scripts/ci/office-sheets.sh
+
+      - name: Reference
+        run: |
+          scripts/ci/checkout-ecosystem.sh vaulter-ai
+          bash scripts/ci/reference.sh
 
   images:
     name: Runtime and realtime images

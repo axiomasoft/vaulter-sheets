@@ -9,4 +9,5 @@ createApp(WorkbookReferenceFixture, {
   range: params.get('range') ?? 'D2:D4',
   extension: params.get('extension') !== '0',
   insert: params.get('insert') === '1',
+  standardReader: params.get('reader') === 'api',
 }).mount('#app')
