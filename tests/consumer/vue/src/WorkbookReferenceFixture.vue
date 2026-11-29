@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import {onBeforeUnmount, onMounted, ref, shallowRef} from 'vue'
-import {Editor, type JSONContent} from '@tiptap/core'
+import {Editor, Extension, type JSONContent} from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import {SPREADSHEET_VIEWER_KEY, VaulterSpreadsheet} from '../../../../packages/vue/dist/vaulter-sheets-vue.js'
 import '../../../../packages/vue/dist/vaulter-sheets-vue.css'
 import {
+  createWorkbookRangeReader,
   exportWorkbookReferences,
   WorkbookReference,
   type WorkbookCell,
@@ -28,6 +29,7 @@ const props = defineProps<{
   range: string
   extension: boolean
   insert: boolean
+  standardReader: boolean
 }>()
 
 const host = ref<HTMLElement>()
@@ -39,11 +41,13 @@ const origin = 'https://fixture.example'
 const viewers: Record<string, unknown> = {[SPREADSHEET_VIEWER_KEY]: VaulterSpreadsheet}
 window.vaulterViewers = viewers
 
-const readRange: WorkbookRangeReader = async request => {
+const headers = () => ({Accept: 'application/json', 'X-Fixture-Actor': props.actor})
+
+const readFixtureRange: WorkbookRangeReader = async request => {
   const params = new URLSearchParams({range: request.range})
   if (request.purpose === 'export') params.set('export', '1')
   const response = await fetch(`/office/workbooks/${encodeURIComponent(request.nodeId)}/sheets/${encodeURIComponent(request.sheetId)}?${params}`, {
-    headers: {Accept: 'application/json', 'X-Fixture-Actor': props.actor},
+    headers: headers(),
     cache: 'no-store',
   })
   if (!response.ok) return {status: 'unavailable'}
@@ -58,21 +62,48 @@ const readRange: WorkbookRangeReader = async request => {
   return {status: 'ready', ...(typeof body.title === 'string' ? {title: body.title} : {}), cells}
 }
 
+const readRange = props.standardReader
+  ? createWorkbookRangeReader({
+    headers,
+    async readTitle(_nodeId, request) {
+      const result = await readFixtureRange(request)
+      if (result.status !== 'ready') throw new Error('Workbook title unavailable')
+      return result.title
+    },
+  })
+  : readFixtureRange
+
+const ReferenceBlockId = Extension.create({
+  name: 'referenceFixtureBlockId',
+  addGlobalAttributes() {
+    return [{types: ['paragraph'], attributes: {blockId: {default: null}}}]
+  },
+})
+
 onMounted(() => {
   const element = host.value
   if (!element) return
   const mounted = new Editor({
     element,
-    extensions: props.extension
-      ? [StarterKit, WorkbookReference.configure({origin, pathPrefix: '/office/workbooks', readRange})]
-      : [StarterKit],
+    extensions: [
+      StarterKit,
+      ...(props.standardReader ? [ReferenceBlockId] : []),
+      ...(props.extension ? [WorkbookReference.configure({origin, pathPrefix: '/office/workbooks', readRange})] : []),
+    ],
   })
   editor.value = mounted
   const publish = () => { documentJson.value = JSON.stringify(mounted.getJSON()) }
   mounted.on('update', publish)
   if (props.insert && props.extension) {
-    mounted.commands.insertContent('Lesson 7 ')
-    mounted.commands.insertWorkbookReference({nodeId: props.nodeId, sheetId: props.sheetId, range: props.range})
+    if (props.standardReader) {
+      mounted.commands.updateAttributes('paragraph', {blockId: 'budget-reference'})
+    } else {
+      mounted.commands.insertContent('Lesson 7 ')
+    }
+    mounted.commands.insertWorkbookReference(
+      {nodeId: props.nodeId, sheetId: props.sheetId, range: props.range},
+      props.standardReader ? 'Бюджетная строка' : undefined,
+    )
   }
   publish()
   window.referenceFixture = {

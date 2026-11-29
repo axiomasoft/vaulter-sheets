@@ -40,7 +40,7 @@ fi
 
 for sibling in "${siblings[@]}"; do
     case "$sibling" in
-        vaulter | vaulter-collaboration)
+        vaulter | vaulter-collaboration | vaulter-ai)
             fetch_dependency "$sibling" "https://github.com/axiomasoft/$sibling.git" refs/heads/main
             ;;
         packman)
