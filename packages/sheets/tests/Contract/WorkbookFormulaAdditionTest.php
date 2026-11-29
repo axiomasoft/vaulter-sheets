@@ -61,11 +61,11 @@ it('adds selected budget rows and persists the applied bindings in the owner rec
 
 it('rejects a permuted runtime receipt atomically and can retry the same ID', function (): void {
     $runtime = app(WorkbookRuntime::class);
-    $permute = true;
+    $state = (object) ['permute' => true];
     app()->instance(WorkbookRuntime::class, Mockery::mock(WorkbookRuntime::class)->shouldReceive('exchange')
-        ->andReturnUsing(static function (stdClass $request) use ($runtime, &$permute): stdClass {
+        ->andReturnUsing(static function (stdClass $request) use ($runtime, $state): stdClass {
             $response = $runtime->exchange($request);
-            if ($permute && $request->operation === 'apply') {
+            if ($state->permute && $request->operation === 'apply') {
                 $response->checks->cells = array_reverse($response->checks->cells);
             }
 
@@ -78,10 +78,12 @@ it('rejects a permuted runtime receipt atomically and can retry the same ID', fu
         json_decode(file_get_contents($this->fixture.'owner-add.json'), flags: JSON_THROW_ON_ERROR),
     ]);
     expect(fn () => $owner->commit($this->context, $this->node, $command))
-        ->toThrow(fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('runtime_failed'));
+        ->toThrow(static function (WorkbookProblem $problem): void {
+            expect($problem->problem)->toBe('runtime_failed');
+        });
     expect($owner->catalog($this->context, $this->node)['marker'])->toEqual($marker)
         ->and($owner->status($this->context, $this->node, $command->id)['state'])->toBe('running');
-    $permute = false;
+    $state->permute = false;
     $outcome = $owner->commit($this->context, $this->node, $command);
     expect($outcome['state'])->toBe('committed')
         ->and($outcome['marker']->position)->toBe($marker->position + 1)

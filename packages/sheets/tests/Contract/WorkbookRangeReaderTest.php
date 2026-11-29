@@ -48,7 +48,7 @@ beforeEach(function (): void {
 function moveRangeTestHead(WorkbookOperations $owner, DriveContext $context, DocumentSnapshot $state, int $expected, int $value): void
 {
     $marker = new WorkbookMarker($state->epoch, $state->stateVersion, $state->content->contentHash());
-    $result = Event::fakeFor(fn () => $owner->commit($context, $state->nodeId, new WorkbookCommand(
+    $result = Event::fakeFor(fn (): array => $owner->commit($context, $state->nodeId, new WorkbookCommand(
         'marked-range-'.$value, 'rebase_cells', $marker->generation, $marker->etag($state->nodeId),
         [(object) [
             'kind' => 'set_number', 'sheet_id' => 'detail', 'row' => 3, 'column' => 3,
@@ -205,7 +205,9 @@ it('rebuilds an old projection and reads spill, literal, and formula cells witho
 
 it('refuses invalid selectors, limit and physical bounds in the marked port', function (string $sheet, string $range, int $limit, int $status, string $code): void {
     expect(fn () => app(WorkbookRangeReader::class)->readMarkedRange($this->context, $this->node, $sheet, $range, $limit))
-        ->toThrow(fn (WorkbookProblem $problem) => expect($problem->problem)->toBe($code)->and($problem->status)->toBe($status));
+        ->toThrow(static function (WorkbookProblem $problem) use ($code, $status): void {
+            expect($problem->problem)->toBe($code)->and($problem->status)->toBe($status);
+        });
 })->with([
     'zero maxCells' => ['detail', 'A1', 0, 422, 'invalid_command'],
     'maxCells above ceiling' => ['detail', 'A1', 10_001, 422, 'invalid_command'],
@@ -271,7 +273,9 @@ it('shares the retry budget between projection and runtime reads', function (): 
     $reader = app(WorkbookRangeReader::class);
 
     expect(fn () => $reader->readMarkedRange($this->context, $this->node, 'detail', 'C3', 1))
-        ->toThrow(fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('contention')->and($problem->status)->toBe(503));
+        ->toThrow(static function (WorkbookProblem $problem): void {
+            expect($problem->problem)->toBe('contention')->and($problem->status)->toBe(503);
+        });
     expect($reads)->toBe([$before->stateVersion + 1]);
 
     $current = $this->documents->content($this->node);
@@ -336,7 +340,9 @@ it('returns contention after two moving runtime reads and succeeds when the head
     $reader = app(WorkbookRangeReader::class);
 
     expect(fn () => $reader->readMarkedRange($this->context, $this->node, 'detail', 'C3', 1))
-        ->toThrow(fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('contention')->and($problem->status)->toBe(503));
+        ->toThrow(static function (WorkbookProblem $problem): void {
+            expect($problem->problem)->toBe('contention')->and($problem->status)->toBe(503);
+        });
     expect($reads)->toBe(2);
     $result = $reader->readMarkedRange($this->context, $this->node, 'detail', 'C3', 1);
     $current = $this->documents->content($this->node);

@@ -781,5 +781,7 @@ it('enforces S and supports sparse read > 7 MiB at default M=64 MiB through Node
         'vaulter-sheets.max_snapshot_bytes' => 13_991,
     ]);
     expect(static fn () => app(NodeWorkbookRuntime::class)->exchange($boundaryReq))
-        ->toThrow(static fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('limit_exceeded')->and($problem->status)->toBe(413));
+        ->toThrow(static function (WorkbookProblem $problem): void {
+            expect($problem->problem)->toBe('limit_exceeded')->and($problem->status)->toBe(413);
+        });
 });
