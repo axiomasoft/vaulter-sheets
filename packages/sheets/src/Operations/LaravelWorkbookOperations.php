@@ -113,10 +113,12 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         if ($sheet === '' || strlen($sheet) > 255 || $bounds === null || $maxCells < 1 || $maxCells > 10_000) {
             throw new WorkbookProblem('invalid_command', 422);
         }
-        ['result' => $indexed, 'headChanged' => $headChanged] = $this->projected($context, $node, fn (array $head): array => [
-            'marker' => $head['marker'],
-            'ranges' => $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells),
-        ]);
+        ['result' => $indexed, 'headChanged' => $headChanged] = $this->projected($context, $node, function (array $head) use ($sheet, $range, $bounds, $maxCells): array {
+            $ranges = $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells);
+            self::validateRangeReadback($ranges, $sheet, $range, $bounds, $head['marker']->position);
+
+            return ['marker' => $head['marker'], 'ranges' => $ranges];
+        });
         if ($indexed !== null) {
             $indexed['ranges'] = ReadWorkbookRange::selectFields($indexed['ranges'], $fields);
 
@@ -419,7 +421,16 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             ]);
             $data = $exchange->data ?? null;
             $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
-            $result = self::objectList($rawRanges);
+            if (!is_array($rawRanges) || !array_is_list($rawRanges)) {
+                throw new WorkbookProblem('runtime_failed', 503);
+            }
+            $result = [];
+            foreach ($rawRanges as $part) {
+                if (!$part instanceof stdClass) {
+                    throw new WorkbookProblem('runtime_failed', 503);
+                }
+                $result[] = $part;
+            }
         }
 
         return $result;

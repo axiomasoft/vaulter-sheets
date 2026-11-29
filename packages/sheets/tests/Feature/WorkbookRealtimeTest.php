@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
+use Vaulter\Documents\Events\Documents\DocumentContentUpdated;
 use Vaulter\Drive\Access\Roles\RoleRegistry;
 use Vaulter\Drive\Access\ValueObjects\Subject;
 use Vaulter\Drive\Data\Access\GrantInput;
@@ -11,6 +13,9 @@ use Vaulter\Drive\Facades\Vaulter;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Contracts\WorkbookRangeReader;
+use Vaulter\Sheets\Contracts\WorkbookRuntime;
+use Vaulter\Sheets\Projections\PublishCellProjection;
 use Vaulter\Sheets\Tests\RealtimeTestCase;
 use Vaulter\Testing\Fixtures\TestUser;
 
@@ -25,11 +30,26 @@ it('fences old owners and returns the original receipt after a lost response', f
         'name' => 'Live workbook', 'type' => 'vaulter/spreadsheet', 'content' => $fixture['workbook'],
     ])->assertCreated()->json('data.id');
     $url = '/api/vaulter-sheets/v1/workbooks/'.$node;
-    $tag = $this->getJson($url)->assertOk()->headers->get('ETag');
+    $snapshot = $this->getJson($url)->assertOk();
+    $tag = $snapshot->headers->get('ETag');
+    $snapshotIntent = [
+        'command_id' => 'prepared-in-snapshot', 'expected_generation' => $snapshot->json('data.marker.generation'),
+        'policy' => 'exact_base',
+        'commands' => [['kind' => 'set_number', 'sheet_id' => 'summary', 'row' => 1, 'column' => 1, 'expected' => null, 'value' => 42]],
+    ];
     $this->postJson($url.'/realtime/session')->assertConflict();
     $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['If-Match' => $tag])->assertOk();
+    $journalHead = $this->getJson($url)->assertOk()->json('data.marker');
+    $journalCount = DB::table('v_collaboration_updates')->count();
+    $this->postJson($url.'/commands', $snapshotIntent, ['If-Match' => $tag])
+        ->assertUnprocessable()->assertJsonPath('code', 'unsupported_content');
+    expect(DB::table('v_sheets_commands')->where('command_id', 'prepared-in-snapshot')->count())->toBe(0)
+        ->and(DB::table('v_collaboration_updates')->count())->toBe($journalCount);
+    $this->getJson($url)->assertOk()->assertJsonPath('data.marker', $journalHead);
     $session = $this->postJson($url.'/realtime/session')->assertOk()->json('data');
+    $otherSession = $this->postJson($url.'/realtime/session')->assertOk()->json('data');
     $headers = ['X-Vaulter-Sheets-Owner' => RealtimeTestCase::OWNER_KEY, 'Authorization' => 'Bearer '.$session['token']];
+    $otherHeaders = ['X-Vaulter-Sheets-Owner' => RealtimeTestCase::OWNER_KEY, 'Authorization' => 'Bearer '.$otherSession['token']];
     $identity = ['room' => $session['options']['room']];
     $owner = $identity + ['owner_id' => (string) Str::uuid()];
     $other = $identity + ['owner_id' => (string) Str::uuid()];
@@ -45,7 +65,7 @@ it('fences old owners and returns the original receipt after a lost response', f
     $this->postJson($url.'/commands', $intent['intent'], ['If-Match' => $load['etag']])->assertUnprocessable();
     $result = $this->postJson($port.'append', $lease + $intent, $headers)->assertOk()->json();
     $this->postJson($port.'release', $lease, $headers)->assertOk();
-    $handoff = $this->postJson($port.'acquire', $other, $headers)->assertOk()->json();
+    $handoff = $this->postJson($port.'acquire', $other, $otherHeaders)->assertOk()->json();
     expect($handoff['head_seq'])->toBe(1)->and($handoff['owner_fence'])->toBeGreaterThan($load['owner_fence']);
     $this->postJson($port.'append', $lease + $intent, $headers)->assertConflict();
     $replayed = $this->postJson($port.'append', $other + ['owner_fence' => $handoff['owner_fence']] + $intent, $headers)->assertOk()->json();
@@ -67,8 +87,50 @@ it('fences old owners and returns the original receipt after a lost response', f
     config(['vaulter-sheets.inline_snapshot_bytes' => 64]);
     $this->postJson($port.'append', $newLease + $price, $headers)->assertOk()->assertJsonPath('seq', 2);
     $this->postJson($port.'append', $newLease + $unsafe, $headers)->assertConflict()->assertJsonPath('detail.reason', 'formula_rebase');
+    $runtime = app(WorkbookRuntime::class);
+    $calls = 0;
+    $counted = Mockery::mock(WorkbookRuntime::class);
+    $counted->shouldReceive('exchange')->andReturnUsing(static function (stdClass $request) use ($runtime, &$calls): stdClass {
+        $calls++;
+
+        return $runtime->exchange($request);
+    });
+    app()->instance(WorkbookRuntime::class, $counted);
+    app()->forgetInstance(WorkbookRangeReader::class);
     $this->getJson($url.'/ranges?sheet_id=detail&range=C4:D4')->assertOk()
         ->assertJsonPath('data.0.cells.0.value', 8)->assertJsonPath('data.0.cells.1.value', 24);
+    $setA1 = static fn (string $id, int $seq, ?array $expected, int $value): array => [
+        'if_match' => $load['etag'], 'base_seq' => $seq,
+        'intent' => [
+            'command_id' => $id, 'expected_generation' => $session['generation'], 'policy' => 'rebase_cells',
+            'commands' => [['kind' => 'set_number', 'sheet_id' => 'summary', 'row' => 1, 'column' => 1, 'expected' => $expected, 'value' => $value]],
+        ],
+    ];
+    $edit = $this->postJson($port.'append', $newLease + $setA1('first-a1', 2, null, 42), $otherHeaders)->assertOk();
+    $a1 = $url.'/ranges?sheet_id=summary&range=A1&fields=value,calculated_position';
+    $runtimeCommand = config('vaulter-sheets.runtime_command');
+    $beforeRead = $calls;
+    config(['vaulter-sheets.runtime_command' => ['no-sheets-runtime-test-fixture']]);
+    $this->getJson($a1)->assertOk()->assertJsonPath('data.0.cells.0.value', 42)
+        ->assertJsonPath('data.0.cells.0.calculated_position', $edit->json('marker.position'));
+    expect($calls - $beforeRead)->toBe(0);
+
+    config(['vaulter-sheets.runtime_command' => $runtimeCommand]);
+    $next = Event::fakeFor(
+        fn () => $this->postJson($port.'append', $newLease + $setA1('second-a1', 3, ['number' => 42], 43), $otherHeaders)->assertOk(),
+        [DocumentContentUpdated::class],
+    );
+    $beforeRead = $calls;
+    config(['vaulter-sheets.runtime_command' => ['no-sheets-runtime-test-fixture']]);
+    $this->getJson($a1)->assertStatus(503)->assertJsonPath('code', 'runtime_failed')->assertJsonMissingPath('data');
+    expect($calls - $beforeRead)->toBe(1);
+    config(['vaulter-sheets.runtime_command' => $runtimeCommand]);
+    $this->artisan('vaulter:relay', ['--once' => true, '--consumer' => PublishCellProjection::ID])->assertSuccessful();
+    $beforeRead = $calls;
+    $this->getJson($a1)->assertOk()->assertJsonPath('data.0.cells.0.value', 43)
+        ->assertJsonPath('data.0.cells.0.calculated_position', $next->json('marker.position'));
+    expect($calls - $beforeRead)->toBe(0);
+
     $head = $this->getJson($url)->assertOk();
     $this->putJson($url.'/realtime/profile', ['mode' => 'snapshot'], ['If-Match' => $head->headers->get('ETag')])->assertOk()
         ->assertJsonPath('data.generation', $session['generation'] + 1);

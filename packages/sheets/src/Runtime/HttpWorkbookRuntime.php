@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Runtime;
 
+use Error;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Psr\Http\Message\StreamInterface;
@@ -39,7 +40,10 @@ final class HttpWorkbookRuntime implements WorkbookRuntime
                 return match ($response->status()) {
                     200 => RuntimeWire::response(self::boundedBody($stream), $request),
                     413 => throw new WorkbookProblem('limit_exceeded', 413),
-                    504 => throw new WorkbookProblem('calculation_pending', 503),
+                    504 => throw new WorkbookProblem(
+                        self::isCalculationTimeout(self::boundedBody($stream)) ? 'calculation_pending' : 'runtime_failed',
+                        503,
+                    ),
                     default => throw new WorkbookProblem('runtime_failed', 503),
                 };
             } finally {
@@ -48,6 +52,17 @@ final class HttpWorkbookRuntime implements WorkbookRuntime
         } catch (ConnectionException|RuntimeException $error) {
             throw $error instanceof WorkbookProblem ? $error : new WorkbookProblem('runtime_failed', 503);
         }
+    }
+
+    private static function isCalculationTimeout(string $body): bool
+    {
+        try {
+            $response = StrictJson::decode($body);
+        } catch (Error|WireException) {
+            return false;
+        }
+
+        return $response instanceof stdClass && get_object_vars($response) === ['error' => 'calculation_timeout'];
     }
 
     private static function readToken(mixed $file): string

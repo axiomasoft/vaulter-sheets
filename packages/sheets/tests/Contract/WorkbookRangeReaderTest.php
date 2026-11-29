@@ -132,6 +132,46 @@ it('reads the indexed marker and row-major cells without using Node', function (
     ])->and($head->value('build_id'))->toBe($build);
 });
 
+it('refuses a pending generation, a stale calculated position, and a malformed replacement', function (): void {
+    $state = $this->documents->content($this->node);
+    $projector = app(PublishCellProjection::class);
+    $projection = app(ReadCellProjection::class);
+    expect($projector->publish($this->node, $state->epoch, $state->stateVersion))->toBeTrue();
+    $head = $projection->ready($state->documentId);
+    $schema = app(SchemaHelpers::class);
+    $db = $schema->dbConnection();
+    $sync = $db->table($schema->table('document_sync_states'));
+    $sync->insert([
+        'document_id' => $state->documentId, 'pending_generation' => $state->epoch,
+        'pending_through_seq' => 1, 'pending_protocol' => 'test-journal', 'pending_state_format' => 'test-workbook',
+        'pending_schema_version' => 2,
+    ]);
+    expect($projection->ready($state->documentId))->toBeNull()
+        ->and($projector->publish($this->node, $state->epoch, $state->stateVersion))->toBeFalse();
+    $sync->where('document_id', $state->documentId)->delete();
+    expect($projection->ready($state->documentId)['id'])->toBe($head['id']);
+
+    $builds = $projection->table($db, 'builds')->where('document_id', $state->documentId);
+    $builds->update(['calculated_position' => null]);
+    expect($projection->ready($state->documentId))->toBeNull();
+
+    $runtime = app(WorkbookRuntime::class);
+    $broken = Mockery::mock(WorkbookRuntime::class);
+    $broken->shouldReceive('exchange')->once()->andReturnUsing(static function (stdClass $request) use ($runtime): stdClass {
+        $reply = $runtime->exchange($request);
+        $reply->data->ranges[0]->cells[0]->calculated_position++;
+
+        return $reply;
+    });
+    app()->instance(WorkbookRuntime::class, $broken);
+    expect(fn () => app(PublishCellProjection::class)->publish($this->node, $state->epoch, $state->stateVersion))
+        ->toThrow(WorkbookProblem::class, 'runtime_failed');
+    expect($builds->pluck('id')->all())->toBe([$head['id']])
+        ->and($projection->ready($state->documentId))->toBeNull();
+    expect($projector->publish($this->node, $state->epoch, $state->stateVersion))->toBeTrue()
+        ->and($projection->ready($state->documentId)['id'])->not->toBe($head['id']);
+});
+
 it('rebuilds an old projection and reads spill, literal, and formula cells without using Node', function (): void {
     $workbook = $this->workbook;
     $workbook['native']['sheets']['detail']['cellData'][3][1] = ['f' => '=SEQUENCE(3)'];
@@ -330,6 +370,12 @@ it('rejects a bad runtime frame without returning a marker or cells', function (
     }],
     'incomplete range' => [static function (stdClass $response): void {
         array_pop($response->data->ranges[0]->cells);
+    }],
+    'extra malformed range' => [static function (stdClass $response): void {
+        $response->data->ranges[] = null;
+    }],
+    'reversed row-major order' => [static function (stdClass $response): void {
+        $response->data->ranges[0]->cells = array_reverse($response->data->ranges[0]->cells);
     }],
     'duplicate coordinates' => [static function (stdClass $response): void {
         $response->data->ranges[0]->cells[1] = $response->data->ranges[0]->cells[0];

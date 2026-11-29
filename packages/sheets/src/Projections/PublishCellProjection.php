@@ -289,19 +289,31 @@ final readonly class PublishCellProjection implements OutboxConsumer
 
             return;
         }
-        $ranges = self::objects(self::object($response->data ?? null)->ranges ?? null);
-        if (count($ranges) !== count($selectors)) {
+        $ranges = self::object($response->data ?? null)->ranges ?? null;
+        if (!is_array($ranges) || !array_is_list($ranges) || count($ranges) !== count($selectors)) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
         $rows = [];
         foreach ($ranges as $index => $range) {
             $selector = $selectors[$index];
-            if (($range->sheet_id ?? null) !== $selector['sheet_id'] || ($range->range ?? null) !== $selector['range']
-                || !is_array($range->cells ?? null)) {
+            $bounds = ReadCellProjection::bounds($selector['range']);
+            if (!$range instanceof stdClass || ($range->sheet_id ?? null) !== $selector['sheet_id']
+                || ($range->range ?? null) !== $selector['range'] || !is_array($range->cells ?? null)
+                || !array_is_list($range->cells) || $bounds === null) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
+            [$firstRow, $firstColumn, $lastRow, $lastColumn] = $bounds;
             foreach ($range->cells as $cell) {
-                if (!$cell instanceof stdClass || ($cell->sheet_id ?? null) !== $selector['sheet_id']
+                if (!$cell instanceof stdClass) {
+                    throw new WorkbookProblem('runtime_failed', 503);
+                }
+                $row = $cell->row ?? null;
+                $column = $cell->column ?? null;
+                if (($cell->sheet_id ?? null) !== $selector['sheet_id']
+                    || !is_int($row) || $row < $firstRow || $row > $lastRow
+                    || !is_int($column) || $column < $firstColumn || $column > $lastColumn
+                    || ($cell->a1 ?? null) !== ReadCellProjection::address($column, $row)
+                    || ($cell->calculated_position ?? null) !== $marker->position
                     || !is_string($cell->display_text ?? null)) {
                     throw new WorkbookProblem('runtime_failed', 503);
                 }
@@ -311,7 +323,7 @@ final readonly class PublishCellProjection implements OutboxConsumer
                 $error = is_string($cell->calc_error ?? null) ? $cell->calc_error : null;
                 $rows[] = [
                     'build_id' => $build, 'sheet_id' => $selector['sheet_id'],
-                    'row_no' => self::integer($cell->row ?? null), 'column_no' => self::integer($cell->column ?? null),
+                    'row_no' => $row, 'column_no' => $column,
                     'kind' => $formula !== null ? 'formula' : ($literal === null ? 'blank' : 'literal'),
                     'formula' => $formula, 'literal' => $literal !== null ? json_encode($literal, JSON_THROW_ON_ERROR) : null,
                     'calculated' => $formula !== null && $error === null ? json_encode($value, JSON_THROW_ON_ERROR) : null,
