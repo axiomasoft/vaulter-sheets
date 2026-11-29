@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {assertOneBased, columnLetters, parseRange, rangeCells, toA1, type CellCoord} from './coordinates.ts';
 import {UniverWorkbookSession} from './engine/univer.ts';
 import {verifyWorkbookWithIronCalc} from './engine/ironcalc.ts';
-import {parseRuntimeLimits} from './limits.ts';
+import {SPARSE_FRAME_BUDGET_MESSAGE, parseRuntimeLimits} from './limits.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE, PROFILE_RESOURCES, CONDITIONAL_FORMATTING_RESOURCE, SUPPORTED_COMMANDS} from './profile.ts';
 import {TableBindings} from './table-bindings.ts';
 import {
@@ -816,7 +816,7 @@ function readSparseRanges(
     }) + '\n', 'utf8');
     let bytesRemaining = maxMessageBytes - envelopeBytes;
     if (bytesRemaining < 0) {
-        throw new WireError('limit_exceeded', 'projection read exceeds the frame budget');
+        throw new WireError('limit_exceeded', SPARSE_FRAME_BUDGET_MESSAGE);
     }
     return ranges.map(({sheet_id, range}) => {
         const {start, end} = parseRange(range);
@@ -825,7 +825,7 @@ function readSparseRanges(
             const cell = session.readback(sheet_id, coord, position);
             bytesRemaining -= Buffer.byteLength(JSON.stringify(cell), 'utf8') + (first ? 0 : 1);
             first = false;
-            if (bytesRemaining < 0) throw new WireError('limit_exceeded', 'projection read exceeds the frame budget');
+            if (bytesRemaining < 0) throw new WireError('limit_exceeded', SPARSE_FRAME_BUDGET_MESSAGE);
             return cell;
         });
         cellsRemaining -= cells.length;

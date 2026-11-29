@@ -1,5 +1,5 @@
 import {setImmediate} from 'node:timers/promises';
-import {processFrame} from './frame.ts';
+import {isResponseByteLimitError, processFrame} from './frame.ts';
 import {parseRuntimeLimits} from './limits.ts';
 
 const limits = parseRuntimeLimits();
@@ -10,11 +10,8 @@ process.on('message', async (message: {frame: Buffer; maxBytes?: number; maxSnap
         const maxSnapshotBytes = message.maxSnapshotBytes ?? limits.snapshotBytes;
         const response = await processFrame(message.frame, maxMessageBytes, maxSnapshotBytes);
         const serialized = JSON.stringify(response) + '\n';
-        const isResponseLimitError = !response.ok
-            && response.error.code === 'limit_exceeded'
-            && response.error.message === 'response exceeds byte limit';
         await setImmediate();
-        if (isResponseLimitError || Buffer.byteLength(serialized, 'utf8') > maxMessageBytes) {
+        if (isResponseByteLimitError(response) || Buffer.byteLength(serialized, 'utf8') > maxMessageBytes) {
             process.send?.({limitExceeded: true});
             return;
         }

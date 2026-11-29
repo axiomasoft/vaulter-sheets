@@ -1,15 +1,31 @@
-import {DEFAULT_MESSAGE_BYTES, parseRuntimeLimits} from './limits.ts';
+import {
+    DEFAULT_MESSAGE_BYTES,
+    RESPONSE_BYTE_LIMIT_MESSAGE,
+    SPARSE_FRAME_BUDGET_MESSAGE,
+    parseRuntimeLimits,
+} from './limits.ts';
 import {runOperation} from './operation.ts';
 import {WireError, parseStrict, type Json, type Response} from './protocol.ts';
 
 export const MAX_MESSAGE_BYTES = DEFAULT_MESSAGE_BYTES;
+
+const RESPONSE_BYTE_LIMIT_MESSAGES = new Set([
+    RESPONSE_BYTE_LIMIT_MESSAGE,
+    SPARSE_FRAME_BUDGET_MESSAGE,
+]);
+
+export function isResponseByteLimitError(response: Response): boolean {
+    return !response.ok
+        && response.error.code === 'limit_exceeded'
+        && RESPONSE_BYTE_LIMIT_MESSAGES.has(response.error.message);
+}
 
 function compactResponseLimitError(requestId: string | null, maxMessageBytes: number): Response {
     const withId: Response = {
         version: 1,
         request_id: requestId,
         ok: false,
-        error: {code: 'limit_exceeded', message: 'response exceeds byte limit'},
+        error: {code: 'limit_exceeded', message: RESPONSE_BYTE_LIMIT_MESSAGE},
     };
     if (Buffer.byteLength(JSON.stringify(withId) + '\n', 'utf8') <= maxMessageBytes) {
         return withId;
@@ -18,7 +34,7 @@ function compactResponseLimitError(requestId: string | null, maxMessageBytes: nu
         version: 1,
         request_id: null,
         ok: false,
-        error: {code: 'limit_exceeded', message: 'response exceeds byte limit'},
+        error: {code: 'limit_exceeded', message: RESPONSE_BYTE_LIMIT_MESSAGE},
     };
 }
 

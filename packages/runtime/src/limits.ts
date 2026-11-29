@@ -4,6 +4,9 @@ export const DEFAULT_SNAPSHOT_BYTES = 33_554_432;
 export const DEFAULT_MESSAGE_BYTES = 67_108_864;
 export const DEFAULT_EXCHANGE_BYTES = 33_554_432;
 
+export const RESPONSE_BYTE_LIMIT_MESSAGE = 'response exceeds byte limit';
+export const SPARSE_FRAME_BUDGET_MESSAGE = 'projection read exceeds the frame budget';
+
 export const MIN_SNAPSHOT_BYTES = 1;
 export const MIN_MESSAGE_BYTES = 1_024;
 export const MAX_MESSAGE_BYTES = 134_217_728;

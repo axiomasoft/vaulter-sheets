@@ -856,3 +856,89 @@ test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads >
         await minServer.close();
     }
 });
+
+test('returns HTTP 200 at M=13993 and HTTP 413 at M=13992 (while keeping CLI wire error) for one sparse read request', async () => {
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+    const sparseReq = readWithPadding('v'.repeat(4_498), 'A1:C1', 'sparse-rr');
+    (sparseReq.selector as JsonObject).sparse = true;
+    const sparseReqFrame = frame(sparseReq);
+    assert.ok(sparseReqFrame.length < 13_992);
+
+    const exactRes = await processFrame(sparseReqFrame, 13_993, 13_992);
+    assert.equal(exactRes.ok, true);
+    assert.equal(frame(exactRes).length, 13_993);
+
+    const overRes = await processFrame(sparseReqFrame, 13_992, 13_991);
+    assert.equal(overRes.ok, false);
+    if (!overRes.ok) {
+        assert.equal(overRes.error.code, 'limit_exceeded');
+    }
+
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const cliOver = spawnSync(process.execPath, [cliPath], {
+        input: sparseReqFrame,
+        env: {
+            ...process.env,
+            SHEETS_MAX_MESSAGE_BYTES: '13992',
+            SHEETS_MAX_SNAPSHOT_BYTES: '13991',
+            SHEETS_EXCHANGE_FORMATS: '',
+        },
+        timeout: 15_000,
+    });
+    assert.equal(cliOver.status, 0, cliOver.stderr.toString('utf8'));
+    assert.ok(cliOver.stdout.length < 1024);
+    const parsedCliOver = JSON.parse(cliOver.stdout.toString('utf8'));
+    assert.equal(parsedCliOver.ok, false);
+    assert.equal(parsedCliOver.error.code, 'limit_exceeded');
+    assert.equal(parsedCliOver.request_id, 'sparse-rr');
+
+    const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/worker.ts');
+    const child = fork(workerPath, {serialization: 'advanced'});
+    try {
+        const ipcMsg = await new Promise<{response?: unknown; limitExceeded?: boolean}>((resolveMsg, rejectMsg) => {
+            child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean}));
+            child.once('error', rejectMsg);
+            child.send({frame: sparseReqFrame, maxBytes: 13_992, maxSnapshotBytes: 13_991});
+        });
+        assert.deepEqual(ipcMsg, {limitExceeded: true});
+    } finally {
+        child.kill();
+    }
+
+    const startServer = async (messageBytes: number) => {
+        const serverHandle = createRuntimeHttpServer({
+            token: 'test-token',
+            limits: parseRuntimeLimits({
+                SHEETS_MAX_MESSAGE_BYTES: String(messageBytes),
+                SHEETS_MAX_SNAPSHOT_BYTES: String(messageBytes - 1),
+                SHEETS_EXCHANGE_FORMATS: '',
+            }),
+            poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 65_536},
+        });
+        await new Promise<void>(resolveListen => serverHandle.server.listen(0, '127.0.0.1', resolveListen));
+        await serverHandle.readyPromise;
+        assert.equal(serverHandle.ready(), true);
+        return serverHandle;
+    };
+
+    const okServer = await startServer(13_993);
+    try {
+        const {port} = okServer.server.address() as AddressInfo;
+        const httpExact = await rawHttpPost(port, '/v1/operations', sparseReqFrame);
+        assert.equal(httpExact.status, 200);
+        assert.equal(httpExact.body.length, 13_993);
+        assert.equal(JSON.parse(httpExact.body.toString('utf8')).ok, true);
+    } finally {
+        await okServer.close();
+    }
+
+    const overServer = await startServer(13_992);
+    try {
+        const {port} = overServer.server.address() as AddressInfo;
+        const httpOver = await rawHttpPost(port, '/v1/operations', sparseReqFrame);
+        assert.equal(httpOver.status, 413);
+        assert.equal(JSON.parse(httpOver.body.toString('utf8')).error, 'limit_exceeded');
+    } finally {
+        await overServer.close();
+    }
+});

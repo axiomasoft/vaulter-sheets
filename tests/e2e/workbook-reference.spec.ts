@@ -236,18 +236,36 @@ test('an open reference reacts to Download and View revocation and keeps its sav
     const revokedExport = page.waitForResponse(response => matchesRange('export')(response.url()))
     expect(await readBrowserExport()).toBe('Unavailable')
     await expectRangeDenied('no-view-export', await revokedExport, 'export')
-    const read = await request.post('/api/vaulter-ai/v1/operations', {
-      headers: participant,
-      data: {version: 1, operation: 'office.read', input: {resource_id: textId, selector: {kind: 'text_block', block_id: 'budget-reference'}}},
-    })
-    expect(read.ok(), await read.text()).toBe(true)
-    expect(await read.json()).toMatchObject({
-      ok: true,
-      result: {data: {kind: 'text_block', block_id: 'budget-reference', segments: [{text: label, marks: ['link'], href}]}},
-    })
-    const officeBlock = (await read.json()).result.data
-    expect(JSON.stringify(officeBlock)).not.toContain(title)
-    expect(JSON.stringify(officeBlock)).not.toMatch(/450|390/)
+    const readOfficeBlock = async (includeHref?: boolean) => {
+      const selector = includeHref
+        ? {kind: 'text_block', block_id: 'budget-reference', include_href: true}
+        : {kind: 'text_block', block_id: 'budget-reference'}
+      const response = await request.post('/api/vaulter-ai/v1/operations', {
+        headers: participant,
+        data: {version: 1, operation: 'office.read', input: {resource_id: textId, selector}},
+      })
+      expect(response.ok(), await response.text()).toBe(true)
+      const payload = await response.json()
+      expect(payload).toMatchObject({
+        ok: true,
+        result: {
+          data: {
+            kind: 'text_block',
+            block_id: 'budget-reference',
+            segments: [includeHref ? {text: label, marks: ['link'], href} : {text: label, marks: ['link']}],
+          },
+        },
+      })
+      const block = payload.result.data
+      if (!includeHref) {
+        expect(block.segments[0]).not.toHaveProperty('href')
+        expect(JSON.stringify(block)).not.toContain(href)
+      }
+      expect(JSON.stringify(block)).not.toContain(title)
+      expect(JSON.stringify(block)).not.toMatch(/450|390/)
+    }
+    await readOfficeBlock()
+    await readOfficeBlock(true)
     expect(JSON.parse(await page.locator('[data-document]').innerText())).toEqual(saved)
 
     await access(request, node, 'reader')

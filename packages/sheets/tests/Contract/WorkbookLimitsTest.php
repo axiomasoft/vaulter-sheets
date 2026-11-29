@@ -764,4 +764,22 @@ it('enforces S and supports sparse read > 7 MiB at default M=64 MiB through Node
     expect($sparseRes->ok)->toBeTrue()
         ->and(count($sparseRes->data->ranges[0]->cells))->toBe(240)
         ->and(strlen(CanonicalJson::encode($sparseRes)))->toBeGreaterThan(7 * 1024 * 1024);
+
+    // Exact sparse response boundary at M=13993 (passes) vs M=13992 (limit_exceeded 413)
+    $boundaryReq = limitsReadRequest(str_repeat('v', 4_498), 'A1:C1', 'sparse-rr');
+    $boundaryReq->selector->sparse = true;
+    config([
+        'vaulter-sheets.max_message_bytes' => 13_993,
+        'vaulter-sheets.max_snapshot_bytes' => 13_992,
+    ]);
+    $boundaryOk = app(NodeWorkbookRuntime::class)->exchange($boundaryReq);
+    expect($boundaryOk->ok)->toBeTrue()
+        ->and(strlen(CanonicalJson::encode($boundaryOk)."\n"))->toBe(13_993);
+
+    config([
+        'vaulter-sheets.max_message_bytes' => 13_992,
+        'vaulter-sheets.max_snapshot_bytes' => 13_991,
+    ]);
+    expect(static fn () => app(NodeWorkbookRuntime::class)->exchange($boundaryReq))
+        ->toThrow(static fn (WorkbookProblem $problem) => expect($problem->problem)->toBe('limit_exceeded')->and($problem->status)->toBe(413));
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {processFrame} from './frame.ts';
 import {createReadinessProbe, isReadinessProbeResult} from './health.ts';
-import {formatCapabilities, parseRuntimeLimits} from './limits.ts';
+import {formatCapabilities, parseRuntimeLimits, RESPONSE_BYTE_LIMIT_MESSAGE} from './limits.ts';
 import {assertInstalledProfile} from './profile.ts';
 
 function compactLimitError(requestId: string | null, message: string, maxBytes: number): string {
@@ -51,7 +51,7 @@ async function main(): Promise<void> {
     const response = await processFrame(Buffer.concat(chunks), limits.messageBytes, limits.snapshotBytes);
     const serialized = JSON.stringify(response) + '\n';
     if (Buffer.byteLength(serialized, 'utf8') > limits.messageBytes) {
-        process.stdout.write(compactLimitError(response.request_id, 'response exceeds byte limit', limits.messageBytes));
+        process.stdout.write(compactLimitError(response.request_id, RESPONSE_BYTE_LIMIT_MESSAGE, limits.messageBytes));
         return;
     }
     process.stdout.write(serialized);
