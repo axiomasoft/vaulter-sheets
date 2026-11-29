@@ -339,7 +339,11 @@ export function createRealtimeServer(options: Options) {
         }
         peer.generation = room.state.generation;
         peer.seq = room.state.seq;
-        send(peer, {type: 'state', state: room.state});
+        // No verified delta covers this peer. An empty insertions list would mean
+        // "no rows were inserted", so a draft would stay on the old row. null means
+        // that history is unknown. The room's own state stays unchanged.
+        const behind = baseSeq >= 0 && baseSeq < room.state.seq;
+        send(peer, {type: 'state', state: behind ? {...room.state, insertions: null} : room.state});
     }
 
     function fanOut(room: Room): void {

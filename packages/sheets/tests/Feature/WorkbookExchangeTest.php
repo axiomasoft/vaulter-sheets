@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Packman\Config\Exceptions\InvalidConfiguration;
 use Vaulter\Drive\Access\Roles\RoleRegistry;
 use Vaulter\Drive\Access\ValueObjects\Subject;
 use Vaulter\Drive\Data\Access\GrantInput;
@@ -22,6 +23,8 @@ use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Console\RecoverWorkbookJobs;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
+use Vaulter\Sheets\Contracts\WorkbookRangeReader;
+use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\ExchangeWire;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
@@ -705,6 +708,70 @@ it('enforces ACL isolation and re-checks download ability on export status and d
     $this->getJson($url.'/exchanges/'.$readerJob.'/download')->assertNotFound()->assertJsonPath('code', 'resource_unavailable');
 });
 
+it('checks range purpose, live access and non-cacheable responses without exchange formats', function (): void {
+    $url = createExchangeWorkbookUrl($this);
+    $node = basename($url);
+    $range = $url.'/ranges?sheet_id=detail&range=D2:D3&fields=value';
+    config(['vaulter-drive.access.permission_driver' => 'database', 'vaulter-sheets.exchange.formats' => []]);
+    $access = $this->driveHandle->asSystem('reference range access test')->access();
+    $subject = Subject::ofModel($this->reader);
+    $reader = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::READER));
+    $this->actingAs($this->reader);
+
+    foreach (['' => 'preview', '&purpose=preview' => 'preview', '&purpose=export' => 'export'] as $query => $purpose) {
+        $response = $this->getJson($range.$query)->assertOk()
+            ->assertHeader('Vaulter-Workbook-Purpose', $purpose)
+            ->assertJsonPath('data.0.cells.0.value', 20);
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue()
+            ->and($response->headers->hasCacheControlDirective('private'))->toBeTrue();
+    }
+    foreach (['purpose=other', 'purpose=', 'purpose=preview%20', 'purpose[]=preview'] as $query) {
+        $response = $this->getJson($range.'&'.$query)->assertUnprocessable()->assertJsonPath('code', 'invalid_command');
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+    }
+
+    $access->revoke($node, $reader);
+    $previewer = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::PREVIEWER));
+    $this->getJson($range.'&purpose=preview')->assertOk()->assertJsonPath('data.0.cells.1.value', 15);
+    $response = $this->getJson($range.'&purpose=export')->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+    expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+
+    $access->revoke($node, $previewer);
+    foreach (['preview', 'export'] as $purpose) {
+        $response = $this->getJson($range.'&purpose='.$purpose)->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+        expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue();
+    }
+});
+
+it('rechecks range access after obtaining cells', function (string $purpose): void {
+    $url = createExchangeWorkbookUrl($this);
+    $node = basename($url);
+    config(['vaulter-drive.access.permission_driver' => 'database']);
+    $access = $this->driveHandle->asSystem('reference delivery test')->access();
+    $subject = Subject::ofModel($this->reader);
+    $reader = $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::READER));
+    $this->actingAs($this->reader);
+
+    $ranges = Mockery::mock(WorkbookRangeReader::class);
+    $ranges->shouldReceive('readMarkedRange')->once()->andReturnUsing(static function () use ($access, $node, $reader, $subject, $purpose): array {
+        $access->revoke($node, $reader);
+        if ($purpose === 'export') {
+            $access->grant($node, new GrantInput(subject: $subject, role: RoleRegistry::PREVIEWER));
+        }
+
+        return [
+            'marker' => new WorkbookMarker(1, 1, str_repeat('0', 64)),
+            'ranges' => [(object) ['title' => 'Private budget', 'cells' => [(object) ['a1' => 'E2', 'value' => 450]]]],
+        ];
+    });
+    app()->instance(WorkbookRangeReader::class, $ranges);
+
+    $response = $this->getJson($url.'/ranges?sheet_id=detail&range=E2&purpose='.$purpose)
+        ->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+    expect($response->headers->hasCacheControlDirective('no-store'))->toBeTrue()
+        ->and($response->getContent())->not->toContain('Private budget', '450');
+})->with(['preview', 'export']);
+
 it('packs and unpacks > 5 MiB VX01 exchange frames and enforces ZipArchiveGuard::inspectStream', function (): void {
     $payload = str_repeat('A', 5 * 1024 * 1024 + 1024);
     $frame = ExchangeWire::streamRequest((object) [
@@ -855,4 +922,137 @@ it('counts existing unfinished jobs on the first admission after an upgrade', fu
     $this->postJson($url.'/exchanges', ['request_key' => 'second'] + $body)->assertStatus(429);
     $this->postJson($url.'/exchanges', $body)->assertStatus(202)->assertJsonPath('data.exchange_id', $job);
     expect(DB::table('v_sheets_exchange_jobs')->count())->toBe(1);
+});
+
+it('enforces exact I/I+1 CSV import, O/O+1 export, post-registration VX01 overflow and config vs runtime errors', function (): void {
+    $url = createExchangeWorkbookUrl($this);
+    $beforeTag = (string) $this->getJson($url)->assertOk()->headers->get('ETag');
+
+    $importLimit = 2048;
+    $prefix = "k,v\n";
+    $exactCsv = $prefix.str_repeat('a', $importLimit - strlen($prefix) - 3).",1\n";
+    $overCsv = $prefix.str_repeat('a', $importLimit - strlen($prefix) - 2).",1\n";
+    expect(strlen($exactCsv))->toBe($importLimit)
+        ->and(strlen($overCsv))->toBe($importLimit + 1);
+
+    config([
+        'vaulter-sheets.max_message_bytes' => 1_048_576,
+        'vaulter-sheets.max_snapshot_bytes' => 524_288,
+        'vaulter-sheets.exchange.max_import_bytes' => $importLimit,
+        'vaulter-sheets.exchange.max_export_bytes' => 524_288,
+        'vaulter-sheets.exchange.formats' => ['csv'],
+    ]);
+
+    $overFile = $this->driveHandle->files()->upload(UploadSource::fromString($overCsv, 'over.csv'));
+    $this->postJson($url.'/exchanges', [
+        'request_key' => 'imp-over-i',
+        'kind' => 'import',
+        'format' => 'csv',
+        'source' => ['node_id' => $overFile->id],
+    ])->assertStatus(413)->assertJsonPath('code', 'limit_exceeded');
+    expect(DB::table('v_sheets_exchange_jobs')->count())->toBe(0);
+    $this->getJson($url)->assertOk()->assertHeader('ETag', $beforeTag);
+
+    $exactFile = $this->driveHandle->files()->upload(UploadSource::fromString($exactCsv, 'exact.csv'));
+    $exactImpId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'imp-exact-i',
+        'kind' => 'import',
+        'format' => 'csv',
+        'source' => ['node_id' => $exactFile->id],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    $this->getJson($url.'/exchanges/'.$exactImpId)->assertOk()->assertJsonPath('data.state', 'succeeded');
+
+    // Measure exact CSV export size, test O (succeeds) and O-1 (output is O+1 relative to limit -> terminal failed)
+    $afterImp = $this->getJson($url)->assertOk();
+    $probeExpId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'exp-measure',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    $exportedCsv = $this->get($url.'/exchanges/'.$probeExpId.'/download')->assertOk()->streamedContent();
+    $exactExportLen = strlen($exportedCsv);
+    expect($exactExportLen)->toBeGreaterThan(100);
+
+    config(['vaulter-sheets.exchange.max_export_bytes' => $exactExportLen]);
+    $exactExpId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'exp-exact-o',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    $this->getJson($url.'/exchanges/'.$exactExpId)->assertOk()->assertJsonPath('data.state', 'succeeded');
+    expect($this->get($url.'/exchanges/'.$exactExpId.'/download')->assertOk()->streamedContent())->toBe($exportedCsv);
+    $pinsBeforeFail = app(BlobPins::class)->countByOwner()[WorkbookExchange::OUTPUT_PIN_OWNER] ?? 0;
+
+    config(['vaulter-sheets.exchange.max_export_bytes' => $exactExportLen - 1]);
+    $overExpId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'exp-over-o',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    $this->getJson($url.'/exchanges/'.$overExpId)->assertOk()
+        ->assertJsonPath('data.state', 'failed')
+        ->assertJsonPath('data.error_code', 'limit_exceeded')
+        ->assertJsonPath('data.output_blob_id', null);
+    $this->getJson($url.'/exchanges/'.$overExpId.'/download')
+        ->assertStatus(422)
+        ->assertJsonPath('code', 'unsupported_content');
+    expect(app(BlobPins::class)->countByOwner()[WorkbookExchange::OUTPUT_PIN_OWNER] ?? 0)->toBe($pinsBeforeFail);
+
+    // Post-registration metadata/frame overflow (limit_exceeded from runtime) leaves terminal failed job, never running
+    config(['vaulter-sheets.exchange.max_export_bytes' => 524_288]);
+    $this->app->instance(WorkbookExchangeRuntime::class, new class implements WorkbookExchangeRuntime
+    {
+        public function exchange(stdClass $request): stdClass
+        {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
+    });
+    $metaOverId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'exp-vx01-over',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    $this->getJson($url.'/exchanges/'.$metaOverId)->assertOk()
+        ->assertJsonPath('data.state', 'failed')
+        ->assertJsonPath('data.error_code', 'limit_exceeded')
+        ->assertJsonPath('data.output_blob_id', null);
+    expect(DB::table('v_sheets_exchange_jobs')->where('id', $metaOverId)->value('worker_token'))->toBeNull();
+
+    // Invalid config throws before admitting a job; unavailable runtime with valid config admits queued job
+    $countBeforeInvalid = DB::table('v_sheets_exchange_jobs')->count();
+    config(['vaulter-sheets.exchange.formats' => ['invalid_fmt']]);
+    $this->withoutExceptionHandling();
+    try {
+        expect(fn () => $this->postJson($url.'/exchanges', [
+            'request_key' => 'bad-cfg-job',
+            'kind' => 'export',
+            'format' => 'csv',
+            'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+        ]))->toThrow(InvalidConfiguration::class);
+    } finally {
+        $this->withExceptionHandling();
+    }
+    expect(DB::table('v_sheets_exchange_jobs')->count())->toBe($countBeforeInvalid);
+
+    config([
+        'vaulter-sheets.exchange.formats' => ['csv'],
+        'vaulter-sheets.exchange.command' => ['no-such-exchange-binary'],
+    ]);
+    $this->app->forgetInstance(WorkbookExchangeRuntime::class);
+    $queuedOfflineId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'offline-admitted',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
+    ])->assertStatus(202)->json('data.exchange_id');
+    expect(DB::table('v_sheets_exchange_jobs')->where('id', $queuedOfflineId)->value('state'))->toBe('queued');
 });

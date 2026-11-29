@@ -13,7 +13,8 @@ final class WorkbookSchedule implements ModuleSchedule
     public function define(Schedule $schedule, Repository $config): void
     {
         $formats = $config->get('vaulter-sheets.exchange.formats', []);
-        if ($config->get('vaulter-sheets.commands', true) === true || (is_array($formats) && $formats !== [])) {
+        $hasFormats = is_array($formats) ? $formats !== [] : (is_string($formats) && trim($formats) !== '');
+        if ($config->get('vaulter-sheets.commands', true) === true || $hasFormats) {
             $schedule->command(RecoverWorkbookJobs::class)->everyMinute()->withoutOverlapping();
         }
     }

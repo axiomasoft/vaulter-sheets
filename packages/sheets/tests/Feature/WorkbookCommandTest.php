@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Vaulter\Database\VaulterDatabase;
 use Vaulter\Documents\DocumentsManager;
@@ -12,6 +15,7 @@ use Vaulter\Drive\Access\Roles\RoleRegistry;
 use Vaulter\Drive\Access\ValueObjects\Subject;
 use Vaulter\Drive\Data\Access\GrantInput;
 use Vaulter\Drive\Facades\Vaulter;
+use Vaulter\Drive\Http\Support\NodeRequestContext;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
@@ -22,10 +26,15 @@ use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Console\RecoverWorkbookJobs;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Jobs\RunWorkbookCommand;
 use Vaulter\Sheets\Projections\PublishCellProjection;
+use Vaulter\Sheets\Projections\ReadCellProjection;
+use Vaulter\Sheets\Runtime\HttpWorkbookRuntime;
 use Vaulter\Sheets\Runtime\NodeWorkbookRuntime;
+use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 use Vaulter\Testing\Fixtures\TestUser;
 
@@ -164,38 +173,48 @@ it('commits v1.1 commands, preserves ruRU locale & hyperlinks, updates table bin
     ])->assertOk();
 });
 
-it('withholds cells after revocation during workbook range calculation', function (): void {
+it('withholds cells after revocation during a projected or live workbook range read', function (bool $projected): void {
     $system = $this->driveHandle->asSystem('workbook reader test setup');
     $reader = (new TestUser)->forceFill(['id' => 2]);
     $url = createWorkbookTestUrl($this);
     $node = basename($url);
+    if ($projected) {
+        $state = app(DocumentsManager::class)->forContext(DriveContext::system($this->driveHandle->model(), 'publish range'))->content($node);
+        expect(app(PublishCellProjection::class)->publish($node, $state->epoch, $state->stateVersion))->toBeTrue();
+    }
 
     config(['vaulter-drive.access.permission_driver' => 'database']);
     $grant = $system->access()->grant($node, new GrantInput(subject: Subject::ofModel($reader), role: RoleRegistry::READER));
     $this->actingAs($reader);
     $range = $url.'/ranges?sheet_id=detail&range=C3';
 
-    $revoke = static fn () => $system->access()->revoke($node, $grant);
-    $runtime = new class(app(WorkbookRuntime::class), $revoke) implements WorkbookRuntime
-    {
-        public bool $calculated = false;
-
-        public function __construct(private readonly WorkbookRuntime $runtime, private readonly Closure $revoke) {}
-
-        public function exchange(stdClass $request): stdClass
-        {
-            $result = $this->runtime->exchange($request);
-            ($this->revoke)();
-            $this->calculated = true;
+    $revoked = false;
+    $revoke = static function () use ($system, $node, $grant, &$revoked): void {
+        $revoked = true;
+        $system->access()->revoke($node, $grant);
+    };
+    $runtime = app(WorkbookRuntime::class);
+    $counted = Mockery::mock(WorkbookRuntime::class);
+    $counted->shouldReceive('exchange')->times($projected ? 0 : 1)->andReturnUsing(
+        static function (stdClass $request) use ($runtime, $revoke): stdClass {
+            $result = $runtime->exchange($request);
+            $revoke();
 
             return $result;
-        }
-    };
-    app()->instance(WorkbookRuntime::class, $runtime);
-    $response = $this->getJson($range);
-    expect($runtime->calculated)->toBeTrue();
-    $response->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
-});
+        },
+    );
+    app()->instance(WorkbookRuntime::class, $counted);
+    if ($projected) {
+        $schema = app(SchemaHelpers::class);
+        $schema->dbConnection()->listen(static function (QueryExecuted $query) use ($schema, $revoke, &$revoked): void {
+            if (!$revoked && str_contains($query->sql, $schema->table('sheets_projection_cells'))) {
+                $revoke();
+            }
+        });
+    }
+    $this->getJson($range)->assertNotFound()->assertJsonPath('code', 'resource_unavailable')->assertJsonMissingPath('data');
+    expect($revoked)->toBeTrue();
+})->with(['index' => [true], 'runtime' => [false]]);
 
 it('publishes a single receipt and refuses a stale positional edit after insertion', function (): void {
     $url = createWorkbookTestUrl($this);
@@ -255,6 +274,45 @@ it('leaves the workbook unchanged after an unavailable runtime and retries the s
     $runtime->unavailable = false;
     $this->postJson($url.'/commands', $body, ['If-Match' => $etag])->assertOk();
 });
+
+it('retries unavailable and timed-out reads without falling back to older cells', function (int $runtimeStatus, string $runtimeBody, string $code): void {
+    $url = createWorkbookTestUrl($this);
+    $path = $url.'/ranges?sheet_id=detail&range=C3:D3';
+    $tokenFile = tempnam(sys_get_temp_dir(), 'sheets-runtime-test-');
+    file_put_contents($tokenFile, 'test-runtime-token');
+    try {
+        config(['vaulter-sheets.runtime_token_file' => $tokenFile, 'vaulter-sheets.runtime_url' => 'http://sheets.test']);
+        Http::preventStrayRequests();
+        Http::fake(['sheets.test/v1/operations' => $runtimeStatus === 0
+            ? Http::failedConnection()
+            : static fn () => Http::response($runtimeBody, $runtimeStatus)]);
+        $real = app(NodeWorkbookRuntime::class);
+        $active = app(HttpWorkbookRuntime::class);
+        $forwarder = Mockery::mock(WorkbookRuntime::class);
+        $forwarder->shouldReceive('exchange')->andReturnUsing(static function (stdClass $request) use (&$active): stdClass {
+            return $active->exchange($request);
+        });
+        app()->instance(WorkbookRuntime::class, $forwarder);
+        foreach (range(1, 2) as $attempt) {
+            $this->getJson($path)->assertStatus(503)->assertJsonPath('code', $code)->assertJsonMissingPath('data');
+        }
+        config(['vaulter-sheets.runtime_url' => null]);
+        $active = $real;
+        $this->getJson($path)->assertOk()->assertJsonCount(2, 'data.0.cells')
+            ->assertJsonPath('data.0.cells.0.value', 5)->assertJsonPath('data.0.cells.1.value', 15);
+    } finally {
+        unlink($tokenFile);
+    }
+})->with([
+    'connection failure' => [0, '', 'runtime_failed'],
+    'HTML gateway timeout' => [504, '<h1>504 Gateway Timeout</h1>', 'runtime_failed'],
+    'empty gateway timeout' => [504, '', 'runtime_failed'],
+    'malformed timeout JSON' => [504, '{"error":"calculation_timeout"', 'runtime_failed'],
+    'duplicate timeout key' => [504, '{"error":"runtime_unavailable","error":"calculation_timeout"}', 'runtime_failed'],
+    'invalid wire property' => [504, '{"\u0000key":0,"error":"calculation_timeout"}', 'runtime_failed'],
+    'other runtime error' => [504, '{"error":"runtime_unavailable"}'."\n", 'runtime_failed'],
+    'confirmed calculation timeout' => [504, '{"error":"calculation_timeout"}'."\n", 'calculation_pending'],
+]);
 
 it('offloads large snapshots and retains a revision pin across a later write', function (): void {
     $workbook = $this->workbook;
@@ -492,20 +550,21 @@ it('falls back from a stale head and rebuilds it through the document outbox', f
         ->toBe($second->json('data.marker.position'));
 });
 
-it('discards an in-flight build when a restore publishes a newer generation', function (): void {
+it('discards an in-flight build and a late event after a restore publishes a newer generation', function (): void {
     $url = createWorkbookTestUrl($this);
     $node = basename($url);
     $ctx = DriveContext::system($this->driveHandle->model(), 'projection race test');
     $documents = app(DocumentsManager::class)->forContext($ctx);
     $base = $documents->content($node);
     $head = $this->getJson($url)->assertOk();
-    $receipt = Event::fakeFor(
-        fn () => $this->postJson($url.'/commands', workbookTestPlan($base->epoch, 'project-race', [
+    [$receipt, $late] = Event::fakeFor(function () use ($url, $base, $head): array {
+        $receipt = $this->postJson($url.'/commands', workbookTestPlan($base->epoch, 'project-race', [
             'kind' => 'set_number', 'sheet_id' => 'detail', 'row' => 3, 'column' => 3,
             'expected' => ['number' => 5], 'value' => 7,
-        ]), ['If-Match' => $head->headers->get('ETag')])->assertOk(),
-        [DocumentContentUpdated::class],
-    );
+        ]), ['If-Match' => $head->headers->get('ETag')])->assertOk();
+
+        return [$receipt, Event::dispatched(DocumentContentUpdated::class)->sole()[0]];
+    }, [DocumentContentUpdated::class]);
 
     $restore = static function () use ($documents, $node, $base): void {
         expect(app(VaulterDatabase::class)->connection()->transactionLevel())->toBe(0);
@@ -533,6 +592,13 @@ it('discards an in-flight build when a restore publishes a newer generation', fu
     $builds = $schema->dbConnection()->table($schema->table('sheets_projection_builds'))->where('document_id', $base->documentId);
     expect($builds->count())->toBe(1);
     expect($builds->value('generation'))->toBe($base->epoch + 1);
+    $this->artisan('vaulter:relay', ['--once' => true, '--consumer' => PublishCellProjection::ID])->assertSuccessful();
+    $projection = app(ReadCellProjection::class);
+    $restoredHead = $projection->ready($base->documentId);
+    expect($restoredHead['id'])->toBeString()
+        ->and($restoredHead['marker']->sha256)->toBe($base->content->contentHash());
+    app(PublishCellProjection::class)->handle($late);
+    expect($projection->ready($base->documentId))->toEqual($restoredHead);
     $this->getJson($url.'/ranges?sheet_id=detail&range=C3&fields=value')->assertOk()->assertJsonPath('data.0.cells.0.value', 5);
 });
 
@@ -582,6 +648,87 @@ it('durably rejects fill_formula when expected_inputs changed and keeps rejectio
         ->assertJsonPath('data.0.cells.0.value', null)->assertJsonPath('data.0.cells.1.value', null);
 });
 
+it('fences an expired command worker before the recovery worker finalizes and replays the lost receipt', function (): void {
+    $url = createWorkbookTestUrl($this);
+    $catalog = $this->getJson($url)->assertOk();
+    $node = basename($url);
+    $context = app(NodeRequestContext::class)->resolve(request(), $node);
+    $documents = app(DocumentsManager::class)->forContext($context);
+    $base = $documents->content($node);
+    $schema = app(SchemaHelpers::class);
+    $db = $schema->dbConnection();
+    $ledger = $db->table($schema->table('sheets_commands'))->where('command_id', 'recover-lease');
+    $body = workbookTestPlan($base->epoch, 'recover-lease', [
+        'kind' => 'set_number', 'sheet_id' => 'detail', 'row' => 3, 'column' => 3,
+        'expected' => ['number' => 5], 'value' => 9,
+    ], 'exact_base');
+    $headers = ['If-Match' => $catalog->headers->get('ETag')];
+
+    $resolver = Mockery::mock(WorkbookRecoveryContext::class);
+    $resolver->shouldReceive('run')->once()->andReturnUsing(
+        static fn ($tenant, $scope, $actorType, $actorId, $nodeId, Closure $operation) => $operation($context),
+    );
+    app()->instance(WorkbookRecoveryContext::class, $resolver);
+    Queue::fake();
+    $runtime = app(WorkbookRuntime::class);
+    $gates = [];
+    $counted = Mockery::mock(WorkbookRuntime::class);
+    $counted->shouldReceive('exchange')->andReturnUsing(static function (stdClass $request) use ($runtime, $ledger, $db, &$gates): stdClass {
+        $result = $runtime->exchange($request);
+        if ($request->operation === 'apply') {
+            expect($db->transactionLevel())->toBe(0);
+            $gates[] = (clone $ledger)->value('worker_token');
+            Fiber::suspend(count($gates));
+        }
+
+        return $result;
+    });
+    app()->instance(WorkbookRuntime::class, $counted);
+    app()->forgetInstance(WorkbookOperations::class);
+    $workerA = new Fiber(fn () => $this->postJson($url.'/commands', $body, $headers));
+    expect($workerA->start())->toBe(1);
+    $claim = (clone $ledger)->first();
+    expect($claim->worker_token)->toBeString()->toBe($gates[0]);
+    $expiredAt = WorkbookClock::futureTimestamp($db, -1);
+    expect($ledger->update(['lease_until' => $expiredAt]))->toBe(1)
+        ->and((clone $ledger)->where('lease_until', '<=', WorkbookClock::nowExpr($db))->exists())->toBeTrue();
+    $this->artisan(RecoverWorkbookJobs::class)->assertSuccessful();
+    Queue::assertPushedOnce(RunWorkbookCommand::class);
+    $job = Queue::pushed(RunWorkbookCommand::class)->sole();
+    expect($job->record)->toBe($claim->id);
+    $workerB = new Fiber(static fn () => app()->call($job->handle(...)));
+    expect($workerB->start())->toBe(2)
+        ->and($gates[1])->toBeString()->not->toBe($gates[0])
+        ->and((clone $ledger)->value('worker_token'))->toBe($gates[1]);
+
+    $workerA->resume();
+    $workerA->getReturn()->assertAccepted()->assertJsonPath('data.state', 'running');
+    expect($ledger->count())->toBe(1)
+        ->and((clone $ledger)->value('worker_token'))->toBe($gates[1])
+        ->and((clone $ledger)->where('state', 'committed')->count())->toBe(0)
+        ->and($documents->content($node)->content->contentHash())->toBe($base->content->contentHash());
+    $this->getJson($url)->assertOk()->assertJsonPath('data.marker', $catalog->json('data.marker'));
+    $this->getJson($url.'/ranges?sheet_id=detail&range=C3')->assertOk()->assertJsonPath('data.0.cells.0.value', 5);
+    $this->postJson($url.'/commands', $body, $headers)->assertAccepted()->assertExactJson(['data' => [
+        'command_id' => 'recover-lease', 'state' => 'running',
+    ]]);
+    $this->getJson($url.'/commands/recover-lease')->assertAccepted()->assertJsonPath('data.state', 'running');
+    expect((clone $ledger)->value('id'))->toBe($claim->id)->and((clone $ledger)->value('fingerprint'))->toBe($claim->fingerprint);
+
+    $workerB->resume();
+    expect($workerB->isTerminated())->toBeTrue()
+        ->and($ledger->count())->toBe(1)
+        ->and((clone $ledger)->where('state', 'committed')->count())->toBe(1);
+    $status = $this->getJson($url.'/commands/recover-lease')->assertOk()
+        ->assertJsonPath('data.marker.position', $base->stateVersion + 1)
+        ->assertJsonPath('data.receipt_id', (clone $ledger)->value('receipt_id'));
+    $this->postJson($url.'/commands', $body, $headers)->assertOk()
+        ->assertJsonPath('data.receipt_id', $status->json('data.receipt_id'))
+        ->assertJsonPath('data.marker', $status->json('data.marker'));
+    $this->getJson($url.'/ranges?sheet_id=detail&range=C3')->assertOk()->assertJsonPath('data.0.cells.0.value', 9);
+    expect($gates)->toHaveCount(2);
+});
+
 it('expires a committed command and unpins its evidence blob', function (): void {
     $url = createWorkbookTestUrl($this);
     $head = $this->getJson($url)->assertOk();
@@ -629,6 +776,27 @@ it('expires a committed command and unpins its evidence blob', function (): void
         ->and($plainRow->state)->toBe('expired')
         ->and($plainRow->evidence_blob_id)->toBeNull()
         ->and(app(BlobPins::class)->countByOwner()[RecoverWorkbookJobs::EVIDENCE_PIN_OWNER] ?? 0)->toBe(0);
+});
+
+it('reads array-formula spill values after an idempotent replay with a stale If-Match', function (): void {
+    $url = createWorkbookTestUrl($this);
+    $head = $this->getJson($url)->assertOk();
+    $tag = $head->headers->get('ETag');
+    $body = workbookTestPlan($head->json('data.marker.generation'), 'sequence', [
+        'kind' => 'set_formula', 'sheet_id' => 'detail', 'row' => 10, 'column' => 1,
+        'expected' => null, 'formula' => '=SEQUENCE(3)',
+    ]);
+    $receipt = $this->postJson($url.'/commands', $body, ['If-Match' => $tag])->assertOk();
+    $this->postJson($url.'/commands', $body, ['If-Match' => $tag])->assertOk()
+        ->assertJsonPath('data.receipt_id', $receipt->json('data.receipt_id'))
+        ->assertJsonPath('data.state', 'committed');
+    $range = $this->getJson($url.'/ranges?sheet_id=detail&range=A10:A12')->assertOk();
+    expect($range->json('data.0.cells.0.formula'))->toBe('=SEQUENCE(3)')
+        ->and($range->json('data.0.cells.0.value'))->toBe(1)
+        ->and($range->json('data.0.cells.1.formula'))->toBeNull()
+        ->and($range->json('data.0.cells.1.value'))->toBe(2)
+        ->and($range->json('data.0.cells.2.formula'))->toBeNull()
+        ->and($range->json('data.0.cells.2.value'))->toBe(3);
 });
 
 it('bounds a command body and the range query, and answers a malformed range as the caller\'s error', function (): void {

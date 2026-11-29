@@ -307,6 +307,30 @@ test('round-trips worksheet hyperlinks and preserves SHEET_HYPER_LINK_PLUGIN wit
     assert.equal((customRanges[0].properties as JsonObject).url, 'https://example.com/');
 });
 
+for (const dir of ['xl/worksheets/', '', 'custom/sheets/']) {
+    test(`reads worksheet relationships relative to /${dir}sheet2.xml`, async () => {
+        const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+        const sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"' +
+            ` xmlns:r="${rels}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Example</t></is></c></row></sheetData>` +
+            '<hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks>' +
+            '<tableParts count="1"><tablePart r:id="rId2"/></tableParts></worksheet>';
+        const input = makeMinimalXlsx({
+            'xl/_rels/workbook.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+                `<Relationship Id="rId1" Type="${rels}/worksheet" Target="/${dir}sheet2.xml"/></Relationships>`,
+            [dir + 'sheet2.xml']: sheet,
+            [dir + '_rels/sheet2.xml.rels']: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+                `<Relationship Id="rId1" Type="${rels}/hyperlink" Target="https://example.com/sheet2" TargetMode="External"/>` +
+                `<Relationship Id="rId2" Type="${rels}/table" Target="tables/data.xml"/></Relationships>`,
+            [dir + 'tables/data.xml']: '<table id="1" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Item"/></tableColumns></table>',
+        }, sheet);
+        const {workbook} = await importXlsx(input, {strict_profile: true});
+        const cells = (workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>;
+        const customRanges = ((cells['0']['0'].p as JsonObject).body as JsonObject).customRanges as JsonObject[];
+        assert.equal((customRanges[0].properties as JsonObject).url, 'https://example.com/sheet2');
+        assert.equal(workbook.tables[0]?.columns[0]?.column_id, 'Item');
+    });
+}
+
 test('keeps elapsed and time-only values separate from calendar dates in the 1904 system', async () => {
     const input = makeMinimalXlsx({
         'xl/styles.xml': '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +

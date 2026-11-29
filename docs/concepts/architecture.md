@@ -68,9 +68,11 @@ The schema is plain SQL in `packages/sheets/database/sql/` (PostgreSQL 18+, with
 translation for tests); every foreign key has an index, which CI enforces with
 `scripts/ci/unindexed-fks.sql`.
 
-The projection tables and the publication guard (`Projections\PublishCellProjection`, which only
-publishes a build for the exact generation, position and hash it was built from) are in place; no
-projector that fills them ships in this repository yet.
+`Projections\PublishCellProjection` builds the cell index on document updates and restores. It
+publishes the build only if its generation, position and content hash still match the workbook.
+Range reads use the index when it matches the current calculated position and no generation is
+pending. Otherwise they ask the runtime to calculate the range once the current workbook state
+is available.
 
 ## XLSX/CSV exchange
 

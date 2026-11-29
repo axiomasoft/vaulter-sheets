@@ -329,9 +329,10 @@ final readonly class WorkbookCommand
             return false;
         }
         $vars = get_object_vars($rowInputs);
-        if ($allowLeftRight && array_diff(array_keys($vars), ['left', 'right']) === []
-            && property_exists($rowInputs, 'left') && property_exists($rowInputs, 'right')) {
-            return self::validOperandExpectation($rowInputs->left) && self::validOperandExpectation($rowInputs->right);
+        if (property_exists($rowInputs, 'left') || property_exists($rowInputs, 'right')) {
+            return $allowLeftRight && count($vars) === 2
+                && self::validOperandExpectation($rowInputs->left ?? null)
+                && self::validOperandExpectation($rowInputs->right ?? null);
         }
 
         return $vars !== [] && array_all($vars, static fn (mixed $op): bool => self::validOperandExpectation($op));

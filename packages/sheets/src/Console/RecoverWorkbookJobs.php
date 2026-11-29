@@ -14,6 +14,7 @@ use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Jobs\RunWorkbookCommand;
 use Vaulter\Sheets\Jobs\RunWorkbookExchange;
+use Vaulter\Sheets\Support\WorkbookClock;
 
 final class RecoverWorkbookJobs extends Command
 {
@@ -31,7 +32,7 @@ final class RecoverWorkbookJobs extends Command
         $exchangeTable = $schema->table('sheets_exchange_jobs');
 
         $database->transaction(function (Connection $db) use ($database, $commandsTable, $exchangeTable, $recovery, $pins): void {
-            $now = $db->raw($db->getDriverName() === 'pgsql' ? 'clock_timestamp()' : "strftime('%Y-%m-%d %H:%M:%f', 'now')");
+            $now = WorkbookClock::nowExpr($db);
 
             $ledger = $db->table($commandsTable);
             $expiredCommands = (clone $ledger)->whereIn('state', ['committed', 'rejected'])

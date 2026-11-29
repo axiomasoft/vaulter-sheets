@@ -5,10 +5,10 @@
  * FFormula.executeCalculation/onCalculationResultApplied, FWorkbook.save) and from
  * bench/probes/sheets-headless/smoke.mjs, which calls them the same way.
  */
-import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, type IStyleData, type IWorkbookData} from '@univerjs/core';
+import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, numfmt, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
-import {ERROR_TYPE_SET, FormulaDataModel, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
+import {deserializeRangeWithSheet, ERROR_TYPE_SET, FormulaDataModel, IDefinedNamesService, sequenceNodeType, UniverFormulaEnginePlugin, type ErrorType} from '@univerjs/engine-formula';
 import type {FFormula} from '@univerjs/engine-formula/facade';
 import {UniverRenderEnginePlugin} from '@univerjs/engine-render';
 import {UniverSheetsPlugin} from '@univerjs/sheets';
@@ -39,6 +39,42 @@ const PLUGINS = [
 ] as const;
 
 const VALID_LOCALES = new Set<string>(Object.values(LocaleType));
+
+function replaceDeletedSheetRef(engine: FFormula, source: string, book: FWorkbook, deletedSheetId: string): string {
+    let changed = false;
+    const parts = engine.sequenceNodesBuilder(source).map(node => {
+        if (typeof node === 'string') return node;
+        if (node.nodeType === sequenceNodeType.STRING) {
+            // Univer decodes doubled quotes when tokenizing a string literal.
+            return '"' + node.token.slice(1, -1).replaceAll('"', '""') + '"';
+        }
+        if (node.nodeType === sequenceNodeType.REFERENCE) {
+            const ref = deserializeRangeWithSheet(node.token);
+            if (!ref.sheetName || (ref.unitId && ref.unitId !== book.getId())) return node.token;
+            // The calculation engine prefers an exact sheet name, then the first case-insensitive match.
+            const sheet = book.getSheetByName(ref.sheetName)
+                ?? book.getSheets().find(sheet => sheet.getSheetName().toLocaleLowerCase() === ref.sheetName.toLocaleLowerCase());
+            if (sheet?.getSheetId() === deletedSheetId) {
+                changed = true;
+                return '#REF!';
+            }
+        }
+        return node.token;
+    });
+    return changed ? (source.startsWith('=') ? '=' : '') + parts.join('') : source;
+}
+
+function displayText(shown: string, pattern: string | null, value: CellReadback['value']): string {
+    if (!pattern || typeof value !== 'number' || !Number.isFinite(value) || shown !== String(value)) {
+        return shown;
+    }
+    try {
+        const formatted = numfmt.format(pattern, value);
+        return typeof formatted === 'string' ? formatted : shown;
+    } catch {
+        return shown;
+    }
+}
 
 const BORDER_STYLE_MAP: Record<BorderStyleName, BorderStyleTypes> = {
     none: BorderStyleTypes.NONE,
@@ -243,7 +279,29 @@ export class UniverWorkbookSession {
         if (this.#book.getSheets().length <= 1) {
             throw new WireError('precondition_failed', 'cannot delete the last remaining sheet', {sheet_id: sheetId});
         }
+        this.detachDefinedNames(sheetId);
         this.#book.deleteSheet(sheet);
+    }
+
+    /** `=`-formulas in defined names survive Univer's own delete. Point them at #REF!. */
+    private detachDefinedNames(sheetId: string): void {
+        const names = this.#univer.__getInjector().get(IDefinedNamesService);
+        const map = names.getDefinedNameMap(this.#book.getId());
+        if (!map) return;
+        const unitId = this.#book.getId();
+        for (const item of Object.values(map)) {
+            if (item.localSheetId === sheetId) {
+                names.removeDefinedName(unitId, item.id);
+                continue;
+            }
+            const next = replaceDeletedSheetRef(this.#formula, item.formulaOrRefString, this.#book, sheetId);
+            if (next === item.formulaOrRefString) continue;
+            names.registerDefinedName(unitId, {
+                ...item,
+                formulaOrRefString: next,
+                ...(item.formulaOrRefStringWithPrefix === undefined ? {} : {formulaOrRefStringWithPrefix: replaceDeletedSheetRef(this.#formula, item.formulaOrRefStringWithPrefix, this.#book, sheetId)}),
+            });
+        }
     }
 
     private rangeRect(sheetId: string, startRow: number, startColumn: number, endRow: number, endColumn: number, maxCells?: number): FRange {
@@ -401,8 +459,12 @@ export class UniverWorkbookSession {
     readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback {
         const range = this.cell(sheetId, coord);
         const formula = range.getFormula();
-        const raw = range.getRawValue();
-        const type = range.getCellData()?.t;
+        const data = range.getCellData();
+        const type = data?.t;
+        // Spills are not stored on the anchor and getRawValue() stays empty; the calculated value is on the cell.
+        const direct = range.getRawValue();
+        const spill = direct == null ? data?.v : undefined;
+        const raw = direct ?? (typeof spill === 'number' || typeof spill === 'string' || typeof spill === 'boolean' ? spill : null);
         const isBool = type === CellValueType.BOOLEAN || typeof raw === 'boolean';
         const value = raw == null ? null : isBool ? Boolean(raw) : raw;
         return {
@@ -412,8 +474,8 @@ export class UniverWorkbookSession {
             column: coord.column,
             formula: formula === '' ? null : formula,
             value,
-            literal: formula === '' ? value : null,
-            display_text: range.getDisplayValue(),
+            literal: formula === '' && direct != null ? value : null,
+            display_text: displayText(range.getDisplayValue(), range.getNumberFormat() || null, value),
             number_format: range.getNumberFormat() || null,
             calc_error: formula !== '' && type !== CellValueType.FORCE_STRING
                 && typeof value === 'string' && ERROR_TYPE_SET.has(value as ErrorType) ? value : null,

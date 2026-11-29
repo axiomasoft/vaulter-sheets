@@ -1,44 +1,80 @@
 #!/usr/bin/env node
-import {MAX_MESSAGE_BYTES} from '../frame.ts';
+import {parseRuntimeLimits} from '../limits.ts';
 import {assertInstalledProfile} from '../profile.ts';
 import {
     encodeExchangeStreamFrame,
     EXCHANGE_STREAM_MAGIC,
-    getMaxExchangeBinaryBytes,
-    parseEnabledExchangeFormats,
     processExchangeFrame,
 } from './worker.ts';
 
+function compactExchangeError(requestId: string | null, message: string, vx01: boolean, maxBytes: number): Buffer {
+    const payload = {
+        version: 1 as const,
+        request_id: requestId,
+        ok: false as const,
+        error: {code: 'limit_exceeded' as const, message},
+    };
+    if (vx01) {
+        const frame = encodeExchangeStreamFrame(payload);
+        if (frame.length <= maxBytes) {
+            return frame;
+        }
+        return encodeExchangeStreamFrame({...payload, request_id: null});
+    }
+    const line = Buffer.from(JSON.stringify(payload) + '\n', 'utf8');
+    if (line.length <= maxBytes) {
+        return line;
+    }
+    return Buffer.from(JSON.stringify({...payload, request_id: null}) + '\n', 'utf8');
+}
+
 async function main(): Promise<void> {
     assertInstalledProfile();
-    const enabledFormats = parseEnabledExchangeFormats(process.env.SHEETS_EXCHANGE_FORMATS);
-    const maxBytes = Math.max(MAX_MESSAGE_BYTES, getMaxExchangeBinaryBytes() + 8 * 1024 * 1024);
+    const limits = parseRuntimeLimits();
     const chunks: Buffer[] = [];
     let length = 0;
+    let prefix = Buffer.alloc(0);
     for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
+        if (prefix.length < 4) {
+            prefix = Buffer.concat([prefix, chunk.subarray(0, 4 - prefix.length)]);
+        }
         length += chunk.length;
-        if (length > maxBytes + 1) {
-            process.stdout.write('{"version":1,"request_id":null,"ok":false,"error":{"code":"limit_exceeded","message":"exchange message exceeds byte limit"}}\n');
+        if (length > limits.messageBytes) {
+            const isVx01 = prefix.length === 4 && prefix.equals(EXCHANGE_STREAM_MAGIC);
+            process.stdout.write(compactExchangeError(null, 'exchange message exceeds byte limit', isVx01, limits.messageBytes));
             return;
         }
         chunks.push(chunk);
     }
     const input = Buffer.concat(chunks);
-    const response = await processExchangeFrame(input, enabledFormats);
-    if (input.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC)) {
+    const isVx01 = input.length >= 4 && input.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC);
+    const response = await processExchangeFrame(input, limits.formats, limits);
+    if (isVx01) {
         let payload = Buffer.alloc(0);
         let outMeta = response;
         if (response.ok && typeof response.output_b64 === 'string' && response.output_b64 !== '') {
             payload = Buffer.from(response.output_b64, 'base64');
             outMeta = {...response, output_b64: ''};
         }
-        process.stdout.write(encodeExchangeStreamFrame(outMeta, payload));
+        const outFrame = encodeExchangeStreamFrame(outMeta, payload);
+        const metaLen = outFrame.readUInt32BE(4);
+        if (metaLen > limits.metadataReserveBytes || outFrame.length > limits.messageBytes) {
+            process.stdout.write(compactExchangeError(response.request_id, 'exchange response exceeds byte limit', true, limits.messageBytes));
+            return;
+        }
+        process.stdout.write(outFrame);
         return;
     }
-    process.stdout.write(JSON.stringify(response) + '\n');
+    const outLine = Buffer.from(JSON.stringify(response) + '\n', 'utf8');
+    if (outLine.length > limits.messageBytes) {
+        process.stdout.write(compactExchangeError(response.request_id, 'exchange response exceeds byte limit', false, limits.messageBytes));
+        return;
+    }
+    process.stdout.write(outLine);
 }
 
-main().catch(() => {
-    process.stderr.write('vaulter-sheets-exchange failed\n');
+main().catch((error) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`vaulter-sheets-exchange failed: ${detail}\n`);
     process.exitCode = 70;
 });

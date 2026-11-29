@@ -9,7 +9,7 @@ import {SetCellEditVisibleOperation, type IEditorBridgeService, type IEditorBrid
 import type {CellContent, Command, WorkbookV2} from '@vaulter/sheets-runtime/browser';
 type FormatSpec = Extract<Command, {kind: 'set_format'}>['format'];
 import {WorkbookRoomClient, type PendingIntent, type WorkbookPresence, type WorkbookPresenceSelection} from './client.ts';
-import {position, record, type WorkbookIntent, type WorkbookRoomDelta, type WorkbookRoomState} from './protocol.ts';
+import {isAxisChange, position, record, type AxisChange, type WorkbookIntent, type WorkbookRoomDelta, type WorkbookRoomState} from './protocol.ts';
 
 interface WorkbookView {
     unitId: string;
@@ -158,6 +158,22 @@ function typedMutation(id: string, params: Record<string, unknown>, view: Workbo
 }
 
 type Insertion = NonNullable<WorkbookRoomState['insertions']>[number];
+function shiftDraftCell(sheet: string, row: number, column: number, changes: readonly AxisChange[]) {
+    const cell = {row, column};
+    for (const change of changes) {
+        if (change.sheet_id !== sheet) continue;
+        const axis = 'row' in change ? 'row' : 'column';
+        const start = ('row' in change ? change.row : change.column) - 1;
+        if (cell[axis] < start) continue;
+        if (change.kind === 'delete_row' || change.kind === 'delete_column') {
+            if (cell[axis] < start + change.count) return null;
+            cell[axis] -= change.count;
+        } else {
+            cell[axis] += change.count;
+        }
+    }
+    return cell;
+}
 
 const cancelEdit = {
     visible: false,
@@ -171,17 +187,24 @@ export function shiftDraftRow(sheet: string, row: number, insertions: readonly I
 }
 
 async function preview(view: WorkbookView, command: Command): Promise<void> {
-    if (command.kind !== 'set_number' && command.kind !== 'set_text' && command.kind !== 'set_boolean'
-        && command.kind !== 'set_formula' && command.kind !== 'set_values' && command.kind !== 'insert_row_before') return;
     const flags = {fromCollab: true, onlyLocal: true};
     const scope = {unitId: view.unitId, subUnitId: command.sheet_id};
-    const row = command.row - 1;
-    if (command.kind === 'insert_row_before') {
-        await view.commands.executeCommand(InsertRowMutation.id, {...scope, range: {
-            startRow: row, endRow: row + command.count - 1, startColumn: 0, endColumn: 0,
+    if (isAxisChange(command)) {
+        const row = 'row' in command ? command.row - 1 : 0;
+        const col = 'column' in command ? command.column - 1 : 0;
+        const mutations = {
+            insert_row_before: InsertRowMutation.id, delete_row: RemoveRowMutation.id,
+            insert_column_before: InsertColMutation.id, delete_column: RemoveColMutation.id,
+        };
+        await view.commands.executeCommand(mutations[command.kind], {...scope, range: {
+            startRow: row, endRow: 'row' in command ? row + command.count - 1 : row,
+            startColumn: col, endColumn: 'column' in command ? col + command.count - 1 : col,
         }}, flags);
         return;
     }
+    if (command.kind !== 'set_number' && command.kind !== 'set_text' && command.kind !== 'set_boolean'
+        && command.kind !== 'set_formula' && command.kind !== 'set_values') return;
+    const row = command.row - 1;
     const column = command.column - 1;
     let cellValue: Record<number, Record<number, object | null>>;
     if (command.kind === 'set_values') {
@@ -206,9 +229,9 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
     let last: WorkbookRoomState | undefined;
     let pendingView: readonly PendingIntent[] = [];
     let renderedPending: readonly PendingIntent[] | undefined;
-    let previewedInsertion = false;
+    let previewedStructure = false;
     let queued = Promise.resolve();
-    const structures = new Map<string, Insertion[] | null>();
+    const structures = new Map<string, AxisChange[] | null>();
     const captured = new WeakMap<object, {basis: readonly PendingIntent[]; intent: ReturnType<typeof typedMutation>}>();
 
     async function applyIncremental(prev: WorkbookRoomState, next: WorkbookRoomState, delta?: WorkbookRoomDelta): Promise<boolean> {
@@ -312,26 +335,27 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
         queued = queued.then(async () => {
             if (disposed) return;
             const changed = last && (last.seq !== state.seq || last.generation !== state.generation);
-            const effects = !changed ? [] : last?.generation === state.generation ? state.insertions : null;
+            // A full state has no ordered command history relative to this editor's last render.
+            const effects = !changed ? [] : last?.generation === state.generation && delta
+                ? delta.updates.flatMap(update => update.commands.filter(isAxisChange)) : null;
             const editor = view.editor;
             const location = editor?.isVisible?.().visible === false ? null : editor?.getEditLocation();
             const activeLocation = location?.unitId === view.unitId ? location : undefined;
-            if (activeLocation && (effects === null || previewedInsertion)) {
+            const draft = activeLocation && effects && !previewedStructure
+                ? shiftDraftCell(activeLocation.sheetId, activeLocation.row, activeLocation.column, effects) : null;
+            if (activeLocation && !draft) {
                 const cancelled = await view.commands.executeCommand(SetCellEditVisibleOperation.id,
                     {...cancelEdit, unitId: view.unitId}, {fromCollab: true, onlyLocal: true});
                 view.onDraftConflict?.();
                 if (cancelled !== true) throw new Error('Could not discard the conflicting workbook draft');
             }
-            const canApplyPointwise = Boolean(last && changed && effects !== null && !previewedInsertion);
+            const canApplyPointwise = Boolean(last && changed && effects?.every(change => change.kind === 'insert_row_before') && !previewedStructure);
             if (!canApplyPointwise || !(await applyIncremental(last!, state, delta))) {
                 await view.replace(state.workbook, {fromCollab: true});
             }
-            if (activeLocation && effects && !previewedInsertion) {
-                const row = shiftDraftRow(activeLocation.sheetId, activeLocation.row, effects);
-                if (row !== activeLocation.row) {
-                    editor?.updateEditLocation(row, activeLocation.column);
-                    editor?.refreshEditCellPosition();
-                }
+            if (activeLocation && draft && (draft.row !== activeLocation.row || draft.column !== activeLocation.column)) {
+                editor?.updateEditLocation(draft.row, draft.column);
+                editor?.refreshEditCellPosition();
             }
             if (changed && last) {
                 structures.set(last.etag, []);
@@ -341,16 +365,16 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
                 if (structures.size > 64) structures.delete(structures.keys().next().value!);
             }
             last = state;
-            previewedInsertion = false;
+            previewedStructure = false;
             for (const {intent, if_match: tag} of items) {
                 const crossed = tag === null || tag === state.etag ? [] : structures.get(tag);
                 if (!crossed || (intent.policy === 'exact_base' && tag !== state.etag)) continue;
                 for (const command of intent.commands) {
-                    if (command.kind === 'insert_row_before') previewedInsertion = true;
-                    if ('row' in command && crossed.length) {
+                    if (isAxisChange(command)) previewedStructure = true;
+                    if ('row' in command && 'column' in command && crossed.length) {
                         if (command.kind === 'set_formula' || command.kind === 'set_values') continue;
-                        const row = shiftDraftRow(command.sheet_id, command.row - 1, crossed) + 1;
-                        await preview(view, {...command, row});
+                        const cell = shiftDraftCell(command.sheet_id, command.row - 1, command.column - 1, crossed);
+                        if (cell) await preview(view, {...command, row: cell.row + 1, column: cell.column + 1});
                     } else await preview(view, command);
                 }
             }
@@ -365,7 +389,7 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
         if (observes(command.type, flags) && record(command.params) && command.params.unitId === view.unitId) {
             // The displayed coordinates and the client's ETag must refer to the same render.
             if (renderedPending !== pendingView || last !== client.state) throw new CanceledError();
-            if (previewedInsertion) {
+            if (previewedStructure) {
                 view.onUnsupportedMutation?.(command.id);
                 throw new CanceledError();
             }

@@ -2,7 +2,12 @@ import {fork, type ChildProcess} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import {fileURLToPath} from 'node:url';
-import {MAX_MESSAGE_BYTES} from '../frame.ts';
+import {
+    DEFAULT_EXCHANGE_BYTES,
+    parseExchangeFormats,
+    parseRuntimeLimits,
+    type RuntimeLimits,
+} from '../limits.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {canonicalize, parseStrict, type Json, type JsonObject, type WorkbookV2} from '../protocol.ts';
 import {exportCsv, importCsv} from './csv.ts';
@@ -16,12 +21,11 @@ import {
 import {exportXlsx, importXlsx} from './xlsx.ts';
 
 export function getMaxExchangeBinaryBytes(): number {
-    const raw = Number(process.env.SHEETS_EXCHANGE_MAX_BYTES ?? 32 * 1024 * 1024);
-    if (!Number.isFinite(raw) || raw < 1024 * 1024) return 32 * 1024 * 1024;
-    return Math.min(Math.trunc(raw), 128 * 1024 * 1024);
+    const limits = parseRuntimeLimits();
+    return Math.max(limits.importBytes, limits.exportBytes);
 }
 
-export const MAX_EXCHANGE_BINARY_BYTES = getMaxExchangeBinaryBytes();
+export const MAX_EXCHANGE_BINARY_BYTES = DEFAULT_EXCHANGE_BYTES;
 export const EXCHANGE_STREAM_MAGIC = Buffer.from('VX01', 'ascii');
 export const EXCHANGE_STREAM_CONTENT_TYPE = 'application/vnd.vaulter.exchange-stream';
 
@@ -33,16 +37,26 @@ export function encodeExchangeStreamFrame(meta: unknown, payload: Buffer = Buffe
     return Buffer.concat([header, metaBuf, payload]);
 }
 
-export function decodeExchangeStreamFrame(frame: Buffer, maxTotalBytes: number = getMaxExchangeBinaryBytes() + 8 * 1024 * 1024): {meta: Json; payload: Buffer} {
+export function decodeExchangeStreamFrame(
+    frame: Buffer,
+    maxTotalBytes?: number,
+    maxMetaBytes?: number,
+): {meta: Json; payload: Buffer} {
+    const limits = maxTotalBytes === undefined || maxMetaBytes === undefined ? parseRuntimeLimits() : null;
+    const totalLimit = maxTotalBytes ?? limits!.messageBytes;
+    const metaLimit = maxMetaBytes ?? limits!.metadataReserveBytes;
     if (frame.length < 8 || !frame.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC)) {
         throw new ExchangeError('invalid_message', 'invalid VX01 exchange stream header');
     }
-    if (frame.length > maxTotalBytes) {
-        throw new ExchangeError('limit_exceeded', `exchange stream exceeds ${maxTotalBytes} bytes`);
+    if (frame.length > totalLimit) {
+        throw new ExchangeError('limit_exceeded', `exchange stream exceeds ${totalLimit} bytes`);
     }
     const metaLen = frame.readUInt32BE(4);
     if (metaLen < 2 || 8 + metaLen > frame.length) {
         throw new ExchangeError('invalid_message', 'invalid VX01 metadata length');
+    }
+    if (metaLen > metaLimit) {
+        throw new ExchangeError('limit_exceeded', `VX01 metadata exceeds ${metaLimit} bytes`);
     }
     const meta = parseStrict(frame.subarray(8, 8 + metaLen).toString('utf8'));
     const payload = frame.subarray(8 + metaLen);
@@ -50,13 +64,7 @@ export function decodeExchangeStreamFrame(frame: Buffer, maxTotalBytes: number =
 }
 
 export function parseEnabledExchangeFormats(raw: string | undefined): ExchangeFormat[] {
-    if (!raw) return [];
-    const seen = new Set<ExchangeFormat>();
-    for (const part of raw.split(',')) {
-        const trimmed = part.trim().toLowerCase();
-        if (trimmed === 'csv' || trimmed === 'xlsx') seen.add(trimmed);
-    }
-    return [...seen];
+    return parseExchangeFormats(raw);
 }
 
 function decodeExchangeRequest(value: Json): ExchangeRequest {
@@ -106,13 +114,12 @@ function decodeExchangeRequest(value: Json): ExchangeRequest {
     };
 }
 
-function decodeBase64Strict(b64: string): Buffer {
+function decodeBase64Strict(b64: string, maxBinBytes: number): Buffer {
     if (b64 === '') return Buffer.alloc(0);
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) {
         throw new ExchangeError('invalid_message', 'input_b64 is not valid base64');
     }
     const out = Buffer.from(b64, 'base64');
-    const maxBinBytes = getMaxExchangeBinaryBytes();
     if (out.length > maxBinBytes) {
         throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${maxBinBytes} bytes`);
     }
@@ -139,7 +146,12 @@ function validateWorkbookForExport(input: Buffer): WorkbookV2 {
     return book as unknown as WorkbookV2;
 }
 
-export async function runExchange(message: Json, enabledFormats: readonly ExchangeFormat[]): Promise<ExchangeResponse> {
+export async function runExchange(
+    message: Json,
+    enabledFormats: readonly ExchangeFormat[],
+    limits: RuntimeLimits = parseRuntimeLimits(),
+    binaryPayload?: Buffer,
+): Promise<ExchangeResponse> {
     const request = decodeExchangeRequest(message);
     if (request.profile_id !== WIRE_PROFILE.id) {
         throw new ExchangeError('profile_mismatch', `runtime serves ${WIRE_PROFILE.id}`, {expected: WIRE_PROFILE.id, actual: request.profile_id});
@@ -148,7 +160,11 @@ export async function runExchange(message: Json, enabledFormats: readonly Exchan
         throw new ExchangeError('format_disabled', `exchange format ${request.format} is disabled`, {format: request.format});
     }
 
-    const inputBytes = decodeBase64Strict(request.input_b64);
+    const maxInputBytes = request.operation === 'import' ? limits.importBytes : limits.snapshotBytes;
+    if (binaryPayload !== undefined && binaryPayload.length > maxInputBytes) {
+        throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${maxInputBytes} bytes`);
+    }
+    const inputBytes = binaryPayload ?? decodeBase64Strict(request.input_b64, maxInputBytes);
     const actualSha = createHash('sha256').update(inputBytes).digest('hex');
     if (actualSha !== request.input_sha256) {
         throw new ExchangeError('base_mismatch', 'input bytes do not match input_sha256', {expected: request.input_sha256, actual: actualSha});
@@ -159,6 +175,9 @@ export async function runExchange(message: Json, enabledFormats: readonly Exchan
             ? await importCsv(inputBytes, request.options)
             : await importXlsx(inputBytes, request.options);
         const canonical = Buffer.from(canonicalize(imported.workbook), 'utf8');
+        if (canonical.length > limits.snapshotBytes) {
+            throw new ExchangeError('limit_exceeded', `imported workbook exceeds ${limits.snapshotBytes} bytes`);
+        }
         const outputSha = createHash('sha256').update(canonical).digest('hex');
         return {
             version: 1,
@@ -176,14 +195,8 @@ export async function runExchange(message: Json, enabledFormats: readonly Exchan
     const exported = request.format === 'csv'
         ? await exportCsv(workbook, request.options)
         : await exportXlsx(workbook, request.options);
-    const maxBinBytes = getMaxExchangeBinaryBytes();
-    if (exported.bytes.length > maxBinBytes) {
-        throw new ExchangeError('limit_exceeded', `exported ${request.format} exceeds ${maxBinBytes} bytes`);
-    }
-    const outputB64 = exported.bytes.toString('base64');
-    const maxWireBytes = Math.max(MAX_MESSAGE_BYTES, maxBinBytes * 2 + 2 * 1024 * 1024);
-    if (Buffer.byteLength(outputB64) > maxWireBytes - 65_536) {
-        throw new ExchangeError('limit_exceeded', 'encoded exchange response exceeds wire message budget');
+    if (exported.bytes.length > limits.exportBytes) {
+        throw new ExchangeError('limit_exceeded', `exported ${request.format} exceeds ${limits.exportBytes} bytes`);
     }
     return {
         version: 1,
@@ -191,29 +204,42 @@ export async function runExchange(message: Json, enabledFormats: readonly Exchan
         ok: true,
         operation: 'export',
         format: request.format,
-        output_b64: outputB64,
+        output_b64: exported.bytes.toString('base64'),
         output_sha256: exported.report.output_sha256,
         report: exported.report,
     };
 }
 
-export async function processExchangeFrame(bytes: Uint8Array, enabledFormats: readonly ExchangeFormat[]): Promise<ExchangeResponse> {
+export async function processExchangeFrame(
+    bytes: Uint8Array,
+    enabledFormats: readonly ExchangeFormat[],
+    limits: RuntimeLimits = parseRuntimeLimits(),
+): Promise<ExchangeResponse> {
     let requestId: string | null = null;
     try {
         const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         if (buf.length >= 4 && buf.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC)) {
-            const {meta, payload} = decodeExchangeStreamFrame(buf);
-            if (meta && typeof meta === 'object' && !Array.isArray(meta) && typeof meta.request_id === 'string') {
+            const {meta, payload} = decodeExchangeStreamFrame(buf, limits.messageBytes, limits.metadataReserveBytes);
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+                throw new ExchangeError('invalid_message', 'exchange message must be an object');
+            }
+            if (typeof meta.request_id === 'string') {
                 requestId = meta.request_id;
             }
-            const metaObj = (meta && typeof meta === 'object' && !Array.isArray(meta)) ? {...meta} as JsonObject : {};
-            if (metaObj.input_b64 === undefined || metaObj.input_b64 === '') {
-                metaObj.input_b64 = payload.toString('base64');
+            const metaObj = {...meta} as JsonObject;
+            if (metaObj.operation === 'import' && payload.length > limits.importBytes) {
+                throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${limits.importBytes} bytes`);
             }
-            return await runExchange(metaObj, enabledFormats);
+            if (metaObj.operation === 'export' && payload.length > limits.snapshotBytes) {
+                throw new ExchangeError('limit_exceeded', `decoded exchange input exceeds ${limits.snapshotBytes} bytes`);
+            }
+            if (metaObj.input_b64 !== undefined && metaObj.input_b64 !== '') {
+                throw new ExchangeError('invalid_message', 'VX01 frame must not include non-empty input_b64 in metadata');
+            }
+            metaObj.input_b64 = '';
+            return await runExchange(metaObj, enabledFormats, limits, payload);
         }
-        const maxJsonBytes = Math.max(MAX_MESSAGE_BYTES, getMaxExchangeBinaryBytes() * 2 + 1024 * 1024);
-        if (bytes.length > maxJsonBytes + 1) {
+        if (bytes.length > limits.messageBytes) {
             throw new ExchangeError('limit_exceeded', 'exchange message exceeds byte limit');
         }
         if (bytes.at(-1) !== 10) {
@@ -237,7 +263,7 @@ export async function processExchangeFrame(bytes: Uint8Array, enabledFormats: re
         if (message && typeof message === 'object' && !Array.isArray(message) && typeof message.request_id === 'string') {
             requestId = message.request_id;
         }
-        return await runExchange(message, enabledFormats);
+        return await runExchange(message, enabledFormats, limits);
     } catch (err) {
         if (err instanceof ExchangeError) {
             return {
@@ -267,6 +293,7 @@ class ExchangeTransportError extends Error {
 interface ExchangeTask {
     frame: Buffer;
     enabledFormats: readonly ExchangeFormat[];
+    limits: RuntimeLimits;
     resolve: (response: ExchangeResponse) => void;
     reject: (error: ExchangeTransportError) => void;
 }
@@ -283,10 +310,14 @@ export class ExchangePool {
     private readonly workers = new Set<ExchangeWorker>();
     private readonly waiting: ExchangeTask[] = [];
 
-    run(frame: Buffer, enabledFormats: readonly ExchangeFormat[]): Promise<ExchangeResponse> {
+    run(
+        frame: Buffer,
+        enabledFormats: readonly ExchangeFormat[],
+        limits: RuntimeLimits = parseRuntimeLimits(),
+    ): Promise<ExchangeResponse> {
         if (this.waiting.length >= 8) return Promise.reject(new ExchangeTransportError(503));
         return new Promise((resolve, reject) => {
-            this.waiting.push({frame, enabledFormats, resolve, reject});
+            this.waiting.push({frame, enabledFormats, limits, resolve, reject});
             this.dispatch();
         });
     }
@@ -328,7 +359,7 @@ export class ExchangePool {
             worker.active = task;
             worker.tasks++;
             worker.timer = setTimeout(() => this.finish(worker, 504), 20_000);
-            worker.child.send({frame: task.frame, enabledFormats: [...task.enabledFormats]}, error => {
+            worker.child.send({frame: task.frame, enabledFormats: [...task.enabledFormats], limits: task.limits}, error => {
                 if (error && worker.active === task) this.finish(worker, 503);
             });
         }
@@ -343,10 +374,9 @@ export class ExchangePool {
     }
 }
 
-function sendJson(response: ServerResponse, status: number, body: unknown): void {
+function sendJson(response: ServerResponse, status: number, body: unknown, maxMessageBytes: number): void {
     const bytes = JSON.stringify(body) + '\n';
-    const maxWireBytes = Math.max(MAX_MESSAGE_BYTES, getMaxExchangeBinaryBytes() * 2 + 2 * 1024 * 1024);
-    if (Buffer.byteLength(bytes) > maxWireBytes + 1) {
+    if (Buffer.byteLength(bytes) > maxMessageBytes) {
         response.writeHead(413, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'});
         response.end('{"error":"limit_exceeded"}\n');
         return;
@@ -355,13 +385,12 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
     response.end(bytes);
 }
 
-async function readBounded(request: IncomingMessage): Promise<Buffer> {
-    const maxReadBytes = Math.max(MAX_MESSAGE_BYTES, getMaxExchangeBinaryBytes() + 8 * 1024 * 1024);
+async function readBounded(request: IncomingMessage, maxReadBytes: number): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let length = 0;
     for await (const chunk of request.iterator({destroyOnReturn: false}) as AsyncIterable<Buffer>) {
         length += chunk.length;
-        if (length > maxReadBytes + 1) {
+        if (length > maxReadBytes) {
             request.resume();
             throw new ExchangeTransportError(413);
         }
@@ -374,7 +403,7 @@ export type ExchangeHttpHandler = ((request: IncomingMessage, response: ServerRe
     close: () => void;
 };
 
-function parseMultipartExchange(body: Buffer, contentType: string): Buffer {
+function parseMultipartExchange(body: Buffer, contentType: string, limits: RuntimeLimits): Buffer {
     const match = /boundary=([^;\s]+)/i.exec(contentType);
     if (!match) throw new ExchangeError('invalid_message', 'missing multipart boundary');
     const boundary = match[1].replace(/^"|"$/g, '');
@@ -404,15 +433,23 @@ function parseMultipartExchange(body: Buffer, contentType: string): Buffer {
         pos = nextDelim;
     }
     if (!metaJson) throw new ExchangeError('invalid_message', 'missing multipart meta part');
-    return encodeExchangeStreamFrame(parseStrict(metaJson), filePayload);
+    const frame = encodeExchangeStreamFrame(parseStrict(metaJson), filePayload);
+    const metaLen = frame.readUInt32BE(4);
+    if (metaLen > limits.metadataReserveBytes || frame.length > limits.messageBytes) {
+        throw new ExchangeError('limit_exceeded', 'exchange message exceeds byte limit');
+    }
+    return frame;
 }
 
-export function createExchangeHttpHandler(enabledFormats: readonly ExchangeFormat[]): ExchangeHttpHandler {
+export function createExchangeHttpHandler(
+    enabledFormats: readonly ExchangeFormat[],
+    limits: RuntimeLimits = parseRuntimeLimits(),
+): ExchangeHttpHandler {
     const pool = enabledFormats.length > 0 ? new ExchangePool() : null;
     const handler = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
         if (!pool || enabledFormats.length === 0) {
             request.resume();
-            sendJson(response, 404, {error: 'exchange_disabled'});
+            sendJson(response, 404, {error: 'exchange_disabled'}, limits.messageBytes);
             return;
         }
         try {
@@ -420,11 +457,11 @@ export function createExchangeHttpHandler(enabledFormats: readonly ExchangeForma
             const headers = request.headers ?? {};
             const contentType = String(headers['content-type'] ?? '').toLowerCase();
             const accept = String(headers.accept ?? '').toLowerCase();
-            const rawBody = await readBounded(request);
+            const rawBody = await readBounded(request, limits.messageBytes);
             const frame = contentType.includes('multipart/form-data')
-                ? parseMultipartExchange(rawBody, contentType)
+                ? parseMultipartExchange(rawBody, contentType, limits)
                 : rawBody;
-            const result = await pool.run(frame, enabledFormats);
+            const result = await pool.run(frame, enabledFormats, limits);
             process.stderr.write(JSON.stringify({
                 request_id: result.request_id,
                 profile: WIRE_PROFILE.id,
@@ -440,16 +477,25 @@ export function createExchangeHttpHandler(enabledFormats: readonly ExchangeForma
                     outMeta = {...result, output_b64: ''};
                 }
                 const outBuf = encodeExchangeStreamFrame(outMeta, payload);
+                const metaLen = outBuf.readUInt32BE(4);
+                if (metaLen > limits.metadataReserveBytes || outBuf.length > limits.messageBytes) {
+                    sendJson(response, 413, {error: 'limit_exceeded'}, limits.messageBytes);
+                    return;
+                }
                 response.writeHead(200, {'Content-Type': EXCHANGE_STREAM_CONTENT_TYPE, 'Cache-Control': 'no-store'});
                 response.end(outBuf);
                 return;
             }
-            sendJson(response, 200, result);
+            sendJson(response, 200, result, limits.messageBytes);
         } catch (error) {
-            const status = error instanceof ExchangeTransportError ? error.status : error instanceof ExchangeError ? 400 : 503;
+            const status = error instanceof ExchangeTransportError
+                ? error.status
+                : error instanceof ExchangeError
+                    ? (error.code === 'limit_exceeded' ? 413 : 400)
+                    : 503;
             sendJson(response, status, {
                 error: status === 413 ? 'limit_exceeded' : status === 504 ? 'calculation_timeout' : error instanceof ExchangeError ? error.code : 'runtime_unavailable',
-            });
+            }, limits.messageBytes);
         }
     };
     handler.close = () => pool?.close();

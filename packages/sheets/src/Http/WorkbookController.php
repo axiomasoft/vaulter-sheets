@@ -8,9 +8,16 @@ use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use stdClass;
+use Symfony\Component\HttpFoundation\HeaderUtils;
+use Vaulter\Drive\Enums\Access\Ability;
+use Vaulter\Drive\Exceptions\Access\PermissionDeniedException;
 use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
+use Vaulter\Drive\Exceptions\Nodes\StorageNotFoundException;
+use Vaulter\Drive\Exceptions\Profiles\ProfileRestrictionException;
 use Vaulter\Drive\Http\Support\NodeRequestContext;
+use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeEditAccess;
+use Vaulter\Drive\Vaulter;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookProblem;
@@ -25,6 +32,7 @@ final readonly class WorkbookController
         private WorkbookOperations $workbooks,
         private ReadWorkbookRange $ranges,
         private NodeEditAccess $access,
+        private Vaulter $vaulter,
     ) {}
 
     public function show(Request $request, string $node): JsonResponse
@@ -71,24 +79,60 @@ final readonly class WorkbookController
 
     public function ranges(Request $request, string $node): JsonResponse
     {
-        return $this->respond(function () use ($request, $node): JsonResponse {
+        $response = $this->respond(function () use ($request, $node): JsonResponse {
             $sheet = $request->query('sheet_id');
             $range = $request->query('range');
             $fields = $request->query('fields');
             $limit = $request->query('limit', '10000');
+            // Laravel trims query strings and maps empty strings to null. Validate the supplied enum as sent.
+            $purpose = $request->query->has('purpose')
+                ? (HeaderUtils::parseQuery($request->server->getString('QUERY_STRING'))['purpose'] ?? $request->query('purpose'))
+                : 'preview';
             if (!is_string($sheet) || $sheet === '' || !is_string($range) || strlen($range) > 32 || strlen($sheet) > 255
                 || !is_string($limit) || !ctype_digit($limit) || (int) $limit < 1 || (int) $limit > 10_000
-                || ($fields !== null && !is_string($fields))) {
+                || ($fields !== null && !is_string($fields))
+                || ($purpose !== 'preview' && $purpose !== 'export')) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
             $fields = $fields === null ? ['value', 'formula'] : explode(',', $fields);
             if (array_diff($fields, ['value', 'formula', 'literal', 'display_text', 'number_format', 'calc_error', 'calculated_position']) !== []) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
-            $context = $this->contexts->resolve($request, $node);
+            $exporting = $purpose === 'export';
+            try {
+                $context = $this->contexts->resolve($request, $node);
+                $this->authorizeRange($context, $node, $exporting);
+                $data = $this->ranges->execute($context, $node, $sheet, $range, (int) $limit, $fields);
+                $this->authorizeRange($this->contexts->resolve($request, $node), $node, $exporting);
+            } catch (PermissionDeniedException|ProfileRestrictionException|StorageNotFoundException) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
 
-            return response()->json(['data' => $this->ranges->execute($context, $node, $sheet, $range, (int) $limit, $fields)]);
+            return response()->json(['data' => $data], headers: ['Vaulter-Workbook-Purpose' => $purpose]);
         });
+        $response->headers->set('Cache-Control', 'private, no-store');
+
+        return $response;
+    }
+
+    private function authorizeRange(DriveContext $context, string $node, bool $exporting): void
+    {
+        $actor = $context->actor->authorizable();
+        if ($actor === null) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+
+        $nodes = $this->vaulter->drive($context->drive)->actingAs($actor)->nodes();
+        if (!$exporting) {
+            $nodes->find($node);
+
+            return;
+        }
+
+        $flags = $nodes->abilities($node)->flags;
+        if (($flags[Ability::Download->value] ?? false) !== true) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
     }
 
     /**

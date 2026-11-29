@@ -4,6 +4,9 @@ cd "$(dirname "$0")/../.."
 
 node -e 'const [major, minor, patch] = process.versions.node.split(".").map(Number); if (major < 26 || (major === 26 && (minor < 13 || (minor === 13 && patch < 1)))) process.exit(1)'
 
+export SHEETS_REFERENCE_AI_DIR
+SHEETS_REFERENCE_AI_DIR=$(cd "${SHEETS_REFERENCE_AI_DIR:-../vaulter-ai}" && pwd)
+
 work=$(mktemp -d /tmp/sheets-reference.XXXXXXXX)
 db= runtime= owner= browser=
 cleanup() {
@@ -56,4 +59,4 @@ for _elapsed in {1..40}; do
   sleep 1
 done
 curl -fsS "$SHEETS_BROWSER_URL/api/test/ready" >/dev/null
-TMPDIR="$work" node node_modules/@playwright/test/cli.js test --config tests/e2e/reference.playwright.config.mjs
+TMPDIR="$work" node node_modules/@playwright/test/cli.js test --config tests/e2e/reference.playwright.config.mjs "$@"

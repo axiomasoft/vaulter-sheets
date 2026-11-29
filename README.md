@@ -24,6 +24,10 @@ Set `SHEETS_RUNTIME_URL` and `SHEETS_RUNTIME_TOKEN_FILE` for the private HTTP ca
 
 Use `scripts/ci/workbook-contract.sh` for the PostgreSQL and HTTP command tests and `scripts/ci/workbook-browser.sh` for the Chromium cold reopen and heap checks.
 
+### Workbook links in rich text
+
+Configure `WorkbookReference` with `createWorkbookRangeReader` to preview a saved physical range. Preview requires View, and export also requires Download. After a known access change, dispatch `vaulter-sheets:reference-access-changed` on `window` with `detail: {nodeId}` for one workbook or `detail: {}` for all links in that window. Hosts mounting `WorkbookPreview` directly can update its `accessRevision` prop. Use `scripts/ci/reference.sh` for the Chromium scenario, with `SHEETS_REFERENCE_AI_DIR` set to the Office source checkout when it lives outside `../vaulter-ai`.
+
 ### Collaborative workbooks
 
 Install `axiomasoft/vaulter-collaboration` and enable both `vaulter.modules.collaboration` and `vaulter.modules.sheets-realtime` before running the Vaulter migrations. Configure the collaboration package's Room JWT keys on the PHP owner. Set `SHEETS_REALTIME_URL` to the public WebSocket origin and mount the same private `SHEETS_REALTIME_OWNER_TOKEN_FILE` in PHP and the room process. Set `SHEETS_REALTIME_OWNER_URL` in the room process to the PHP endpoint ending in `/api/vaulter-sheets/v1/realtime/owner`. Keep that endpoint on the private network. The room process serves `/livez`, `/readyz` and the room WebSocket on port 3101. The WebSocket negotiates `univer-sheets.v1` for the `univer-sheets/1` journal protocol.

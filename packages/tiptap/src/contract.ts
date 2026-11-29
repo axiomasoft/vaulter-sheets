@@ -160,7 +160,7 @@ export interface WorkbookRangeClientOptions {
   headers?: () => HeadersInit
   /** Re-read on every export. A false result is neutral and does not return cells. */
   canExport?: () => boolean | Promise<boolean>
-  /** Optional title lookup when the `/ranges` response omits `title`. */
+  /** Optional title lookup under the same subject and purpose. Throw if access is denied. */
   readTitle?: (nodeId: string, request: WorkbookRangeRequest) => Promise<string | undefined>
 }
 
@@ -169,28 +169,31 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
   const baseUrl = (options.baseUrl ?? '/api/vaulter-sheets/v1').replace(/\/$/, '')
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis)
   return async request => {
-    if (request.purpose === 'export' && options.canExport !== undefined && !await options.canExport()) return {status: 'unavailable'}
-    const params = new URLSearchParams({sheet_id: request.sheetId, range: request.range, fields: 'value'})
-    let response: Response
-    try {
-      response = await fetchImpl(`${baseUrl}/workbooks/${encodeURIComponent(request.nodeId)}/ranges?${params}`, {
-        method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: new Headers(options.headers?.()),
-      })
-    } catch {
-      return {status: 'unavailable'}
+    const exporting = request.purpose === 'export'
+    const params = new URLSearchParams({sheet_id: request.sheetId, range: request.range, fields: 'value', purpose: request.purpose})
+    const url = `${baseUrl}/workbooks/${encodeURIComponent(request.nodeId)}/ranges?${params}`
+    const fetchRange = async () => {
+      try {
+        if (exporting && options.canExport !== undefined && !await options.canExport()) return undefined
+        const response = await fetchImpl(url, {
+          method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: new Headers(options.headers?.()),
+        })
+        if (!response.ok || (exporting && response.headers.get('Vaulter-Workbook-Purpose') !== 'export')) return undefined
+
+        const payload: unknown = await response.json()
+        const obj = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null
+        if (obj === null || !Array.isArray(obj.data)) return undefined
+        const data: unknown[] = obj.data
+        return {obj, data}
+      } catch {
+        return undefined
+      }
     }
-    if (!response.ok) return {status: 'unavailable'}
-    let payload: unknown
-    try {
-      payload = await response.json()
-    } catch {
-      return {status: 'unavailable'}
-    }
-    const obj = payload && typeof payload === 'object' ? payload as Record<string, unknown> : null
-    const data = obj && 'data' in obj ? obj.data : null
-    if (!Array.isArray(data)) return {status: 'unavailable'}
-    let title: string | undefined = typeof obj?.title === 'string' && obj.title !== '' ? obj.title : undefined
-    if (title === undefined && obj?.meta && typeof obj.meta === 'object' && 'title' in obj.meta && typeof (obj.meta as {title?: unknown}).title === 'string') {
+    const range = await fetchRange()
+    if (!range) return {status: 'unavailable'}
+    const {obj, data} = range
+    let title: string | undefined = typeof obj.title === 'string' && obj.title !== '' ? obj.title : undefined
+    if (title === undefined && obj.meta && typeof obj.meta === 'object' && 'title' in obj.meta && typeof (obj.meta as {title?: unknown}).title === 'string') {
       const metaTitle = (obj.meta as {title: string}).title
       if (metaTitle !== '') title = metaTitle
     }
@@ -216,9 +219,11 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
     if (title === undefined && options.readTitle) {
       try {
         const resolved = await options.readTitle(request.nodeId, request)
+        // Access may have changed while the host was looking up the title.
+        if (!await fetchRange()) return {status: 'unavailable'}
         if (typeof resolved === 'string' && resolved !== '') title = resolved
       } catch {
-        // Title lookup failure does not invalidate already-authorized range cells.
+        return {status: 'unavailable'}
       }
     }
     return title !== undefined ? {status: 'ready', title, cells} : {status: 'ready', cells}

@@ -1,0 +1,50 @@
+{
+  "kind": "fill_formula",
+  "sheet_id": "budget",
+  "table_id": "monthly",
+  "scope": "fixed_members",
+  "destination_column_id": "expenses",
+  "expression": {
+    "op": "add",
+    "left_column_id": "rent",
+    "right_column_id": "utilities"
+  },
+  "row_ids": [
+    "jan",
+    "feb"
+  ],
+  "expected_destination": [
+    null,
+    null
+  ],
+  "expected_inputs": [
+    {
+      "rent": {
+        "content": {
+          "number": 400
+        },
+        "value": 400
+      },
+      "utilities": {
+        "content": {
+          "number": 50
+        },
+        "value": 50
+      }
+    },
+    {
+      "rent": {
+        "content": {
+          "number": 350
+        },
+        "value": 350
+      },
+      "utilities": {
+        "content": {
+          "number": 40
+        },
+        "value": 40
+      }
+    }
+  ]
+}

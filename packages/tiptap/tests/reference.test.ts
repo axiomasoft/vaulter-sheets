@@ -11,6 +11,7 @@ import {
   WorkbookReference,
   type WorkbookRangeReader,
   type WorkbookRangeRequest,
+  type WorkbookRangeResult,
 } from '../src/index'
 
 const location = {origin: 'https://fixture.example', pathPrefix: '/office/workbooks'}
@@ -24,6 +25,12 @@ function cells(values: Array<number | null>) {
 
 function reader(impl: WorkbookRangeReader): WorkbookRangeReader {
   return vi.fn(impl)
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return {promise, resolve}
 }
 
 function mount(extensions: Editor['options']['extensions'], content?: JSONContent | string): Editor {
@@ -186,7 +193,8 @@ describe('createWorkbookRangeReader', () => {
     expect(await readRange({...target, purpose: 'preview'})).toEqual({status: 'ready', cells: [{a1: 'D2', value: 20}]})
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     const url = String(fetchImpl.mock.calls[0]?.[0])
-    expect(url).toBe('/api/vaulter-sheets/v1/workbooks/n1/ranges?sheet_id=s1&range=D2%3AD4&fields=value')
+    expect(url).toBe('/api/vaulter-sheets/v1/workbooks/n1/ranges?sheet_id=s1&range=D2%3AD4&fields=value&purpose=preview')
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({cache: 'no-store'})
     expect(url).not.toContain('fixture.example')
     expect(await readRange({...target, purpose: 'export'})).toEqual({status: 'unavailable'})
     expect(fetchImpl).toHaveBeenCalledTimes(1)
@@ -199,9 +207,125 @@ describe('createWorkbookRangeReader', () => {
     const withTitle = createWorkbookRangeReader({fetch: fetchImpl})
     expect(await withTitle({...target, purpose: 'preview'})).toEqual({status: 'ready', title, cells: [{a1: 'D2', value: 20}]})
   })
+
+  it('requires an explicit export response from the server', async () => {
+    const body = JSON.stringify({title, data: [{cells: [{a1: 'D2', value: 20}]}]})
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(new Response(body, {headers: {'Vaulter-Workbook-Purpose': 'preview'}}))
+      .mockResolvedValueOnce(new Response(body, {headers: {'Vaulter-Workbook-Purpose': 'export'}}))
+    const readRange = createWorkbookRangeReader({fetch: fetchImpl})
+    const request = {...target, purpose: 'export'} as const
+    expect(await readRange(request)).toEqual({status: 'unavailable'})
+    expect(await readRange(request)).toEqual({status: 'unavailable'})
+    expect(await readRange(request)).toEqual({status: 'ready', title, cells: [{a1: 'D2', value: 20}]})
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('&purpose=export')
+  })
+
+  it.each(['preview', 'export'] as const)('reauthorizes %s after awaiting a host title', async purpose => {
+    const titleRead = deferred<string>()
+    const body = JSON.stringify({data: [{cells: [{a1: 'D2', value: 20}]}]})
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(body, {headers: {'Vaulter-Workbook-Purpose': purpose}}))
+      .mockResolvedValueOnce(new Response(null, {status: 404}))
+    const readTitle = vi.fn(() => titleRead.promise)
+    const readRange = createWorkbookRangeReader({fetch: fetchImpl, readTitle})
+    const request = {...target, purpose}
+    const pending = readRange(request)
+    await vi.waitFor(() => expect(readTitle).toHaveBeenCalledWith(target.nodeId, request))
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    titleRead.resolve(title)
+    expect(await pending).toEqual({status: 'unavailable'})
+    expect(fetchImpl.mock.calls[1]).toEqual(fetchImpl.mock.calls[0])
+  })
+
+  it.each([
+    {purpose: 'preview', contentType: 'text/html', body: '<html>Sign in</html>'},
+    {purpose: 'export', contentType: 'text/html', body: '<html>Sign in</html>'},
+    {purpose: 'preview', contentType: 'application/json', body: '{"data":{}}'},
+  ] as const)('rejects a $purpose response outside the range contract after awaiting a host title ($contentType)', async ({purpose, contentType, body}) => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({data: [{cells: [{a1: 'D2', value: 20}]}]}, {headers: {'Vaulter-Workbook-Purpose': purpose}}))
+      .mockResolvedValueOnce(new Response(body, {status: 200, headers: {'Content-Type': contentType, 'Vaulter-Workbook-Purpose': purpose}}))
+    const readTitle = vi.fn(async () => title)
+    const readRange = createWorkbookRangeReader({fetch: fetchImpl, readTitle})
+    const request = {...target, purpose}
+
+    expect(await readRange(request)).toEqual({status: 'unavailable'})
+    expect(readTitle).toHaveBeenCalledWith(target.nodeId, request)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('WorkbookPreview', () => {
+  it('clears the open widget on access change and discards an older background response', async () => {
+    const background = deferred<WorkbookRangeResult>()
+    const access = deferred<Response>()
+    const ready = {status: 'ready', title, cells: [{a1: 'E2', value: 450}, {a1: 'E3', value: 390}]} as const
+    const deniedReader = createWorkbookRangeReader({fetch: () => access.promise})
+    const readRange = vi.fn<WorkbookRangeReader>()
+      .mockResolvedValueOnce({...ready, cells: [...ready.cells]})
+      .mockReturnValueOnce(background.promise)
+      .mockImplementation(deniedReader)
+    const editor = mount([StarterKit, WorkbookReference.configure({...location, readRange})])
+    editors.push(editor)
+    editor.commands.insertWorkbookReference({...target, range: 'E2:E3'}, 'Бюджетная строка')
+    const preview = await shown('[data-workbook-preview]')
+    const expectCleared = () => {
+      expect(preview.querySelector('[data-workbook-title]')).toBeNull()
+      expect(preview.querySelector('[data-workbook-values]')).toBeNull()
+      expect(preview.textContent).not.toMatch(/450|390/)
+    }
+
+    expect((await shown('[data-workbook-values]')).textContent).toBe('450|390')
+    expect(preview.querySelector('[data-workbook-title]')?.textContent).toBe(title)
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:workbook-changed', {detail: {nodeId: target.nodeId}}))
+    await flushPromises()
+    expect(readRange).toHaveBeenCalledTimes(2)
+    expect(preview.querySelector('[data-workbook-values]')?.textContent).toBe('450|390')
+
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:reference-access-changed', {detail: {nodeId: 'unrelated'}}))
+    expect(readRange).toHaveBeenCalledTimes(2)
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:reference-access-changed', {detail: {nodeId: target.nodeId}}))
+    expect(readRange).toHaveBeenCalledTimes(3)
+    await flushPromises()
+    expect(preview.getAttribute('data-state')).toBe('loading')
+    expectCleared()
+
+    access.resolve(new Response(JSON.stringify({code: 'resource_unavailable'}), {status: 404}))
+    await shown('[data-workbook-unavailable]')
+    background.resolve({...ready, cells: [...ready.cells]})
+    await flushPromises()
+    expect(preview.getAttribute('data-state')).toBe('unavailable')
+    expectCleared()
+
+    editors.pop()?.destroy()
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:reference-access-changed', {detail: {}}))
+    expect(readRange).toHaveBeenCalledTimes(3)
+  })
+
+  it('clears a direct preview while a changed access revision or reader is pending', async () => {
+    const pending = deferred<WorkbookRangeResult>()
+    const ready: WorkbookRangeResult = {status: 'ready', title, cells: cells([450, 390])}
+    const readRange = vi.fn<WorkbookRangeReader>().mockResolvedValueOnce(ready).mockReturnValueOnce(pending.promise)
+    const wrapper = mountVue(WorkbookPreview, {props: {target, readRange, accessRevision: 1}})
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-workbook-values]').text()).toBe('450|390')
+      await wrapper.setProps({accessRevision: 'different subject'})
+      expect(wrapper.attributes('data-state')).toBe('loading')
+      expect(wrapper.find('[data-workbook-title]').exists()).toBe(false)
+      expect(wrapper.find('[data-workbook-values]').exists()).toBe(false)
+      await wrapper.setProps({readRange: async () => ({status: 'unavailable'})})
+      pending.resolve(ready)
+      await flushPromises()
+      expect(wrapper.attributes('data-state')).toBe('unavailable')
+      expect(wrapper.find('[data-workbook-values]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('renders a formatted mini-table with title, reacts to prop updates, and refreshes on manual/auto events', async () => {
     let currentValue = 20
     const readRange = reader(async req => ({

@@ -1,17 +1,48 @@
 import assert from 'node:assert/strict';
+import {fork, spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
+import {request as httpRequest} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {dirname, resolve} from 'node:path';
 import {test} from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {gunzipSync} from 'node:zlib';
 import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {processFrame} from '../src/frame.ts';
+import {parseRuntimeLimits} from '../src/limits.ts';
 import {decodeRequest} from '../src/operation.ts';
-import {sha256Canonical, type JsonObject} from '../src/protocol.ts';
+import {canonicalize, sha256Canonical, type JsonObject} from '../src/protocol.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE} from '../src/profile.ts';
+import {createRuntimeHttpServer} from '../src/server.ts';
 
 function request(name: string): JsonObject {
     const input = JSON.parse(readFileSync(new URL(`./fixtures/${name}-request.json`, import.meta.url), 'utf8'));
     input.workbook.profile = WIRE_PROFILE;
     input.base.sha256 = sha256Canonical(input.workbook);
     return input;
+}
+
+for (const [pattern, display] of [['yyyy-mm-dd', '2025-01-02'], [';;;', '']] as const) {
+    test(`formats a date serial with the column number format ${pattern}`, () => {
+        const input = request('apply');
+        const native = (input.workbook as JsonObject).native as JsonObject;
+        const styles = (native.styles ?? {}) as JsonObject;
+        styles.colDate = {n: {pattern}};
+        native.styles = styles;
+        const detail = (native.sheets as JsonObject).detail as JsonObject;
+        detail.columnData = {'0': {s: 'colDate'}};
+        const rows = detail.cellData as JsonObject;
+        (rows['1'] as JsonObject)['0'] = {t: 2, v: 45659};
+        const session = UniverWorkbookSession.open(native);
+        try {
+            const cell = session.readback('detail', {row: 2, column: 1});
+            assert.equal(cell.number_format, pattern);
+            assert.equal(cell.value, 45659);
+            assert.equal(cell.display_text, display);
+        } finally {
+            session.dispose();
+        }
+    });
 }
 
 test('bounds the cells inserted on an unbound sheet before applying the row insertion', async () => {
@@ -80,6 +111,11 @@ test('reads rich literal, formula error and spill fields from a sparse selector'
     assert.equal(cells.get('B1')?.literal, null);
     assert.equal(cells.get('C1')?.value, '#DIV/0!');
     assert.equal(cells.get('C1')?.calc_error, null);
+    assert.equal(cells.get('D1')?.value, 1);
+    assert.equal(cells.get('D2')?.value, 2);
+    assert.equal(cells.get('D3')?.value, 3);
+    assert.equal(cells.get('D3')?.formula, null);
+    assert.equal(cells.get('D3')?.literal, null);
     assert.equal(cells.get('D3')?.display_text, '3');
     assert.equal(cells.get('D3')?.calculated_position, 42);
 
@@ -250,6 +286,43 @@ test('save() sorts native.resources by name then id', () => {
     }
 });
 
+test('a defined name that points at a deleted sheet becomes #REF!', async () => {
+    const input = request('apply');
+    const workbook = input.workbook as JsonObject;
+    const native = workbook.native as JsonObject;
+    const definedNames = (native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
+    assert.ok(definedNames);
+    const namesIn: Record<string, JsonObject> = {};
+    for (const [name, expression] of Object.entries({
+        Prices: '=SUM(detail!$C$2:$C$3)',
+        Caption: '="Detail!A1"',
+        Mixed: '=IF(TRUE, "quoted ""Detail!A1""", SUM(Detail!A1,Summary!B2))',
+        Foreign: "='[other]Detail'!A1",
+    })) {
+        namesIn[name] = {id: name, name, formulaOrRefString: expression, localSheetId: 'AllDefaultWorkbook'};
+    }
+    definedNames.data = JSON.stringify(namesIn);
+    const summary = (native.sheets as JsonObject).summary as JsonObject;
+    const cellData = summary.cellData as JsonObject;
+    (cellData['1'] as JsonObject)['2'] = {f: '=SUM(Prices)', t: 2};
+    workbook.tables = [];
+    (input.base as JsonObject).sha256 = sha256Canonical(input.workbook);
+    input.commands = [{kind: 'delete_sheet', sheet_id: 'detail'}];
+
+    const res = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    if (!res.ok || res.operation !== 'apply') return;
+    const saved = (res.workbook.native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DEFINED_NAME_PLUGIN');
+    const names = JSON.parse(String(saved?.data ?? '{}')) as Record<string, {formulaOrRefString: string}>;
+    assert.equal(names.Prices?.formulaOrRefString, '=SUM(#REF!)');
+    assert.equal(names.Caption?.formulaOrRefString, '="Detail!A1"');
+    assert.equal(names.Mixed?.formulaOrRefString, '=IF(TRUE, "quoted ""Detail!A1""", SUM(#REF!,Summary!B2))');
+    assert.equal(names.Foreign?.formulaOrRefString, "='[other]Detail'!A1");
+    const summaryOut = (res.workbook.native.sheets as JsonObject).summary as JsonObject;
+    const total = ((summaryOut.cellData as JsonObject)['1'] as JsonObject)['2'] as JsonObject;
+    assert.equal(total.v, '#REF!', JSON.stringify(total));
+});
+
 test('executes set_boolean, structural row/column/sheet ops, format, merge/unmerge, and freeze in FORCED mode', async () => {
     const input = request('apply');
     const wb = input.workbook as JsonObject;
@@ -374,5 +447,498 @@ test('shifts value-based CF ranges on structural ops, allows untouched-sheet CF,
         assert.equal(parsed.detail[0].ranges[0].startRow, 2);
         assert.equal(parsed.detail[0].ranges[0].endRow, 4);
         assert.ok(resList.some(r => r.name === 'SHEET_HYPER_LINK_PLUGIN'));
+    }
+});
+
+function budgetAddition(left: string, right: string): JsonObject {
+    const input = request('apply');
+    const workbook = JSON.parse(readFileSync(new URL('./fixtures/budget-v2.json', import.meta.url), 'utf8'));
+    const command = JSON.parse(readFileSync(new URL('./fixtures/owner-add.json', import.meta.url), 'utf8'));
+    if (left !== 'rent' && right !== 'rent') workbook.tables[0].columns[2].column_id = 'left';
+    if (left === 'right' || right === 'right') workbook.tables[0].columns[3].column_id = 'right';
+    command.expression = {op: 'add', left_column_id: left, right_column_id: right};
+    const reserved = [left, right].some(id => id === 'left' || id === 'right');
+    command.expected_inputs = command.expected_inputs.map((row: Record<string, JsonObject>) => {
+        const operand = (id: string) => row[id === 'left' ? 'rent' : id === 'right' ? 'utilities' : id];
+        return reserved ? {left: operand(left), right: operand(right)} : {[left]: operand(left), [right]: operand(right)};
+    });
+    input.workbook = workbook;
+    (input.base as JsonObject).sha256 = sha256Canonical(workbook);
+    input.commands = [command];
+    return input;
+}
+
+for (const [left, right, formula, values] of [
+    ['left', 'left', '=C2+C2', [800, 700]],
+    ['right', 'rent', '=D2+C2', [450, 390]],
+    ['right', 'left', '=D2+C2', [450, 390]],
+    ['rent', 'rent', '=C2+C2', [800, 700]],
+    ['rent', 'utilities', '=C2+D2', [450, 390]],
+] as const) {
+    test(`adds budget columns ${left}+${right} by stable ID`, async () => {
+        const input = budgetAddition(left, right);
+        const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+        assert.ok(result.ok && result.operation === 'apply', JSON.stringify(result));
+        assert.deepEqual(result.checks.cells.map(cell => cell.a1), ['E2', 'E3']);
+        assert.equal(result.checks.cells[0].formula, formula);
+        assert.deepEqual(result.checks.cells.map(cell => cell.value), values);
+        const read = {...input, operation: 'read', workbook: result.workbook,
+            base: {...input.base as JsonObject, sha256: result.candidate_sha256},
+            selector: {ranges: [{sheet_id: 'budget', range: 'E4:F4'}]},
+        };
+        Reflect.deleteProperty(read, 'commands');
+        const march = await processFrame(Buffer.from(JSON.stringify(read) + '\n'));
+        assert.ok(march.ok && march.operation === 'read', JSON.stringify(march));
+        assert.deepEqual(march.data.ranges[0].cells.map(cell => cell.value), [77, 88]);
+    });
+}
+
+test('rejects ambiguous or swapped binary expectations before writing', async () => {
+    const input = budgetAddition('right', 'left');
+    const command = (input.commands as JsonObject[])[0];
+    const [first, second] = command.expected_inputs as JsonObject[];
+    const invalidExpectations: JsonObject[] = [{}, {left: first.left}];
+    for (const invalid of invalidExpectations) {
+        command.expected_inputs = [invalid, second];
+        assert.throws(() => decodeRequest(input), {code: 'invalid_message'});
+    }
+    command.expected_inputs = [{left: first.right, right: first.left}, second];
+    const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.equal(result.ok ? null : result.error.code, 'precondition_failed');
+});
+
+function readWithPadding(padding: string, range: string, id = 'p'): JsonObject {
+    const source = JSON.parse(readFileSync(new URL('./fixtures/budget-v2.json', import.meta.url), 'utf8')) as JsonObject;
+    const native = source.native as JsonObject;
+    native.sheetOrder = ['grid'];
+    const grid = (native.sheets as JsonObject).grid as JsonObject;
+    native.sheets = {grid};
+    grid.cellData = {0: {1: {v: padding, t: 1}}};
+    source.tables = [];
+    source.profile = WIRE_PROFILE;
+    return {
+        version: 1,
+        request_id: id,
+        operation: 'read',
+        profile_id: WIRE_PROFILE.id,
+        base: {generation: 0, position: 0, sha256: sha256Canonical(source)},
+        workbook: source,
+        selector: {ranges: [{sheet_id: 'grid', range}]},
+    };
+}
+
+function rawHttpPost(
+    port: number,
+    path: string,
+    body: Buffer,
+    headers: Record<string, string> = {},
+): Promise<{status: number; headers: Record<string, string | string[] | undefined>; body: Buffer}> {
+    return new Promise((resolvePromise, reject) => {
+        const req = httpRequest({
+            host: '127.0.0.1',
+            port,
+            path,
+            method: 'POST',
+            headers: {
+                Authorization: 'Bearer test-token',
+                'Content-Type': 'application/json',
+                'Content-Length': String(body.length),
+                ...headers,
+            },
+        }, res => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolvePromise({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+            }));
+        });
+        req.on('error', reject);
+        req.end(body);
+    });
+}
+
+test('enforces M=16384 transport boundaries (including LF), UTF-8 bytes, gzip, CLI and HTTP', async () => {
+    const limit = 16_384;
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+    const emptyBytes = frame(readWithPadding('', 'A1:A1')).length;
+
+    assert.equal(frame(readWithPadding('я', 'A1:A1')).length - emptyBytes, 2);
+
+    const exactReq = frame(readWithPadding('x'.repeat(limit - emptyBytes), 'A1:A1'));
+    assert.equal(exactReq.length, limit);
+    const exactFrameRes = await processFrame(exactReq, limit);
+    assert.equal(exactFrameRes.ok, true);
+    assert.ok(frame(exactFrameRes).length < limit);
+
+    const overReq = frame(readWithPadding('x'.repeat(limit + 1 - emptyBytes), 'A1:A1'));
+    assert.equal(overReq.length, limit + 1);
+    const overFrameRes = await processFrame(overReq, limit);
+    assert.equal(overFrameRes.ok ? null : overFrameRes.error.code, 'limit_exceeded');
+
+    assert.equal((await processFrame(exactReq.subarray(0, -1), limit)).ok ? null : 'invalid_message', 'invalid_message');
+    const doubleLf = Buffer.concat([frame(readWithPadding('a', 'A1:A1')), Buffer.from('\n', 'utf8')]);
+    const doubleLfRes = await processFrame(doubleLf, limit);
+    assert.equal(doubleLfRes.ok ? null : doubleLfRes.error.code, 'invalid_message');
+
+    // Construct short requests whose responses are exact M and M+1 bytes.
+    const measure = async (padding: string, id: string): Promise<Buffer> => {
+        const res = await processFrame(frame(readWithPadding(padding, 'B1:B1', id)), limit * 2);
+        assert.equal(res.ok, true);
+        return frame(res);
+    };
+    const baseline = (await measure('x', 'p')).length;
+    const step = (await measure('xx', 'p')).length - baseline;
+    assert.ok(step > 0);
+    const exactRespReq = (() => {
+        const diff = limit - baseline;
+        return frame(readWithPadding('x'.repeat(1 + Math.floor(diff / step)), 'B1:B1', 'p'.repeat(1 + (diff % step))));
+    })();
+    const overRespReq = (() => {
+        const diff = limit + 1 - baseline;
+        return frame(readWithPadding('x'.repeat(1 + Math.floor(diff / step)), 'B1:B1', 'r'.repeat(1 + (diff % step))));
+    })();
+    assert.ok(exactRespReq.length < limit && overRespReq.length < limit);
+    assert.equal((await processFrame(exactRespReq, limit * 2).then(frame)).length, limit);
+    assert.equal((await processFrame(overRespReq, limit * 2).then(frame)).length, limit + 1);
+
+    // CLI boundary checks with M=16384, S=16383, formats=[]
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const env = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: String(limit),
+        SHEETS_MAX_SNAPSHOT_BYTES: String(limit - 1),
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const runCli = (args: string[], input: Buffer | string) => spawnSync(process.execPath, [cliPath, ...args], {
+        input,
+        env,
+        timeout: 15_000,
+    });
+
+    const capsRun = runCli(['--capabilities'], '');
+    assert.equal(capsRun.status, 0, capsRun.stderr.toString('utf8'));
+    assert.match(capsRun.stdout.toString('utf8'), /^[^\r\n]+\n$/);
+    const cliCaps = JSON.parse(capsRun.stdout.toString('utf8'));
+    assert.deepEqual(cliCaps, {
+        ready: true,
+        limits: {snapshot_bytes: limit - 1, message_bytes: limit, import_bytes: 33_554_432, export_bytes: 33_554_432},
+        formats: [],
+    });
+
+    const cliExactReq = runCli([], exactReq);
+    assert.equal(cliExactReq.status, 0);
+    assert.equal(JSON.parse(cliExactReq.stdout.toString('utf8')).ok, true);
+
+    const cliOverReq = runCli([], overReq);
+    assert.equal(cliOverReq.status, 0);
+    assert.ok(cliOverReq.stdout.length < 1024);
+    assert.equal(JSON.parse(cliOverReq.stdout.toString('utf8')).error.code, 'limit_exceeded');
+
+    const cliExactResp = runCli([], exactRespReq);
+    assert.equal(cliExactResp.status, 0);
+    assert.equal(cliExactResp.stdout.length, limit);
+    assert.equal(JSON.parse(cliExactResp.stdout.toString('utf8')).ok, true);
+
+    const cliOverResp = runCli([], overRespReq);
+    assert.equal(cliOverResp.status, 0);
+    assert.ok(cliOverResp.stdout.length < 1024);
+    const parsedOverResp = JSON.parse(cliOverResp.stdout.toString('utf8'));
+    assert.equal(parsedOverResp.ok, false);
+    assert.equal(parsedOverResp.error.code, 'limit_exceeded');
+    assert.equal(parsedOverResp.request_id, JSON.parse(overRespReq.toString('utf8')).request_id);
+
+    // HTTP server boundary checks
+    const limits = parseRuntimeLimits(env);
+    const serverHandle = createRuntimeHttpServer({
+        token: 'test-token',
+        limits,
+        poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 1_024},
+    });
+    await new Promise<void>(resolveListen => serverHandle.server.listen(0, '127.0.0.1', resolveListen));
+    try {
+        await serverHandle.readyPromise;
+        assert.equal(serverHandle.ready(), true);
+        const {port} = serverHandle.server.address() as AddressInfo;
+
+        const readyRes = await fetch(`http://127.0.0.1:${port}/readyz`);
+        assert.equal(readyRes.status, 200);
+        assert.deepEqual(await readyRes.json(), cliCaps);
+
+        const httpExactReq = await rawHttpPost(port, '/v1/operations', exactReq);
+        assert.equal(httpExactReq.status, 200);
+        assert.equal(JSON.parse(httpExactReq.body.toString('utf8')).ok, true);
+
+        const httpOverReq = await rawHttpPost(port, '/v1/operations', overReq);
+        assert.equal(httpOverReq.status, 413);
+        assert.equal(JSON.parse(httpOverReq.body.toString('utf8')).error, 'limit_exceeded');
+
+        const httpExactRespPlain = await rawHttpPost(port, '/v1/operations', exactRespReq);
+        assert.equal(httpExactRespPlain.status, 200);
+        assert.equal(httpExactRespPlain.body.length, limit);
+        assert.equal(JSON.parse(httpExactRespPlain.body.toString('utf8')).ok, true);
+
+        const httpExactRespGzip = await rawHttpPost(port, '/v1/operations', exactRespReq, {'Accept-Encoding': 'gzip'});
+        assert.equal(httpExactRespGzip.status, 200);
+        assert.equal(httpExactRespGzip.headers['content-encoding'], 'gzip');
+        assert.ok(httpExactRespGzip.body.length < limit);
+        assert.equal(gunzipSync(httpExactRespGzip.body).length, limit);
+
+        const httpOverResp = await rawHttpPost(port, '/v1/operations', overRespReq, {'Accept-Encoding': 'gzip'});
+        assert.equal(httpOverResp.status, 413);
+        assert.equal(JSON.parse(httpOverResp.body.toString('utf8')).error, 'limit_exceeded');
+
+        const httpNoLf = await rawHttpPost(port, '/v1/operations', exactReq.subarray(0, -1));
+        assert.equal(httpNoLf.status, 200);
+        assert.equal(JSON.parse(httpNoLf.body.toString('utf8')).error.code, 'invalid_message');
+
+        const httpDoubleLf = await rawHttpPost(port, '/v1/operations', doubleLf);
+        assert.equal(httpDoubleLf.status, 200);
+        assert.equal(JSON.parse(httpDoubleLf.body.toString('utf8')).error.code, 'invalid_message');
+    } finally {
+        await serverHandle.close();
+    }
+});
+
+test('enforces S (max_snapshot_bytes) on read and apply, supports sparse reads > 7 MiB at M=64 MiB, and enforces M in worker before IPC', async () => {
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+
+    // 1. S=500, M=16384 rejects a ~960B canonical workbook on read and CLI/HTTP, while capabilities/readyz remain healthy
+    const smallReqObj = readWithPadding('x', 'A1:A1', 'small-s');
+    const smallReqFrame = frame(smallReqObj);
+    const overSnapDirect = await processFrame(smallReqFrame, 16_384, 500);
+    assert.equal(overSnapDirect.ok ? null : overSnapDirect.error.code, 'limit_exceeded');
+
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const smallSnapEnv = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: '16384',
+        SHEETS_MAX_SNAPSHOT_BYTES: '500',
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const capsSmallS = spawnSync(process.execPath, [cliPath, '--capabilities'], {
+        input: '',
+        env: smallSnapEnv,
+        timeout: 15_000,
+    });
+    assert.equal(capsSmallS.status, 0, capsSmallS.stderr.toString('utf8'));
+    assert.equal(JSON.parse(capsSmallS.stdout.toString('utf8')).limits.snapshot_bytes, 500);
+
+    const cliOverSnap = spawnSync(process.execPath, [cliPath], {
+        input: smallReqFrame,
+        env: smallSnapEnv,
+        timeout: 15_000,
+    });
+    assert.equal(cliOverSnap.status, 0);
+    assert.equal(JSON.parse(cliOverSnap.stdout.toString('utf8')).error.code, 'limit_exceeded');
+
+    // Candidate snapshot exceeding S on apply is also rejected
+    const applyReq = request('apply');
+    const applyCanonicalLen = Buffer.byteLength(canonicalize(applyReq.workbook), 'utf8');
+    applyReq.commands = [{kind: 'set_text', sheet_id: 'detail', row: 10, column: 1, expected: null, value: 'x'.repeat(500)}];
+    const applyOverCandidate = await processFrame(frame(applyReq), 65_536, applyCanonicalLen + 100);
+    assert.equal(applyOverCandidate.ok ? null : applyOverCandidate.error.code, 'limit_exceeded');
+
+    // 2. Default M=64 MiB allows sparse read > 7 MiB (240 populated cells ~8.5 MiB)
+    const bigSparseReq = readWithPadding('', 'A1:A240', 'sparse-big');
+    const bigWb = bigSparseReq.workbook as JsonObject;
+    const grid = ((bigWb.native as JsonObject).sheets as JsonObject).grid as JsonObject;
+    grid.rowCount = 250;
+    const cellPayload = 'v'.repeat(35_000);
+    const cellData: Record<string, JsonObject> = {};
+    for (let r = 0; r < 240; r++) {
+        cellData[String(r)] = {'0': {v: cellPayload, t: 1}};
+    }
+    grid.cellData = cellData;
+    (bigSparseReq.base as JsonObject).sha256 = sha256Canonical(bigWb);
+
+    const regularBigRes = await processFrame(frame(bigSparseReq));
+    assert.equal(regularBigRes.ok, true, JSON.stringify(regularBigRes));
+    const regularBigBytes = frame(regularBigRes).length;
+    assert.ok(regularBigBytes > 7 * 1024 * 1024, `expected > 7 MiB, got ${regularBigBytes}`);
+
+    (bigSparseReq.selector as JsonObject).sparse = true;
+    const sparseBigRes = await processFrame(frame(bigSparseReq));
+    assert.equal(sparseBigRes.ok, true, sparseBigRes.ok ? '' : sparseBigRes.error.message);
+    if (sparseBigRes.ok && sparseBigRes.operation === 'read') {
+        assert.equal(sparseBigRes.data.ranges[0].cells.length, 240);
+        assert.ok(frame(sparseBigRes).length > 7 * 1024 * 1024);
+    }
+
+    // Sparse read exceeding a smaller configured M returns limit_exceeded
+    const sparseOverM = await processFrame(frame(bigSparseReq), 8_500_000);
+    assert.equal(sparseOverM.ok ? null : sparseOverM.error.code, 'limit_exceeded');
+
+    // 3. Worker checks full UTF-8 response frame + LF before IPC process.send
+    const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/worker.ts');
+    const overRespReq = frame(readWithPadding('y'.repeat(9_000), 'B1:B1', 'ipc-over'));
+    assert.ok(overRespReq.length < 16_384);
+    const runWorkerIpc = async (payload: {frame: Buffer; maxBytes: number; maxSnapshotBytes: number}) => {
+        const child = fork(workerPath, {serialization: 'advanced'});
+        try {
+            return await new Promise<{response?: unknown; limitExceeded?: boolean; requestId?: string | null}>((resolveMsg, rejectMsg) => {
+                child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean; requestId?: string | null}));
+                child.once('error', rejectMsg);
+                child.send(payload);
+            });
+        } finally {
+            child.kill();
+        }
+    };
+    const ipcMessage = await runWorkerIpc({frame: overRespReq, maxBytes: 16_384, maxSnapshotBytes: 32_768});
+    assert.deepEqual(ipcMessage, {limitExceeded: true});
+
+    // Also verify M=1024, S=1023 on CLI --capabilities, HTTP /readyz, and WireError with long request_id
+    const minEnv = {
+        ...process.env,
+        SHEETS_MAX_MESSAGE_BYTES: '1024',
+        SHEETS_MAX_SNAPSHOT_BYTES: '1023',
+        SHEETS_EXCHANGE_FORMATS: '',
+    };
+    const capsMin = spawnSync(process.execPath, [cliPath, '--capabilities'], {
+        input: '',
+        env: minEnv,
+        timeout: 15_000,
+    });
+    assert.equal(capsMin.status, 0, capsMin.stderr.toString('utf8'));
+    assert.equal(JSON.parse(capsMin.stdout.toString('utf8')).limits.snapshot_bytes, 1023);
+
+    const longIdPrefix = '{"version":2,"request_id":"';
+    const longIdSuffix = '"}\n';
+    const longId = 'r'.repeat(1024 - longIdPrefix.length - longIdSuffix.length);
+    const longIdErrFrame = Buffer.from(longIdPrefix + longId + longIdSuffix, 'utf8');
+    assert.equal(longIdErrFrame.length, 1024);
+
+    const directLongIdErr = await processFrame(longIdErrFrame, 1024, 1023);
+    assert.equal(directLongIdErr.ok, false);
+    if (!directLongIdErr.ok) {
+        assert.equal(directLongIdErr.error.code, 'limit_exceeded');
+        assert.equal(directLongIdErr.request_id, null);
+    }
+    assert.ok(frame(directLongIdErr).length <= 1024);
+
+    const ipcLongIdErr = await runWorkerIpc({frame: longIdErrFrame, maxBytes: 1024, maxSnapshotBytes: 1023});
+    assert.deepEqual(ipcLongIdErr, {limitExceeded: true});
+    assert.ok(Buffer.byteLength(JSON.stringify(ipcLongIdErr), 'utf8') <= 1024);
+
+    const cliLongIdErr = spawnSync(process.execPath, [cliPath], {
+        input: longIdErrFrame,
+        env: minEnv,
+        timeout: 15_000,
+    });
+    assert.equal(cliLongIdErr.status, 0, cliLongIdErr.stderr.toString('utf8'));
+    assert.ok(cliLongIdErr.stdout.length <= 1024);
+    const parsedCliLongIdErr = JSON.parse(cliLongIdErr.stdout.toString('utf8'));
+    assert.equal(parsedCliLongIdErr.ok, false);
+    assert.equal(parsedCliLongIdErr.error.code, 'limit_exceeded');
+    assert.equal(parsedCliLongIdErr.request_id, null);
+
+    const minServer = createRuntimeHttpServer({
+        token: 'test-token',
+        limits: parseRuntimeLimits(minEnv),
+        poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 1_024},
+    });
+    await new Promise<void>(resolveListen => minServer.server.listen(0, '127.0.0.1', resolveListen));
+    try {
+        await minServer.readyPromise;
+        assert.equal(minServer.ready(), true);
+        const {port} = minServer.server.address() as AddressInfo;
+        const ready = await fetch(`http://127.0.0.1:${port}/readyz`);
+        assert.equal(ready.status, 200);
+        assert.equal((await ready.json() as {limits: {snapshot_bytes: number}}).limits.snapshot_bytes, 1023);
+
+        const httpLongIdErr = await rawHttpPost(port, '/v1/operations', longIdErrFrame);
+        assert.equal(httpLongIdErr.status, 413);
+        assert.ok(httpLongIdErr.body.length <= 1024);
+        assert.equal(JSON.parse(httpLongIdErr.body.toString('utf8')).error, 'limit_exceeded');
+    } finally {
+        await minServer.close();
+    }
+});
+
+test('returns HTTP 200 at M=13993 and HTTP 413 at M=13992 (while keeping CLI wire error) for one sparse read request', async () => {
+    const frame = (value: unknown): Buffer => Buffer.from(JSON.stringify(value) + '\n', 'utf8');
+    const sparseReq = readWithPadding('v'.repeat(4_498), 'A1:C1', 'sparse-rr');
+    (sparseReq.selector as JsonObject).sparse = true;
+    const sparseReqFrame = frame(sparseReq);
+    assert.ok(sparseReqFrame.length < 13_992);
+
+    const exactRes = await processFrame(sparseReqFrame, 13_993, 13_992);
+    assert.equal(exactRes.ok, true);
+    assert.equal(frame(exactRes).length, 13_993);
+
+    const overRes = await processFrame(sparseReqFrame, 13_992, 13_991);
+    assert.equal(overRes.ok, false);
+    if (!overRes.ok) {
+        assert.equal(overRes.error.code, 'limit_exceeded');
+    }
+
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts');
+    const cliOver = spawnSync(process.execPath, [cliPath], {
+        input: sparseReqFrame,
+        env: {
+            ...process.env,
+            SHEETS_MAX_MESSAGE_BYTES: '13992',
+            SHEETS_MAX_SNAPSHOT_BYTES: '13991',
+            SHEETS_EXCHANGE_FORMATS: '',
+        },
+        timeout: 15_000,
+    });
+    assert.equal(cliOver.status, 0, cliOver.stderr.toString('utf8'));
+    assert.ok(cliOver.stdout.length < 1024);
+    const parsedCliOver = JSON.parse(cliOver.stdout.toString('utf8'));
+    assert.equal(parsedCliOver.ok, false);
+    assert.equal(parsedCliOver.error.code, 'limit_exceeded');
+    assert.equal(parsedCliOver.request_id, 'sparse-rr');
+
+    const workerPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/worker.ts');
+    const child = fork(workerPath, {serialization: 'advanced'});
+    try {
+        const ipcMsg = await new Promise<{response?: unknown; limitExceeded?: boolean}>((resolveMsg, rejectMsg) => {
+            child.once('message', msg => resolveMsg(msg as {response?: unknown; limitExceeded?: boolean}));
+            child.once('error', rejectMsg);
+            child.send({frame: sparseReqFrame, maxBytes: 13_992, maxSnapshotBytes: 13_991});
+        });
+        assert.deepEqual(ipcMsg, {limitExceeded: true});
+    } finally {
+        child.kill();
+    }
+
+    const startServer = async (messageBytes: number) => {
+        const serverHandle = createRuntimeHttpServer({
+            token: 'test-token',
+            limits: parseRuntimeLimits({
+                SHEETS_MAX_MESSAGE_BYTES: String(messageBytes),
+                SHEETS_MAX_SNAPSHOT_BYTES: String(messageBytes - 1),
+                SHEETS_EXCHANGE_FORMATS: '',
+            }),
+            poolConfig: {maxWorkers: 1, maxQueue: 4, recycleEvery: 50, timeoutMs: 20_000, gzipMinBytes: 65_536},
+        });
+        await new Promise<void>(resolveListen => serverHandle.server.listen(0, '127.0.0.1', resolveListen));
+        await serverHandle.readyPromise;
+        assert.equal(serverHandle.ready(), true);
+        return serverHandle;
+    };
+
+    const okServer = await startServer(13_993);
+    try {
+        const {port} = okServer.server.address() as AddressInfo;
+        const httpExact = await rawHttpPost(port, '/v1/operations', sparseReqFrame);
+        assert.equal(httpExact.status, 200);
+        assert.equal(httpExact.body.length, 13_993);
+        assert.equal(JSON.parse(httpExact.body.toString('utf8')).ok, true);
+    } finally {
+        await okServer.close();
+    }
+
+    const overServer = await startServer(13_992);
+    try {
+        const {port} = overServer.server.address() as AddressInfo;
+        const httpOver = await rawHttpPost(port, '/v1/operations', sparseReqFrame);
+        assert.equal(httpOver.status, 413);
+        assert.equal(JSON.parse(httpOver.body.toString('utf8')).error, 'limit_exceeded');
+    } finally {
+        await overServer.close();
     }
 });

@@ -111,6 +111,17 @@ test('a credential above 8192 characters is refused before the owner reads it', 
     assert.ok((await join('token', 'x'.repeat(8192))).has('state'), 'a credential at the limit is read');
 });
 
+test('a full snapshot for a peer behind the head does not claim that no rows were inserted', {timeout: 8000}, async t => {
+    const ahead = {...roomLog, head_seq: 5, checkpoint_seq: 5};
+    const {connect} = await startRoom(t, url => url === '/read' ? {body: ahead} : undefined);
+    const peer = await connect('gap', null);
+    peer.send({type: 'open', token: 'fixture', after_seq: 1});
+    await waitFor(() => peer.has('state') || peer.closed() !== null);
+    const message = peer.messages.find(item => item.type === 'state') as {state?: {seq?: number; insertions?: unknown}} | undefined;
+    assert.equal(message?.state?.seq, 5);
+    assert.equal(message?.state?.insertions, null);
+});
+
 test('presence above its bounds closes the peer; presence at the bounds is passed on', {timeout: 8000}, async t => {
     const {join} = await startRoom(t);
     const selection = {sheet_id: 'detail', start_row: 1, start_column: 1, end_row: 1, end_column: 1};

@@ -3,13 +3,15 @@
  * engine commands -> calculation barrier -> full snapshot -> candidate digest.
  * Target: packages/runtime/src/operation.ts (called by src/cli.ts and src/server.ts).
  */
+import {createHash} from 'node:crypto';
 import {assertOneBased, columnLetters, parseRange, rangeCells, toA1, type CellCoord} from './coordinates.ts';
 import {UniverWorkbookSession} from './engine/univer.ts';
 import {verifyWorkbookWithIronCalc} from './engine/ironcalc.ts';
+import {SPARSE_FRAME_BUDGET_MESSAGE, parseRuntimeLimits} from './limits.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE, PROFILE_RESOURCES, CONDITIONAL_FORMATTING_RESOURCE, SUPPORTED_COMMANDS} from './profile.ts';
 import {TableBindings} from './table-bindings.ts';
 import {
-    WIRE_VERSION, WireError, canonicalize, sha256Canonical,
+    WIRE_VERSION, WireError, canonicalize,
     type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type Command, type FormatSpec,
     type FormulaExpression, type IfComparator, type IfScalar, type Json, type JsonObject, type Limits,
     type Literal, type OperandExpectation, type ProfileRef, type RangeSelector, type Request, type Response,
@@ -441,11 +443,11 @@ function command(value: Json, index: number): Command {
                             right: operandExpectation(rowObj.right, `${path}.expected_inputs[${i}].right`),
                         };
                     }
-                    const mapped: {[columnId: string]: OperandExpectation} = {};
-                    for (const [colId, opExp] of Object.entries(rowObj)) {
-                        mapped[colId] = operandExpectation(opExp, `${path}.expected_inputs[${i}].${colId}`);
-                    }
-                    return mapped;
+                    const entries = Object.entries(rowObj);
+                    if (entries.length === 0) throw new WireError('invalid_message', `${path}.expected_inputs[${i}] must be nonempty`);
+                    return Object.fromEntries(entries.map(([colId, expectation]) => [
+                        colId, operandExpectation(expectation, `${path}.expected_inputs[${i}].${colId}`),
+                    ]));
                 });
                 if (expectedInputs.length !== rowIds.length) {
                     throw new WireError('invalid_message', `${path}.expected_inputs must match row_ids length`);
@@ -793,16 +795,37 @@ function readRanges(session: UniverWorkbookSession, ranges: RangeSelector[], lim
     return ranges.map(({sheet_id, range}) => ({sheet_id, range, cells: rangeCells(range, limit).map(coord => session.readback(sheet_id, coord, position))}));
 }
 
-function readSparseRanges(session: UniverWorkbookSession, ranges: RangeSelector[], limit: number, position: number): {sheet_id: string; range: string; cells: CellReadback[]}[] {
+function readSparseRanges(
+    session: UniverWorkbookSession,
+    ranges: RangeSelector[],
+    limit: number,
+    position: number,
+    maxMessageBytes: number,
+    requestId: string,
+    baseSha: string,
+): {sheet_id: string; range: string; cells: CellReadback[]}[] {
     let cellsRemaining = limit;
-    // Leave room for the response envelope under the 8 MiB frame bound.
-    let bytesRemaining = 7 * 1024 * 1024;
+    const envelopeBytes = Buffer.byteLength(JSON.stringify({
+        version: 1,
+        request_id: requestId,
+        ok: true,
+        operation: 'read',
+        base_sha256: baseSha,
+        calculation: {state: 'ready', source_sha256: baseSha},
+        data: {ranges: ranges.map(({sheet_id, range}) => ({sheet_id, range, cells: []}))},
+    }) + '\n', 'utf8');
+    let bytesRemaining = maxMessageBytes - envelopeBytes;
+    if (bytesRemaining < 0) {
+        throw new WireError('limit_exceeded', SPARSE_FRAME_BUDGET_MESSAGE);
+    }
     return ranges.map(({sheet_id, range}) => {
         const {start, end} = parseRange(range);
+        let first = true;
         const cells = session.populatedCells(sheet_id, start, end, cellsRemaining).map(coord => {
             const cell = session.readback(sheet_id, coord, position);
-            bytesRemaining -= Buffer.byteLength(JSON.stringify(cell)) + 1;
-            if (bytesRemaining < 0) throw new WireError('limit_exceeded', 'projection read exceeds the frame budget');
+            bytesRemaining -= Buffer.byteLength(JSON.stringify(cell), 'utf8') + (first ? 0 : 1);
+            first = false;
+            if (bytesRemaining < 0) throw new WireError('limit_exceeded', SPARSE_FRAME_BUDGET_MESSAGE);
             return cell;
         });
         cellsRemaining -= cells.length;
@@ -899,12 +922,27 @@ function shiftCfResources(
     cfResOut.data = JSON.stringify(outMap);
 }
 
+export interface RuntimeByteLimits {
+    snapshotBytes?: number;
+    messageBytes?: number;
+}
+
 /**
  * Runs one decoded message. `profile`/`resources` are parameters only so that a test can
  * widen the allow-list and observe the second, post-save line of defence.
  */
-export async function runOperation(message: Json, profile: ProfileRef = WIRE_PROFILE, resources: readonly string[] = PROFILE_RESOURCES): Promise<Response> {
+export async function runOperation(
+    message: Json,
+    profile: ProfileRef = WIRE_PROFILE,
+    resources: readonly string[] = PROFILE_RESOURCES,
+    byteLimits?: RuntimeByteLimits,
+): Promise<Response> {
     const request = decodeRequest(message);
+    const resolvedLimits = (byteLimits?.snapshotBytes === undefined || byteLimits?.messageBytes === undefined)
+        ? parseRuntimeLimits()
+        : null;
+    const maxSnapshotBytes = byteLimits?.snapshotBytes ?? resolvedLimits!.snapshotBytes;
+    const maxMessageBytes = byteLimits?.messageBytes ?? resolvedLimits!.messageBytes;
     const ironcalcVerify = process.env.SHEETS_ENGINE_IRONCALC_VERIFY === '1' || request.ironcalc_verify === true;
     const limits: Limits = {
         max_commands: Math.min(request.limits?.max_commands ?? DEFAULT_LIMITS.max_commands, DEFAULT_LIMITS.max_commands),
@@ -914,7 +952,11 @@ export async function runOperation(message: Json, profile: ProfileRef = WIRE_PRO
     if (request.profile_id !== profile.id || canonicalize(request.workbook.profile) !== canonicalize(profile)) {
         throw new WireError('profile_mismatch', `runtime serves ${profile.id}`, {expected: profile.id, actual: request.workbook.profile.id});
     }
-    const baseSha = sha256Canonical(request.workbook);
+    const baseCanonical = canonicalize(request.workbook);
+    if (Buffer.byteLength(baseCanonical, 'utf8') > maxSnapshotBytes) {
+        throw new WireError('limit_exceeded', `workbook snapshot exceeds ${maxSnapshotBytes} bytes`);
+    }
+    const baseSha = createHash('sha256').update(baseCanonical, 'utf8').digest('hex');
     if (baseSha !== request.base.sha256) {
         throw new WireError('base_mismatch', 'workbook bytes do not match base.sha256', {expected: request.base.sha256, actual: baseSha});
     }
@@ -939,9 +981,17 @@ export async function runOperation(message: Json, profile: ProfileRef = WIRE_PRO
             return {
                 version: 1, request_id: request.request_id, ok: true, operation: 'read', base_sha256: baseSha,
                 calculation: {state: 'ready', source_sha256: baseSha},
-                data: {ranges: (request.selector.sparse ? readSparseRanges : readRanges)(
-                    session, request.selector.ranges, limits.max_cells_per_command, request.base.position,
-                )},
+                data: {ranges: request.selector.sparse
+                    ? readSparseRanges(
+                        session,
+                        request.selector.ranges,
+                        limits.max_cells_per_command,
+                        request.base.position,
+                        maxMessageBytes,
+                        request.request_id,
+                        baseSha,
+                    )
+                    : readRanges(session, request.selector.ranges, limits.max_cells_per_command, request.base.position)},
             };
         }
         const checked: Written[] = [];
@@ -971,7 +1021,11 @@ export async function runOperation(message: Json, profile: ProfileRef = WIRE_PRO
         }
         const preserved = assertResourcesPreserved(request.workbook.native, native);
         const candidate: WorkbookV2 = {format_version: 2, profile: request.workbook.profile, native, tables: bindings.toJSON()};
-        const candidateSha = sha256Canonical(candidate);
+        const candidateCanonical = canonicalize(candidate);
+        if (Buffer.byteLength(candidateCanonical, 'utf8') > maxSnapshotBytes) {
+            throw new WireError('limit_exceeded', `candidate workbook exceeds ${maxSnapshotBytes} bytes`);
+        }
+        const candidateSha = createHash('sha256').update(candidateCanonical, 'utf8').digest('hex');
         const cells = request.operation === 'apply'
             ? checked.map(item => session.readback(item.sheet_id, item.coord))
             : readRanges(session, request.selector.ranges, limits.max_cells_per_command).flatMap(range => range.cells);

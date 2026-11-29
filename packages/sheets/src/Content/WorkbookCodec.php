@@ -16,6 +16,7 @@ use Vaulter\Media\Contracts\Cas\BlobPins;
 use Vaulter\Media\Contracts\Cas\BlobStore;
 use Vaulter\Media\ValueObjects\Cas\BlobScope;
 use Vaulter\Schema\SchemaHelpers;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Runtime\CanonicalJson;
@@ -84,9 +85,7 @@ final class WorkbookCodec implements ManagedDocumentCodec
 
     public function maxSizeBytes(): int
     {
-        $limit = config('vaulter-sheets.max_snapshot_bytes', 7 * 1024 * 1024);
-
-        return is_int($limit) && $limit > 0 ? $limit : 7 * 1024 * 1024;
+        return WorkbookLimits::fromConfig()->snapshotBytes;
     }
 
     /**
@@ -195,12 +194,13 @@ final class WorkbookCodec implements ManagedDocumentCodec
             throw new WorkbookProblem('snapshot_unavailable', 503);
         }
         try {
-            $compressed = stream_get_contents($stream, $this->maxSizeBytes() + 65_536);
-            $bytes = is_string($compressed) ? @gzdecode($compressed, $this->maxSizeBytes()) : false;
+            $maxBytes = $this->maxSizeBytes();
+            $compressed = stream_get_contents($stream, $maxBytes + 65_536);
+            $bytes = is_string($compressed) ? @gzdecode($compressed, $maxBytes) : false;
         } finally {
             fclose($stream);
         }
-        if ($bytes === false || !hash_equals($content->contentHash(), hash('sha256', $bytes))) {
+        if (!is_string($bytes) || strlen($bytes) > $maxBytes || !hash_equals($content->contentHash(), hash('sha256', $bytes))) {
             throw new WorkbookProblem('snapshot_unavailable', 503);
         }
         $decoded = StrictJson::decode($bytes);

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Exchange;
 
 use stdClass;
+use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
@@ -34,9 +35,13 @@ final class ExchangeWire
             $payload = $decoded;
             $meta->input_b64 = '';
         }
+        $limits = WorkbookLimits::fromConfig();
         $metaJson = CanonicalJson::encode($meta);
+        if (strlen($metaJson) > $limits->metadataReserveBytes()) {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
         $frame = 'VX01'.pack('N', strlen($metaJson)).$metaJson.$payload;
-        if (strlen($frame) > self::limit()) {
+        if (strlen($frame) > $limits->messageBytes) {
             throw new WorkbookProblem('limit_exceeded', 413);
         }
 
@@ -45,14 +50,13 @@ final class ExchangeWire
 
     public static function limit(): int
     {
-        $limit = config('vaulter-sheets.max_message_bytes', 64 * 1024 * 1024);
-
-        return is_int($limit) && $limit > 0 ? $limit : 64 * 1024 * 1024;
+        return WorkbookLimits::fromConfig()->messageBytes;
     }
 
     public static function response(string $line, stdClass $request): stdClass
     {
-        if (strlen($line) > self::limit()) {
+        $limits = WorkbookLimits::fromConfig();
+        if (strlen($line) > $limits->messageBytes) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
         if (str_starts_with($line, 'VX01')) {
@@ -63,6 +67,9 @@ final class ExchangeWire
             $metaLen = is_array($unpacked) && isset($unpacked['len']) && is_int($unpacked['len']) ? $unpacked['len'] : 0;
             if ($metaLen < 2 || 8 + $metaLen > strlen($line)) {
                 throw new WorkbookProblem('runtime_failed', 503);
+            }
+            if ($metaLen > $limits->metadataReserveBytes()) {
+                throw new WorkbookProblem('limit_exceeded', 413);
             }
             $metaJson = substr($line, 8, $metaLen);
             $payload = substr($line, 8 + $metaLen);
