@@ -20,7 +20,7 @@ beforeEach(function (): void {
     $drive = Vaulter::drive(DriveTestHelpers::host())->model();
     $this->context = DriveContext::system($drive, 'formula-addition-test');
     $runtime = dirname(__DIR__, 3).'/runtime';
-    config(['vaulter-sheets.runtime_command' => ['node', $runtime.'/dist/cli.js']]);
+    config(['vaulter-sheets.runtime_command' => ['node', $runtime.'/src/cli.ts']]);
     $this->fixture = $runtime.'/tests/fixtures/';
     $this->node = $this->postJson(V1::url('drives/'.$drive->getKey().'/documents'), [
         'name' => 'Budget', 'type' => 'vaulter/spreadsheet',
