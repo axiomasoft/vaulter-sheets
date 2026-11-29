@@ -441,11 +441,11 @@ function command(value: Json, index: number): Command {
                             right: operandExpectation(rowObj.right, `${path}.expected_inputs[${i}].right`),
                         };
                     }
-                    const mapped: {[columnId: string]: OperandExpectation} = {};
-                    for (const [colId, opExp] of Object.entries(rowObj)) {
-                        mapped[colId] = operandExpectation(opExp, `${path}.expected_inputs[${i}].${colId}`);
-                    }
-                    return mapped;
+                    const entries = Object.entries(rowObj);
+                    if (entries.length === 0) throw new WireError('invalid_message', `${path}.expected_inputs[${i}] must be nonempty`);
+                    return Object.fromEntries(entries.map(([colId, expectation]) => [
+                        colId, operandExpectation(expectation, `${path}.expected_inputs[${i}].${colId}`),
+                    ]));
                 });
                 if (expectedInputs.length !== rowIds.length) {
                     throw new WireError('invalid_message', `${path}.expected_inputs must match row_ids length`);

@@ -97,11 +97,13 @@ final class WorkbookFormulaDependencies
                     $rightContent = self::content(($row->{(string) ($columns[$rightId] - 1)} ?? null) instanceof stdClass ? $row->{(string) ($columns[$rightId] - 1)} : null);
                     if (is_array($expectedInputs)) {
                         $expectedRow = $expectedInputs[$index] ?? null;
-                        $expLeft = $expectedRow instanceof stdClass && ($expectedRow->left ?? null) instanceof stdClass ? ($expectedRow->left->content ?? null) : null;
-                        $expRight = $expectedRow instanceof stdClass && ($expectedRow->right ?? null) instanceof stdClass ? ($expectedRow->right->content ?? null) : null;
-                        if (!$expectedRow instanceof stdClass
-                            || !self::matchesContent($leftContent, $expLeft)
-                            || !self::matchesContent($rightContent, $expRight)) {
+                        $positional = $expectedRow instanceof stdClass
+                            && (property_exists($expectedRow, 'left') || property_exists($expectedRow, 'right'));
+                        $left = $expectedRow instanceof stdClass ? ($expectedRow->{($positional ? 'left' : $leftId)} ?? null) : null;
+                        $right = $expectedRow instanceof stdClass ? ($expectedRow->{($positional ? 'right' : $rightId)} ?? null) : null;
+                        if (!$left instanceof stdClass || !$right instanceof stdClass
+                            || !self::matchesContent($leftContent, $left->content ?? null)
+                            || !self::matchesContent($rightContent, $right->content ?? null)) {
                             throw new WorkbookProblem('version_conflict', 409, ['reason' => 'input_precondition_failed', 'row_id' => $id]);
                         }
                     }

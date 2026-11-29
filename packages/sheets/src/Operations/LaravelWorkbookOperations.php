@@ -19,6 +19,7 @@ use Vaulter\Drive\Operations\NodeEditAccess;
 use Vaulter\Sheets\Actions\CommitWorkbookCommand;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
+use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
@@ -34,7 +35,7 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
  * @phpstan-import-type ProjectionHead from ReadCellProjection
  * @phpstan-import-type Rectangle from ReadCellProjection
  */
-final readonly class LaravelWorkbookOperations implements WorkbookOperations, WorkbookRangeReader
+final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader
 {
     public function __construct(
         private DocumentsManager $documents,
@@ -281,6 +282,17 @@ final readonly class LaravelWorkbookOperations implements WorkbookOperations, Wo
         }
 
         return $runs;
+    }
+
+    public function prepareAddition(
+        DriveContext $context,
+        string $node,
+        string $table,
+        string $destination,
+        string $left,
+        string $right,
+    ): array {
+        return $this->prepareFormula($context, $node, $table, $destination, $left, $right, 'fixed_members', 'add');
     }
 
     /**

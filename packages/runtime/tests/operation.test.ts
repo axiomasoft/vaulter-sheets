@@ -441,3 +441,60 @@ test('shifts value-based CF ranges on structural ops, allows untouched-sheet CF,
         assert.ok(resList.some(r => r.name === 'SHEET_HYPER_LINK_PLUGIN'));
     }
 });
+
+function budgetAddition(left: string, right: string): JsonObject {
+    const input = request('apply');
+    const workbook = JSON.parse(readFileSync(new URL('./fixtures/budget-v2.json', import.meta.url), 'utf8'));
+    const command = JSON.parse(readFileSync(new URL('./fixtures/owner-add.json', import.meta.url), 'utf8'));
+    if (left !== 'rent' && right !== 'rent') workbook.tables[0].columns[2].column_id = 'left';
+    if (left === 'right' || right === 'right') workbook.tables[0].columns[3].column_id = 'right';
+    command.expression = {op: 'add', left_column_id: left, right_column_id: right};
+    const reserved = [left, right].some(id => id === 'left' || id === 'right');
+    command.expected_inputs = command.expected_inputs.map((row: Record<string, JsonObject>) => {
+        const operand = (id: string) => row[id === 'left' ? 'rent' : id === 'right' ? 'utilities' : id];
+        return reserved ? {left: operand(left), right: operand(right)} : {[left]: operand(left), [right]: operand(right)};
+    });
+    input.workbook = workbook;
+    (input.base as JsonObject).sha256 = sha256Canonical(workbook);
+    input.commands = [command];
+    return input;
+}
+
+for (const [left, right, formula, values] of [
+    ['left', 'left', '=C2+C2', [800, 700]],
+    ['right', 'rent', '=D2+C2', [450, 390]],
+    ['right', 'left', '=D2+C2', [450, 390]],
+    ['rent', 'rent', '=C2+C2', [800, 700]],
+    ['rent', 'utilities', '=C2+D2', [450, 390]],
+] as const) {
+    test(`adds budget columns ${left}+${right} by stable ID`, async () => {
+        const input = budgetAddition(left, right);
+        const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+        assert.ok(result.ok && result.operation === 'apply', JSON.stringify(result));
+        assert.deepEqual(result.checks.cells.map(cell => cell.a1), ['E2', 'E3']);
+        assert.equal(result.checks.cells[0].formula, formula);
+        assert.deepEqual(result.checks.cells.map(cell => cell.value), values);
+        const read = {...input, operation: 'read', workbook: result.workbook,
+            base: {...input.base as JsonObject, sha256: result.candidate_sha256},
+            selector: {ranges: [{sheet_id: 'budget', range: 'E4:F4'}]},
+        };
+        Reflect.deleteProperty(read, 'commands');
+        const march = await processFrame(Buffer.from(JSON.stringify(read) + '\n'));
+        assert.ok(march.ok && march.operation === 'read', JSON.stringify(march));
+        assert.deepEqual(march.data.ranges[0].cells.map(cell => cell.value), [77, 88]);
+    });
+}
+
+test('rejects ambiguous or swapped binary expectations before writing', async () => {
+    const input = budgetAddition('right', 'left');
+    const command = (input.commands as JsonObject[])[0];
+    const [first, second] = command.expected_inputs as JsonObject[];
+    const invalidExpectations: JsonObject[] = [{}, {left: first.left}];
+    for (const invalid of invalidExpectations) {
+        command.expected_inputs = [invalid, second];
+        assert.throws(() => decodeRequest(input), {code: 'invalid_message'});
+    }
+    command.expected_inputs = [{left: first.right, right: first.left}, second];
+    const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.equal(result.ok ? null : result.error.code, 'precondition_failed');
+});

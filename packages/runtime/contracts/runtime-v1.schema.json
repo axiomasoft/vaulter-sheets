@@ -233,6 +233,8 @@
                   },
                   {
                     "type": "object",
+                    "minProperties": 1,
+                    "propertyNames": {"not": {"enum": ["left", "right"]}},
                     "additionalProperties": {"$ref": "#/$defs/operandExpectation"}
                   }
                 ]

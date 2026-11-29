@@ -115,7 +115,7 @@ final readonly class CommitWorkbookCommand
                     }
                     $dependencies = $digest;
                 }
-                [$prepared, , $response] = $this->candidate->apply($context, $base->content, $workbook, $baseMarker, $command, $id);
+                [$prepared, $applied, $response] = $this->candidate->apply($context, $base->content, $workbook, $baseMarker, $command, $id);
             } catch (WorkbookProblem|InvalidDocumentContentException $error) {
                 $problem = $error instanceof WorkbookProblem ? $error : new WorkbookProblem('runtime_failed', 503);
                 if ($problem->status >= 500) {
@@ -139,7 +139,14 @@ final readonly class CommitWorkbookCommand
                 }
             }
             $structural = array_values(array_unique($structural));
-            $result = $this->finalize($context, $node, $id, $token, $baseMarker, null, $prepared, $response, $receipt, $structural);
+            try {
+                $result = $this->finalize($context, $node, $id, $token, $baseMarker, null, $prepared, $response, $receipt, $structural, $command, $applied);
+            } catch (WorkbookProblem $problem) {
+                if ($problem->problem === 'runtime_failed') {
+                    $this->release($context, $node, $id, $token);
+                }
+                throw $problem;
+            }
             if ($result !== null) {
                 return $result;
             }
@@ -181,12 +188,14 @@ final readonly class CommitWorkbookCommand
         ?stdClass $response,
         string $receipt,
         array $structural,
+        ?WorkbookCommand $command = null,
+        ?WorkbookContent $applied = null,
     ): ?array {
         $replaySeconds = $this->intConfig('vaulter-sheets.replay_seconds', 86_400);
         $evidenceSeconds = $this->intConfig('vaulter-sheets.evidence_seconds', 86_400);
 
         /** @var array<string, mixed>|null $finalized */
-        $finalized = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($id, $token, $base, $problem, $content, $response, $receipt, $structural, $replaySeconds, $evidenceSeconds): ?array {
+        $finalized = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($id, $token, $base, $problem, $content, $response, $receipt, $structural, $command, $applied, $replaySeconds, $evidenceSeconds): ?array {
             $state = $locked->snapshot();
             $db = $locked->connection();
             $row = $this->records($db)->where('id', $id)->lockForUpdate()->first();
@@ -205,6 +214,15 @@ final readonly class CommitWorkbookCommand
             if ($problem === null) {
                 if (!$content instanceof DocumentContent || !$response instanceof stdClass) {
                     throw new WorkbookProblem('runtime_failed', 503);
+                }
+                $formula = $command?->commands[0] ?? null;
+                $expression = $formula->expression ?? null;
+                if ($command !== null && count($command->commands) === 1 && $formula instanceof stdClass
+                    && ($formula->kind ?? null) === 'fill_formula' && $expression instanceof stdClass && ($expression->op ?? null) === 'add') {
+                    if ($applied === null || !$response->checks instanceof stdClass) {
+                        throw new WorkbookProblem('runtime_failed', 503);
+                    }
+                    $response->checks->formula_bindings = WorkbookFormulaBindings::capture($formula, $applied->value(), $response);
                 }
                 $next = $locked->replace($content, $state->position);
             } else {
