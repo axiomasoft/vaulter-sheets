@@ -14,6 +14,7 @@ use Vaulter\Sheets\Actions\CommitWorkbookCommand;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Runtime\StrictJson;
+use Vaulter\Sheets\Support\HostKeyIdentity;
 
 final class RunWorkbookCommand implements ShouldBeUnique, ShouldQueue
 {
@@ -57,10 +58,10 @@ final class RunWorkbookCommand implements ShouldBeUnique, ShouldQueue
         $resolver->run($tenantId, $projectScope, $subjectType, $subjectId, $nodeId,
             static function (DriveContext $context) use ($tenantId, $projectScope, $subjectType, $subjectId, $nodeId, $ifMatch, $intent, $commit): void {
                 $actor = $context->actor->ref();
-                $ctxTenant = $context->operation->tenant->id ?? '0';
-                if ($ctxTenant !== $tenantId
+                if (!HostKeyIdentity::matches($context->operation->tenant->id, $tenantId)
                     || $context->operation->scope->kind.':'.$context->operation->scope->id !== $projectScope
-                    || $actor->type !== $subjectType || (string) ($actor->id ?? 0) !== $subjectId) {
+                    || ($actor->type ?? '') !== $subjectType
+                    || !HostKeyIdentity::matches($actor->id, $subjectId)) {
                     return;
                 }
                 $commit->execute($context, $nodeId, WorkbookCommand::fromWire($intent, $ifMatch));

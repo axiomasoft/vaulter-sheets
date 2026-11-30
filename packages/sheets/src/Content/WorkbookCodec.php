@@ -21,6 +21,7 @@ use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
+use Vaulter\Support\CheckedStream;
 
 final class WorkbookCodec implements ManagedDocumentCodec
 {
@@ -162,13 +163,18 @@ final class WorkbookCodec implements ManagedDocumentCodec
             throw new WorkbookProblem('runtime_failed', 503);
         }
         try {
-            fwrite($stream, $compressed);
-            rewind($stream);
+            if (fwrite($stream, $compressed) !== strlen($compressed) || !fflush($stream) || !rewind($stream)) {
+                throw new WorkbookProblem('runtime_failed', 503);
+            }
             $blob = $this->blobs->commit($stream, BlobScope::forUpload(
                 'tenant', $context->operation->tenant->id, $context->operation->scope->id,
             ));
+            CheckedStream::closeWrite($stream, 'workbook-codec');
+            $stream = null;
         } finally {
-            fclose($stream);
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
         }
         $workbook = $this->requireContent($content)->value();
 

@@ -1,10 +1,10 @@
 CREATE TABLE v_sheets_commands (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
     document_id uuid NOT NULL REFERENCES v_documents(id) ON DELETE CASCADE,
-    tenant_id bigint NOT NULL,
+    tenant_id varchar(64) NOT NULL,
     project_scope text NOT NULL CHECK (octet_length(project_scope) BETWEEN 1 AND 255),
     subject_type text NOT NULL CHECK (octet_length(subject_type) BETWEEN 1 AND 120),
-    subject_id bigint NOT NULL,
+    subject_id varchar(64) NOT NULL,
     command_id text NOT NULL CHECK (octet_length(command_id) BETWEEN 1 AND 255),
     fingerprint text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
     generation bigint NOT NULL CHECK (generation >= 0),

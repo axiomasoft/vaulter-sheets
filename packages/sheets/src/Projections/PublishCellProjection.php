@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Projections;
 
+use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Str;
@@ -24,6 +25,7 @@ use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
 use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Events\CellProjectionReady;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Support\WorkbookClock;
@@ -40,6 +42,7 @@ final readonly class PublishCellProjection implements OutboxConsumer
         private WorkbookRuntime $runtime,
         private ReadCellProjection $projections,
         private MetricsRecorder $metrics,
+        private ?Dispatcher $events = null,
     ) {}
 
     public function id(): string
@@ -99,7 +102,7 @@ final readonly class PublishCellProjection implements OutboxConsumer
             return $this->canPublish($marker, $ready['marker']);
         }
 
-        return $this->metrics->timing('projection_build', function () use ($db, $document, $marker): bool {
+        return $this->metrics->timing('projection_build', function () use ($db, $node, $document, $marker): bool {
             $payload = $db->table($this->schema->table('document_payloads'))->useWritePdo()
                 ->where('document_id', $document)->where('content_hash', $marker->sha256)->value('content');
             $raw = is_string($payload) ? StrictJson::decode($payload) : null;
@@ -123,9 +126,10 @@ final readonly class PublishCellProjection implements OutboxConsumer
                 'locale' => $locale, 'state' => 'building',
             ]));
 
+            $newlyPublished = false;
             try {
                 $this->build($build, $snapshot, $native, $marker);
-                $published = $this->database->transaction(function (Connection $db) use ($document, $build, $marker): bool {
+                $published = $this->database->transaction(function (Connection $db) use ($document, $build, $marker, &$newlyPublished): bool {
                     // This is the same document row locked by writers. Read the marker after acquiring it.
                     $locked = $db->table($this->schema->table('documents'))->where('id', $document)->lockForUpdate()->first(['id']);
                     $current = $locked === null ? null : $this->source($db, 'id', $document);
@@ -145,6 +149,7 @@ final readonly class PublishCellProjection implements OutboxConsumer
                     $this->projections->table($db, 'heads')->upsert([
                         'document_id' => $document, 'build_id' => $build, 'build_state' => 'ready', 'published_at' => $now,
                     ], ['document_id'], ['build_id', 'build_state', 'published_at']);
+                    $newlyPublished = true;
 
                     return true;
                 });
@@ -159,6 +164,19 @@ final readonly class PublishCellProjection implements OutboxConsumer
                                 ->where('created_at', '<', WorkbookClock::futureTimestamp($db, -86_400))))
                         ->delete();
                 });
+            }
+
+            if ($published && $newlyPublished && $this->events !== null) {
+                $event = new CellProjectionReady(
+                    nodeId: $node,
+                    documentId: $document,
+                    buildId: $build,
+                    generation: $marker->generation,
+                    position: $marker->position,
+                    sha256: $marker->sha256,
+                );
+                $this->events->dispatch($event);
+                $this->events->dispatch('vaulter.sheets.projection_ready', [$event]);
             }
 
             return $published;

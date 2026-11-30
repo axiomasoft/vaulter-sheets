@@ -14,6 +14,7 @@ use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
+use Vaulter\Sheets\Support\HostKeyIdentity;
 
 final class RunWorkbookExchange implements ShouldBeUnique, ShouldQueue
 {
@@ -75,10 +76,10 @@ final class RunWorkbookExchange implements ShouldBeUnique, ShouldQueue
             $node,
             static function (DriveContext $context) use ($jobId, $tenantId, $projectScope, $subjectType, $subjectId, $exchange): void {
                 $actor = $context->actor->ref();
-                if (($context->operation->tenant->id ?? '0') !== $tenantId
+                if (!HostKeyIdentity::matches($context->operation->tenant->id, $tenantId)
                     || $context->operation->scope->kind.':'.$context->operation->scope->id !== $projectScope
                     || ($actor->type ?? '') !== $subjectType
-                    || (string) ($actor->id ?? 0) !== $subjectId) {
+                    || !HostKeyIdentity::matches($actor->id, $subjectId)) {
                     return;
                 }
                 $exchange->process($jobId, $context);

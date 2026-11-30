@@ -4,6 +4,7 @@ import {createServer, type IncomingMessage} from 'node:http';
 import {BlockList, isIP} from 'node:net';
 import {pathToFileURL} from 'node:url';
 import {WebSocket, WebSocketServer} from 'ws';
+import {DEFAULT_CONTROL_CHANNEL, startRedisControlSubscriber, type ControlMessage, type RedisControlSubscription} from './control.ts';
 import {PROTOCOL, WEBSOCKET_SUBPROTOCOL, position, record, type ServerMessage, type WorkbookDeltaPayload, type WorkbookDeltaUpdate, type WorkbookPresence, type WorkbookPresenceSelection, type WorkbookReceipt, type WorkbookRoomMarker, type WorkbookRoomState} from './protocol.ts';
 import {applyDeltaPayload, replay} from './replay.ts';
 
@@ -60,6 +61,10 @@ interface Options {
     pendingPerAddress?: number;
     /** Proxies (addresses or CIDR subnets) whose X-Forwarded-For names the client; others are the client. */
     trustedProxies?: readonly string[];
+    /** Redis/Valkey URL for instant revocation control fan-out via vaulter:collab:control. */
+    redisUrl?: string;
+    /** Control pub/sub channel name (defaults to vaulter:collab:control). */
+    controlChannel?: string;
 }
 
 /** A BlockList of addresses and CIDR subnets (`10.0.0.0/8`, `fd00::/8`); throws on an entry that is neither. */
@@ -163,6 +168,8 @@ interface Room {
     refreshInFlight?: Promise<void>;
     /** A pollRoom() pass is running; its reads are sequential, so the timer must not start a second one between them. */
     polling?: boolean;
+    /** A control notification arrived while a poll pass was running; schedule an immediate follow-up pass. */
+    recheckRequested?: boolean;
     /** A presence broadcast is scheduled (AWARENESS_INTERVAL_MS); later changes ride on it. */
     awarenessTimer?: NodeJS.Timeout;
     idleStreak: number;
@@ -281,7 +288,7 @@ export function createRealtimeServer(options: Options) {
             peer.socket.close(4409, failure.code);
         } else if (failure.code === 'incompatible_binding') {
             peer.socket.close(4412, failure.code);
-        } else if (failure.status === 401 || failure.status === 404) {
+        } else if (failure.status === 401 || failure.status === 403 || failure.status === 404) {
             peer.socket.close(4403, 'Room access ended');
         } else if (commandId !== undefined) {
             send(peer, {type: 'error', command_id: commandId, code: failure.code, retryable: failure.status >= 500 || failure.code === 'base_moved'});
@@ -555,6 +562,59 @@ export function createRealtimeServer(options: Options) {
             }
         } finally {
             room.polling = false;
+            if (room.recheckRequested) {
+                room.recheckRequested = false;
+                void pollRoom(roomId, room);
+            }
+        }
+    }
+
+    function peerMatchesControl(roomId: string, peer: Peer, message: ControlMessage): boolean {
+        if (message.type === 'wakeup') {
+            if (!message.document_id) return true;
+            return roomId.includes(message.document_id);
+        }
+        if (message.scope === 'global' || message.drive_id === null || message.drive_id === undefined) {
+            return true;
+        }
+        let driveId: string | null = null;
+        let nodeId: string | null = null;
+        const parts = roomId.split('.');
+        if (parts.length >= 5 && parts[0] === 'vaulter' && parts[1] === 'documents') {
+            driveId = parts[2] ?? null;
+            nodeId = parts[3] ?? null;
+        }
+        const payload = peer.token.split('.')[1];
+        if (payload !== undefined) {
+            try {
+                const claims: unknown = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+                if (record(claims)) {
+                    if (typeof claims.drive_id === 'string') driveId = claims.drive_id;
+                    if (typeof claims.node_id === 'string') nodeId = claims.node_id;
+                    else if (typeof claims.doc === 'string') nodeId = claims.doc;
+                }
+            } catch { /* opaque or non-JWT token; fall back to matching all rooms */ }
+        }
+        if (driveId !== null && driveId !== message.drive_id) return false;
+        if (message.scope === 'node' && typeof message.node_id === 'string' && nodeId !== null && nodeId !== message.node_id) {
+            return false;
+        }
+        return true;
+    }
+
+    function handleControl(message: ControlMessage): void {
+        for (const [roomId, room] of rooms) {
+            const matched = Array.from(room.peers).some(peer => !peer.opening && peer.socket.readyState === WebSocket.OPEN && peerMatchesControl(roomId, peer, message));
+            if (!matched) continue;
+            for (const peer of room.peers) {
+                peer.checkedAt = 0;
+            }
+            room.nextPollAt = 0;
+            if (room.polling) {
+                room.recheckRequested = true;
+            } else {
+                void pollRoom(roomId, room);
+            }
         }
     }
 
@@ -757,8 +817,12 @@ export function createRealtimeServer(options: Options) {
         }
     }, Math.min(baseRefreshMs, 1_000));
     timer.unref();
-    server.on('close', () => { clearInterval(timer); sockets.close(); });
-    return {server, close: () => { for (const socket of sockets.clients) socket.terminate(); server.close(); }};
+    let control: RedisControlSubscription | undefined;
+    if (options.redisUrl) {
+        control = startRedisControlSubscriber(options.redisUrl, options.controlChannel ?? DEFAULT_CONTROL_CHANNEL, handleControl);
+    }
+    server.on('close', () => { clearInterval(timer); control?.close(); sockets.close(); });
+    return {server, close: () => { control?.close(); for (const socket of sockets.clients) socket.terminate(); server.close(); }};
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -767,8 +831,10 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     const port = Number(process.env.PORT ?? 3101);
     const pendingPerAddress = Number(process.env.SHEETS_REALTIME_PENDING_PER_ADDRESS ?? DEFAULT_PENDING_PER_ADDRESS);
     const trustedProxies = (process.env.SHEETS_REALTIME_TRUSTED_PROXIES ?? '').split(',').map(entry => entry.trim()).filter(entry => entry !== '');
+    const redisUrl = process.env.VAULTER_COLLAB_CONTROL_REDIS_URL ?? process.env.VAULTER_COLLAB_REDIS_URL ?? process.env.SHEETS_REALTIME_REDIS_URL;
+    const controlChannel = process.env.VAULTER_COLLAB_CONTROL_CHANNEL ?? DEFAULT_CONTROL_CHANNEL;
     if (!ownerUrl || !tokenFile || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid realtime configuration');
-    const application = createRealtimeServer({ownerUrl, ownerToken: readFileSync(tokenFile, 'utf8').trim(), pendingPerAddress, trustedProxies});
+    const application = createRealtimeServer({ownerUrl, ownerToken: readFileSync(tokenFile, 'utf8').trim(), pendingPerAddress, trustedProxies, redisUrl: redisUrl || undefined, controlChannel});
     application.server.listen(port, '0.0.0.0');
     process.once('SIGTERM', application.close);
     process.once('SIGINT', application.close);

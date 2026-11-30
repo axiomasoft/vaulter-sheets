@@ -6,6 +6,7 @@ namespace Vaulter\Sheets\Exchange;
 
 use LibXMLError;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Support\CheckedStream;
 use XMLReader;
 use ZipArchive;
 
@@ -76,9 +77,7 @@ final class ZipArchiveGuard
         }
 
         try {
-            if (file_put_contents($tmp, $bytes) !== strlen($bytes)) {
-                throw new WorkbookProblem('runtime_failed', 503);
-            }
+            CheckedStream::writeFile($tmp, $bytes);
 
             $zip = new ZipArchive;
             $opened = $zip->open($tmp, ZipArchive::RDONLY | ZipArchive::CHECKCONS);

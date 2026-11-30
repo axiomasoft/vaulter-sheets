@@ -10,7 +10,7 @@ import {gunzipSync} from 'node:zlib';
 import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {processFrame} from '../src/frame.ts';
 import {parseRuntimeLimits} from '../src/limits.ts';
-import {decodeRequest} from '../src/operation.ts';
+import {decodeRequest, shiftRefRange} from '../src/operation.ts';
 import {canonicalize, sha256Canonical, type JsonObject} from '../src/protocol.ts';
 import {DEFAULT_LIMITS, WIRE_PROFILE} from '../src/profile.ts';
 import {createRuntimeHttpServer} from '../src/server.ts';
@@ -941,4 +941,12 @@ test('returns HTTP 200 at M=13993 and HTTP 413 at M=13992 (while keeping CLI wir
     } finally {
         await overServer.close();
     }
+});
+
+test('shiftRefRange shifts row and column intervals cleanly and drops fully deleted ranges', () => {
+    const base = {startRow: 2, endRow: 5, startColumn: 1, endColumn: 4, rangeType: 0};
+    assert.deepEqual(shiftRefRange(base, 'row', 1, 2, true), {startRow: 4, endRow: 7, startColumn: 1, endColumn: 4, rangeType: 0});
+    assert.deepEqual(shiftRefRange(base, 'row', 3, 2, true), {startRow: 2, endRow: 7, startColumn: 1, endColumn: 4, rangeType: 0});
+    assert.deepEqual(shiftRefRange(base, 'column', 2, 1, false), {startRow: 2, endRow: 5, startColumn: 1, endColumn: 3, rangeType: 0});
+    assert.equal(shiftRefRange(base, 'row', 2, 4, false), null);
 });

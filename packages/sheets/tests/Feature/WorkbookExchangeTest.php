@@ -399,8 +399,21 @@ it('imports and exports CSV with dialect fidelity, safe literal "=" handling, fo
     $csvDownload = $this->get($url.'/exchanges/'.$expCsvId.'/download')->assertOk();
     $csvDownload->assertHeader('X-Content-Type-Options', 'nosniff');
     $exportedText = $csvDownload->streamedContent();
-    expect($exportedText)->toContain("00123;\"line1\nline2\";-42;'=1+1;-84\r\n")
-        ->and($exportedText)->toContain("9007199254740993;\"plain;text\";100;'@tag");
+    expect($exportedText)->toContain("00123;\"line1\nline2\";-42;\"\t=1+1\";-84\r\n")
+        ->and($exportedText)->toContain("9007199254740993;\"plain;text\";100;\"\t@tag");
+
+    $expSingleQuoteCsvId = (string) $this->postJson($url.'/exchanges', [
+        'request_key' => 'exp-csv-single-quote',
+        'kind' => 'export',
+        'format' => 'csv',
+        'source' => ['generation' => $updated->json('data.marker.generation'), 'position' => $updated->json('data.marker.position')],
+        'options' => ['delimiter' => ';', 'line_ending' => "\r\n", 'formula_injection_mode' => 'SingleQuote'],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+
+    $singleQuoteText = $this->get($url.'/exchanges/'.$expSingleQuoteCsvId.'/download')->assertOk()->streamedContent();
+    expect($singleQuoteText)->toContain("00123;\"line1\nline2\";-42;\"'=1+1\";-84\r\n")
+        ->and($singleQuoteText)->toContain("9007199254740993;\"plain;text\";100;\"'@tag\"");
 });
 
 it('blocks unsafe ZIP archives including traversal, symlinks, zip-bombs, XXE and disallowed external rels before execution', function (): void {
