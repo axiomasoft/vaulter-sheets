@@ -24,7 +24,24 @@ it('accepts a typed optional IronCalc comparison and rejects malformed diagnosti
     expect(fn (): stdClass => RuntimeWire::response($frame($report), $request))->toThrow(WorkbookProblem::class, 'runtime_failed');
 });
 
-it('preserves overridable WorkbookRuntime and WorkbookExchangeRuntime SPI bindings', function (): void {
-    expect(interface_exists(\Vaulter\Sheets\Contracts\WorkbookRuntime::class))->toBeTrue()
-        ->and(interface_exists(\Vaulter\Sheets\Contracts\WorkbookExchangeRuntime::class))->toBeTrue();
+it('preserves transient host WorkbookRuntime SPI bindings across VaulterSheetsServiceProvider registration', function (): void {
+    $app = new \Illuminate\Foundation\Application(sys_get_temp_dir().'/vaulter-sheets-spi-'.bin2hex(random_bytes(4)));
+    $app->instance('config', new \Illuminate\Config\Repository([]));
+    $app->bind(\Vaulter\Sheets\Contracts\WorkbookRuntime::class, static fn (): \Vaulter\Sheets\Contracts\WorkbookRuntime => new class implements \Vaulter\Sheets\Contracts\WorkbookRuntime
+    {
+        public function exchange(stdClass $request): stdClass
+        {
+            return new stdClass;
+        }
+    });
+    $preResolved = $app->make(\Vaulter\Sheets\Contracts\WorkbookRuntime::class);
+
+    $provider = new \Vaulter\Sheets\VaulterSheetsServiceProvider($app);
+    $provider->register();
+    $app->boot();
+
+    expect($app->isShared(\Vaulter\Sheets\Contracts\WorkbookRuntime::class))->toBeFalse()
+        ->and($app->make(\Vaulter\Sheets\Contracts\WorkbookRuntime::class))->not->toBe($preResolved)
+        ->and($app->make(\Vaulter\Sheets\Contracts\WorkbookRuntime::class))
+        ->not->toBe($app->make(\Vaulter\Sheets\Contracts\WorkbookRuntime::class));
 });

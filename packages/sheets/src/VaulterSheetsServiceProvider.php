@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vaulter\Sheets;
 
 use Closure;
+use Illuminate\Container\Container as LaravelContainer;
 use Illuminate\Support\ServiceProvider;
 use Override;
 use Packman\Attributes\Api;
@@ -28,7 +29,7 @@ final class VaulterSheetsServiceProvider extends ServiceProvider
 {
     use OffersModules;
 
-    /** @var array<class-string, array{instance: ?object, binding: ?array{concrete: Closure, shared: bool}}> */
+    /** @var array<class-string, array<string, mixed>> */
     private array $capturedHostBindings = [];
 
     private bool $hostBindingsCaptured = false;
@@ -77,12 +78,43 @@ final class VaulterSheetsServiceProvider extends ServiceProvider
 
             $this->hostBindingsCaptured = true;
             $bindings = $this->app->getBindings();
+            $hasInstance = Closure::bind(
+                fn (string $abstract): bool => array_key_exists($abstract, $this->instances),
+                $this->app,
+                LaravelContainer::class,
+            );
+            $readInstance = Closure::bind(
+                fn (string $abstract): mixed => $this->instances[$abstract] ?? null,
+                $this->app,
+                LaravelContainer::class,
+            );
+            $isScoped = Closure::bind(
+                fn (string $abstract): bool => in_array($abstract, $this->scopedInstances, true),
+                $this->app,
+                LaravelContainer::class,
+            );
 
             foreach ($contracts as $contract) {
-                if ($this->app->resolved($contract)) {
-                    $this->capturedHostBindings[$contract] = ['instance' => $this->app->make($contract), 'binding' => null];
-                } elseif (isset($bindings[$contract])) {
-                    $this->capturedHostBindings[$contract] = ['instance' => null, 'binding' => $bindings[$contract]];
+                if (isset($bindings[$contract])) {
+                    $cached = $bindings[$contract]['shared'] && $hasInstance($contract);
+                    $this->capturedHostBindings[$contract] = [
+                        'kind' => 'binding',
+                        'concrete' => $bindings[$contract]['concrete'],
+                        'shared' => $bindings[$contract]['shared'],
+                        'scoped' => $isScoped($contract),
+                        'hasCachedInstance' => $cached,
+                        'cachedInstance' => $cached ? $readInstance($contract) : null,
+                    ];
+                } elseif ($hasInstance($contract)) {
+                    $this->capturedHostBindings[$contract] = [
+                        'kind' => 'instance',
+                        'instance' => $readInstance($contract),
+                    ];
+                } elseif ($this->app->isAlias($contract)) {
+                    $this->capturedHostBindings[$contract] = [
+                        'kind' => 'alias',
+                        'aliasTarget' => $this->app->getAlias($contract),
+                    ];
                 }
             }
         };
@@ -96,11 +128,31 @@ final class VaulterSheetsServiceProvider extends ServiceProvider
 
     private function restoreHostSpiBindings(): void
     {
+        $writeCachedInstance = Closure::bind(
+            function (string $abstract, mixed $value): void {
+                $this->instances[$abstract] = $value;
+            },
+            $this->app,
+            LaravelContainer::class,
+        );
+
         foreach ($this->capturedHostBindings as $contract => $entry) {
-            if ($entry['instance'] !== null) {
-                $this->app->instance($contract, $entry['instance']);
-            } elseif ($entry['binding'] !== null) {
-                $this->app->bind($contract, $entry['binding']['concrete'], $entry['binding']['shared']);
+            $kind = $entry['kind'] ?? null;
+
+            if ($kind === 'binding' && ($entry['concrete'] ?? null) instanceof Closure) {
+                if (($entry['scoped'] ?? false) === true) {
+                    $this->app->scoped($contract, $entry['concrete']);
+                } else {
+                    $this->app->bind($contract, $entry['concrete'], ($entry['shared'] ?? false) === true);
+                }
+
+                if (($entry['hasCachedInstance'] ?? false) === true) {
+                    $writeCachedInstance($contract, $entry['cachedInstance'] ?? null);
+                }
+            } elseif ($kind === 'instance') {
+                $this->app->instance($contract, $entry['instance'] ?? null);
+            } elseif ($kind === 'alias' && is_string($entry['aliasTarget'] ?? null)) {
+                $this->app->alias($entry['aliasTarget'], $contract);
             }
         }
     }
