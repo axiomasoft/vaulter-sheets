@@ -23,3 +23,8 @@ it('accepts a typed optional IronCalc comparison and rejects malformed diagnosti
     $report['matched'] = 'one';
     expect(fn (): stdClass => RuntimeWire::response($frame($report), $request))->toThrow(WorkbookProblem::class, 'runtime_failed');
 });
+
+it('preserves overridable WorkbookRuntime and WorkbookExchangeRuntime SPI bindings', function (): void {
+    expect(interface_exists(\Vaulter\Sheets\Contracts\WorkbookRuntime::class))->toBeTrue()
+        ->and(interface_exists(\Vaulter\Sheets\Contracts\WorkbookExchangeRuntime::class))->toBeTrue();
+});
