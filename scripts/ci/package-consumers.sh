@@ -112,7 +112,7 @@ cat > "${PHP_CONSUMER}/composer.json" <<JSON
         }
     ],
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "axiomasoft/vaulter-sheets": "1.0.0",
         "axiomasoft/vaulter-drive": "^1.0",
         "axiomasoft/vaulter-media": "^1.0",
