@@ -833,8 +833,24 @@ function readSparseRanges(
     });
 }
 
-interface CfRange {startRow: number; endRow: number; startColumn: number; endColumn: number; rangeType?: number}
-interface CfRule {rule?: {type?: string; formula?: string; value?: Json}; ranges?: CfRange[]; [key: string]: unknown}
+export interface RefRange {startRow: number; endRow: number; startColumn: number; endColumn: number; rangeType?: number}
+interface CfRule {rule?: {type?: string; formula?: string; value?: Json}; ranges?: RefRange[]; [key: string]: unknown}
+
+export function shiftRefRange(
+    range: RefRange,
+    axis: 'row' | 'column',
+    at0: number,
+    count: number,
+    isInsert: boolean,
+): RefRange | null {
+    const shifted = axis === 'row'
+        ? shiftAxisInterval(range.startRow, range.endRow, at0, count, isInsert)
+        : shiftAxisInterval(range.startColumn, range.endColumn, at0, count, isInsert);
+    if (shifted === null) return null;
+    return axis === 'row'
+        ? {...range, startRow: shifted[0], endRow: shifted[1]}
+        : {...range, startColumn: shifted[0], endColumn: shifted[1]};
+}
 
 function hasFormulaInCfRule(rule: CfRule): boolean {
     if (rule.rule?.type === 'formula' || typeof rule.rule?.formula === 'string') return true;
@@ -906,15 +922,10 @@ function shiftCfResources(
         const at0 = (isRow ? cmd.row : cmd.column) - 1;
         outMap[cmd.sheet_id] = rules.map(rule => {
             if (!Array.isArray(rule.ranges)) return rule;
-            const nextRanges: CfRange[] = [];
+            const nextRanges: RefRange[] = [];
             for (const r of rule.ranges) {
-                const shifted = isRow
-                    ? shiftAxisInterval(r.startRow, r.endRow, at0, cmd.count, isInsert)
-                    : shiftAxisInterval(r.startColumn, r.endColumn, at0, cmd.count, isInsert);
-                if (shifted === null) continue;
-                nextRanges.push(isRow
-                    ? {...r, startRow: shifted[0], endRow: shifted[1]}
-                    : {...r, startColumn: shifted[0], endColumn: shifted[1]});
+                const shifted = shiftRefRange(r, isRow ? 'row' : 'column', at0, cmd.count, isInsert);
+                if (shifted !== null) nextRanges.push(shifted);
             }
             return {...rule, ranges: nextRanges};
         }).filter(rule => !Array.isArray(rule.ranges) || rule.ranges.length > 0);

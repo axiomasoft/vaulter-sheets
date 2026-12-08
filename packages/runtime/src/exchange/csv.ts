@@ -14,11 +14,25 @@ import {
 const MAX_CSV_CELLS = 250_000;
 const MAX_CSV_ROWS = 100_000;
 const MAX_CSV_COLUMNS = 1_000;
+const FORMULA_INJECTION_START = /^[=+\-@\t\r\n|\uFF1D\uFF0B\uFF0D\uFF20]/;
 const utf8Decoder = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+
+export type CsvFormulaInjectionMode = 'ExcelResistantTab' | 'SingleQuote';
 
 interface ParsedCsvCell {
     raw: string;
     quoted: boolean;
+}
+
+function resolveFormulaInjectionMode(options: JsonObject): CsvFormulaInjectionMode {
+    const raw = options.formula_injection_mode;
+    if (raw === undefined || raw === 'ExcelResistantTab' || raw === 'excel_resistant_tab') {
+        return 'ExcelResistantTab';
+    }
+    if (raw === 'SingleQuote' || raw === 'single_quote') {
+        return 'SingleQuote';
+    }
+    throw new ExchangeError('invalid_message', 'CSV formula_injection_mode must be ExcelResistantTab or SingleQuote');
 }
 
 function resolveCsvDialect(options: JsonObject, operation: 'import' | 'export'): CsvDialectReport {
@@ -268,29 +282,38 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
     };
 }
 
-function escapeCsvText(value: string, delimiter: string, quote: string): string {
-    if (value === '' || coerceCsvScalar(value) !== null || value.includes(delimiter) || value.includes(quote) || value.includes('\n') || value.includes('\r')) {
+function escapeCsvText(value: string, delimiter: string, quote: string, forceQuote = false): string {
+    if (forceQuote || value === '' || coerceCsvScalar(value) !== null || value.includes(delimiter) || value.includes(quote) || value.includes('\n') || value.includes('\r')) {
         return `${quote}${value.replaceAll(quote, quote + quote)}${quote}`;
     }
     return value;
 }
 
-function sanitizeFormulaInjection(value: string, coord: string, diagnostics: ExchangeDiagnostic[]): string {
-    const trimmedLeft = value.replace(/^[ ]+/, '');
-    if (/^[=+\-@\t\r]/.test(trimmedLeft)) {
+export function sanitizeFormulaInjection(
+    value: string,
+    coord: string,
+    diagnostics: ExchangeDiagnostic[],
+    mode: CsvFormulaInjectionMode = 'ExcelResistantTab',
+): {value: string; neutralized: boolean} {
+    const trimmedLeft = value.replace(/^[ \t]+/, '');
+    if (FORMULA_INJECTION_START.test(value) || FORMULA_INJECTION_START.test(trimmedLeft)) {
+        const prefixed = mode === 'ExcelResistantTab' ? `\t${value}` : `'${value}`;
         diagnostics.push({
             code: 'formula_injection_escaped',
-            message: 'Prefixed leading single quote to neutralize spreadsheet formula injection on CSV export',
+            message: mode === 'ExcelResistantTab'
+                ? 'Prefixed leading tab and RFC 4180 quotes to neutralize spreadsheet formula injection on CSV export'
+                : 'Prefixed leading single quote to neutralize spreadsheet formula injection on CSV export',
             target: coord,
         });
-        return `'${value}`;
+        return {value: prefixed, neutralized: true};
     }
-    return value;
+    return {value, neutralized: false};
 }
 
 export async function exportCsv(workbook: WorkbookV2, options: JsonObject): Promise<ExportResult> {
     const sourceSha = sha256Canonical(workbook);
     const dialect = resolveCsvDialect(options, 'export');
+    const formulaMode = resolveFormulaInjectionMode(options);
     const timeoutMs = typeof options.calculation_timeout_ms === 'number' && Number.isSafeInteger(options.calculation_timeout_ms) && options.calculation_timeout_ms > 0
         ? Math.min(options.calculation_timeout_ms, 20_000)
         : 20_000;
@@ -414,8 +437,8 @@ export async function exportCsv(workbook: WorkbookV2, options: JsonObject): Prom
                     }
                     fields.push(String(cell.v));
                 } else {
-                    const safe = sanitizeFormulaInjection(String(cell.v), coord, diagnostics);
-                    fields.push(escapeCsvText(safe, dialect.delimiter, dialect.quote));
+                    const sanitized = sanitizeFormulaInjection(String(cell.v), coord, diagnostics, formulaMode);
+                    fields.push(escapeCsvText(sanitized.value, dialect.delimiter, dialect.quote, sanitized.neutralized));
                 }
             }
             lines.push(fields.join(dialect.delimiter));

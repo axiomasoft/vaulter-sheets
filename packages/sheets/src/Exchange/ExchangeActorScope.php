@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Exchange;
 
 use Vaulter\Drive\Operations\DriveContext;
+use Vaulter\Sheets\Support\HostKeyIdentity;
 
 /** Actor and project shared by exchange authorization, idempotency and admission. */
 final readonly class ExchangeActorScope
@@ -22,10 +23,10 @@ final readonly class ExchangeActorScope
         $project = $context->operation->scope;
 
         return new self(
-            $context->operation->tenant->id ?? 0,
+            HostKeyIdentity::column($context->operation->tenant->id),
             $project->kind.':'.$project->id,
             $actor->type ?? 'user',
-            $actor->id ?? 0,
+            HostKeyIdentity::column($actor->id),
         );
     }
 
