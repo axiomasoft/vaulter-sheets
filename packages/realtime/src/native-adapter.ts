@@ -385,8 +385,17 @@ export function connectNativeWorkbook(
             }
             renderedPending = items;
         }).catch(cause => view.onRenderError?.(cause));
-        options.onState?.(state, pending, delta);
     }
+
+    // onState keeps its pre-unification meaning: it fires once per rendered room state, after that state was
+    // applied through view.replace (in place or by remount). A pointwise incremental apply does not notify,
+    // as before; notifying on every client state made the e2e render counter see one extra render.
+    const replace = view.replace.bind(view);
+    view.replace = async (workbook, flags) => {
+        await replace(workbook, flags);
+        const state = client.state;
+        if (!disposed && state) options.onState?.(state, pendingView, undefined);
+    };
 
     const client = new WorkbookRoomClient({...options, onState: render});
     const observes = (type: CommandType | undefined, flags?: IExecutionOptions) =>
