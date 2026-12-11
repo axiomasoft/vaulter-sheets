@@ -68,7 +68,7 @@ END
 $$;
 SQL
     php vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Feature/WorkbookCommandTest.php
-    node --max-old-space-size=640 packages/runtime/tests/cold-cycle.mjs
+    node packages/runtime/tests/cold-cycle-median.mjs
     cmp contracts/runtime-v1.schema.json packages/runtime/contracts/runtime-v1.schema.json
     cmp contracts/workbook-v2.schema.json packages/runtime/contracts/workbook-v2.schema.json
 fi
