@@ -16,16 +16,17 @@ name: CI
 
 on:
   push:
-    branches: [main, 'refactor/**', 'feat/**', 'fix/**', 'hotfix/**', 'chore/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One run per PR (pull_request) or per main commit (push): a superseded PR run is cancelled, main runs are kept.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   VAULTER_READ_TOKEN: ${{ secrets.VAULTER_READ_TOKEN }}
@@ -200,6 +201,13 @@ jobs:
             image: postgres:18.7@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
           - postgres: '19.0'
             image: postgres:19.0@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1
+        # Every PHP line on PG 18.7, PG 19.0 on the 8.4 floor: each PHP and each PG version is still
+        # exercised, without the full 3x2 cross product (6 -> 4 jobs).
+        exclude:
+          - php: '8.5'
+            postgres: '19.0'
+          - php: '8.6'
+            postgres: '19.0'
     services:
       postgres:
         image: ${{ matrix.image }}
