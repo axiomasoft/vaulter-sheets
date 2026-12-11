@@ -40,8 +40,13 @@ fi
 
 for sibling in "${siblings[@]}"; do
     case "$sibling" in
-        vaulter | vaulter-collaboration | vaulter-ai)
+        vaulter | vaulter-collaboration)
             fetch_dependency "$sibling" "https://github.com/axiomasoft/$sibling.git" refs/heads/main
+            ;;
+        vaulter-ai)
+            fetch_dependency vaulter-ai https://github.com/axiomasoft/vaulter-ai.git refs/heads/main
+            # vaulter-ai main resolves agentools/sdk from ../agentools/php, so its composer install needs that sibling.
+            fetch_dependency agentools https://github.com/axiomasoft/agentools.git refs/heads/main
             ;;
         packman)
             fetch_dependency packman https://github.com/axiomasoft/packman.git "refs/tags/v$packman_version"
