@@ -369,14 +369,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         ?string $revisionId,
     ): array {
         $pinned = $revisionId !== null;
-        $binding = null;
-        foreach (self::objectList($snapshot->tables ?? null) as $candidate) {
-            if (($candidate->table_id ?? null) === $tableId) {
-                $binding = $candidate;
-
-                break;
-            }
-        }
+        $binding = array_find(self::objectList($snapshot->tables ?? null), fn (stdClass $candidate): bool => ($candidate->table_id ?? null) === $tableId);
         if ($binding === null) {
             return [
                 'status' => 'stale',

@@ -510,7 +510,7 @@ final readonly class LaravelWorkbookProvisioner implements WorkbookProvisioner
                 : hash('sha256', CanonicalJson::encode($docState->content)));
         $marker = new WorkbookMarker($docState->epoch, $docState->stateVersion, $sha);
         $etag = $marker->etag($node->id);
-        $documentType = $node->document !== null ? $node->document->type : SpreadsheetDocumentType::KEY;
+        $documentType = $node->document->type ?? SpreadsheetDocumentType::KEY;
 
         return [
             'provision_id' => $provisionId,
