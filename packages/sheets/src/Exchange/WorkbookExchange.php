@@ -44,6 +44,7 @@ use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
+use Vaulter\Support\CheckedStream;
 
 final readonly class WorkbookExchange
 {
@@ -1031,13 +1032,19 @@ final readonly class WorkbookExchange
             throw new WorkbookProblem('runtime_failed', 503);
         }
         try {
-            if (fwrite($stream, $bytes) !== strlen($bytes) || !rewind($stream)) {
+            if (fwrite($stream, $bytes) !== strlen($bytes) || !fflush($stream) || !rewind($stream)) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
 
-            return $this->contentStore->stage($stream);
+            $staged = $this->contentStore->stage($stream);
+            CheckedStream::closeWrite($stream, 'workbook-exchange-stage');
+            $stream = null;
+
+            return $staged;
         } finally {
-            fclose($stream);
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
         }
     }
 

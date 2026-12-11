@@ -7,6 +7,7 @@ namespace Vaulter\Sheets\Schema;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
+use Vaulter\Schema\HostKeyColumns;
 use Vaulter\Schema\ModuleSchema;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Schema\ValueObjects\KeyColumnExpectation;
@@ -28,15 +29,21 @@ final readonly class SheetsSchema implements ModuleSchema
     public function keyColumns(): array
     {
         return [
+            new KeyColumnExpectation('sheets_commands', 'tenant_id', 'HK'),
+            new KeyColumnExpectation('sheets_commands', 'subject_id', 'HK'),
             new KeyColumnExpectation('sheets_commands', 'document_id', 'REF'),
             new KeyColumnExpectation('sheets_commands', 'evidence_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_projection_builds', 'document_id', 'REF'),
             new KeyColumnExpectation('sheets_projection_heads', 'document_id', 'REF'),
+            new KeyColumnExpectation('sheets_exchange_jobs', 'tenant_id', 'HK'),
+            new KeyColumnExpectation('sheets_exchange_jobs', 'subject_id', 'HK'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'document_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'source_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'output_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_workbook_provisions', 'source_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_workbook_provisions', 'created_document_id', 'REF'),
+            new KeyColumnExpectation('sheets_exchange_admissions', 'tenant_id', 'HK'),
+            new KeyColumnExpectation('sheets_exchange_admissions', 'subject_id', 'HK'),
         ];
     }
 
@@ -73,6 +80,10 @@ final readonly class SheetsSchema implements ModuleSchema
                     }
                     $sql = str_replace($field.' uuid', $field.' '.$type, $sql);
                 }
+            }
+            $hostKeyType = HostKeyColumns::sqlType('pgsql');
+            foreach (['tenant_id', 'subject_id'] as $hostField) {
+                $sql = str_replace($hostField.' varchar(64)', $hostField.' '.$hostKeyType, $sql);
             }
         } elseif ($db->getDriverName() === 'sqlite') {
             $sql = str_replace(

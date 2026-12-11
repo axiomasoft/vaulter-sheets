@@ -326,18 +326,20 @@ final class DoctorRuntime extends Command
         $process->disableOutput();
         $stdout = '';
         $maxStdoutBytes = min($limits->messageBytes, self::MAX_CAPABILITIES_BYTES);
+        $overflowed = false;
 
         try {
             $process->setInput(RuntimeWire::request($request));
-            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, $maxStdoutBytes): void {
+            $exit = $process->run(static function (string $channel, string $chunk) use (&$stdout, &$overflowed, $maxStdoutBytes, $process): void {
                 if ($channel === Process::OUT) {
                     $stdout .= $chunk;
-                    if (strlen($stdout) > $maxStdoutBytes) {
-                        throw new WorkbookProblem('runtime_failed', 503);
+                    if (strlen($stdout) > $maxStdoutBytes && !$overflowed) {
+                        $overflowed = true;
+                        $process->stop(0);
                     }
                 }
             });
-            if ($exit !== 0) {
+            if ($overflowed || $exit !== 0) {
                 return false;
             }
             $response = RuntimeWire::response($stdout, $request);

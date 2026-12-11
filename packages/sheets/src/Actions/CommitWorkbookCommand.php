@@ -25,6 +25,7 @@ use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
+use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\StrongEtag;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
@@ -347,10 +348,10 @@ final readonly class CommitWorkbookCommand
         $actor = $context->actor->ref();
 
         return [
-            'tenant_id' => $context->operation->tenant->id ?? 0,
+            'tenant_id' => HostKeyIdentity::column($context->operation->tenant->id),
             'project_scope' => $context->operation->scope->kind.':'.$context->operation->scope->id,
             'subject_type' => $actor->type ?? 'user',
-            'subject_id' => $actor->id ?? 0,
+            'subject_id' => HostKeyIdentity::column($actor->id),
             'document_id' => $document, 'command_id' => $command,
         ];
     }

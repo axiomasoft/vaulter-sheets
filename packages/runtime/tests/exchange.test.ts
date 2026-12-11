@@ -231,8 +231,8 @@ test('imports and exports CSV with dialect options, leading zeros, multiline str
 
     const exportedCalc = await exportCsv(multiWorkbook, {sheet_id: 'calc', delimiter: ',', line_ending: '\n'});
     const calcCsv = exportedCalc.bytes.toString('utf8');
-    // Stale 999 was recalculated to 42; negative numeric -15 stays numeric; literal = (with quotes) and leading-space + are prefixed with '
-    assert.equal(calcCsv, '6,7,42,-15,"\'=HYPERLINK(""http://evil"")",\' +cmd\n');
+    // Stale 999 was recalculated to 42; negative numeric -15 stays numeric; literal = and leading-space + are ExcelResistantTab-quoted
+    assert.equal(calcCsv, '6,7,42,-15,"\t=HYPERLINK(""http://evil"")","\t +cmd"\n');
     assert.ok(exportedCalc.report.losses.some(l => l.target === 'Orders' && l.reason === 'csv_exports_single_sheet_only'));
     assert.ok(exportedCalc.report.losses.some(l => l.property === 'formulas' && l.status === 'transformed'));
     assert.ok(exportedCalc.report.diagnostics.filter(d => d.code === 'formula_injection_escaped').length === 2);
@@ -854,11 +854,42 @@ test('CSV export neutralises each leading formula trigger in text cells, and not
     }};
 
     const exported = await exportCsv(workbook, {delimiter: ',', line_ending: '\n'});
-    assert.equal(exported.bytes.toString('utf8'), `'@SUM(A1),'-2+3,'\tx,"'\rx",plain,-15\n`);
+    assert.equal(exported.bytes.toString('utf8'), '"\t@SUM(A1)","\t-2+3","\t\tx","\t\rx",plain,-15\n');
     assert.deepEqual(
         exported.report.diagnostics.filter(d => d.code === 'formula_injection_escaped').map(d => d.target),
         ['R1C1', 'R1C2', 'R1C3', 'R1C4'],
     );
+});
+
+test('neutralizes OWASP WSTG 2026 CSV formula injection vectors with ExcelResistantTab and RFC 4180 quoting', async () => {
+    const vectors = [
+        ' =1+1',
+        '\t=1+1',
+        ' \t=1+1',
+        '\n=1+1',
+        '|cmd',
+        '＝SUM(A1)',
+        '＋1',
+        '－1',
+        '＠A1',
+        '  \t\t|calc',
+    ];
+    const rowCells: Record<string, JsonObject> = {};
+    vectors.forEach((value, idx) => {
+        rowCells[String(idx)] = {t: 1, v: value};
+    });
+    const {workbook} = await importCsv(Buffer.from('x\n'), {delimiter: ',', line_ending: '\n'});
+    const sheetId = (workbook.native.sheetOrder as string[])[0];
+    const sheet = (workbook.native.sheets as Record<string, JsonObject>)[sheetId];
+    sheet.rowCount = 10;
+    sheet.columnCount = 20;
+    sheet.cellData = {'0': rowCells};
+
+    const exported = await exportCsv(workbook, {delimiter: ',', line_ending: '\n'});
+    const out = exported.bytes.toString('utf8');
+    const expectedLine = vectors.map(v => `"\t${v}"`).join(',') + '\n';
+    assert.equal(out, expectedLine);
+    assert.equal(exported.report.diagnostics.filter(d => d.code === 'formula_injection_escaped').length, vectors.length);
 });
 
 test('parses worksheet and string parts and accepts namespace URLs as cell text', async () => {
