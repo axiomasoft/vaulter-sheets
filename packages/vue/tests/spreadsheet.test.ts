@@ -375,6 +375,164 @@ describe('VaulterSpreadsheet', () => {
     wrapper.unmount()
   })
 
+  it('previews import reconciliation via import_preview without reloading head', async () => {
+    const previewJob: ExchangeJob = {
+      exchange_id: 'ex-prev-1',
+      request_key: 'rk-prev-1',
+      kind: 'import_preview',
+      format: 'csv',
+      state: 'succeeded',
+      generation: 0,
+      source_position: 1,
+      result_receipt_id: null,
+      output_blob_id: null,
+      source_blob_id: 'b0',
+      options: {},
+      error_code: null,
+      report: {
+        format: 'csv',
+        operation: 'import',
+        source_sha256: 'a'.repeat(64),
+        output_sha256: 'b'.repeat(64),
+        sheets: [],
+        defined_names: {preserved: 0, lost: 0},
+        losses: [],
+        diagnostics: [],
+        unknown_parts: [],
+        editable_published: false,
+        reconciliation: {
+          table_id: 'items',
+          sheet_id: 'detail',
+          key_column: 'req_id',
+          mode: 'preview',
+          matched: [{key: 'REQ-A', row_id: 'r_a', old_row: 2, new_row: 3}],
+          added: [{key: 'REQ-C', row_id: 'r_c', new_row: 4}],
+          missing: [],
+          duplicate_keys: ['REQ-DUP'],
+          missing_keys: [],
+          can_apply: false,
+        },
+      },
+    }
+    const workbooks: WorkbooksClient = {
+      ...client(),
+      open: vi.fn<WorkbooksClient['open']>().mockResolvedValue({
+        ...snapshot,
+        exchange: {formats: ['csv', 'xlsx'], import: ['csv', 'xlsx'], export: ['csv', 'xlsx']},
+      }),
+      registerExchange: vi.fn().mockResolvedValue(previewJob),
+    }
+    const wrapper = mount(VaulterSpreadsheet, {
+      props: {node: makeSheetNode(), workbookClient: workbooks, showExchange: true},
+    })
+    await flushPromises()
+    const result = await wrapper.vm.previewImportWorkbook({
+      format: 'csv',
+      sourceNodeId: 'src-1',
+      options: {reconcile: {table_id: 'items', key_column: 'req_id', mode: 'preview'}},
+    })
+    await flushPromises()
+    expect(result).toEqual(previewJob)
+    expect(workbooks.registerExchange).toHaveBeenCalledWith('20', expect.objectContaining({
+      kind: 'import_preview',
+      format: 'csv',
+    }))
+    expect(workbooks.open).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-exchange-reconciliation]').attributes('data-can-apply')).toBe('false')
+    expect(wrapper.get('[data-reconciliation-duplicates]').text()).toContain('REQ-DUP')
+    expect(wrapper.vm.exchangeReconciliation?.matched).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('exposes getSemanticReference from table selection and returns undefined outside tables', async () => {
+    const workbooks = client()
+    const tablePayload = {
+      sheet_id: 'detail',
+      range: {sheet_id: 'detail', start_row: 2, start_column: 4, end_row: 3, end_column: 4, a1: 'D2:D3'},
+      ranges: [{sheet_id: 'detail', start_row: 2, start_column: 4, end_row: 3, end_column: 4, a1: 'D2:D3'}],
+      table: {table_id: 'items', sheet_id: 'detail', row_ids: ['apples', 'pears'], column_ids: ['sum']},
+    }
+    const plainPayload = {
+      sheet_id: 'detail',
+      range: {sheet_id: 'detail', start_row: 10, start_column: 1, end_row: 10, end_column: 1, a1: 'A10'},
+      ranges: [{sheet_id: 'detail', start_row: 10, start_column: 1, end_row: 10, end_column: 1, a1: 'A10'}],
+    }
+    let currentPayload: typeof tablePayload | typeof plainPayload = tablePayload
+    const renderer = {dispose: vi.fn(), accept: vi.fn(), sync: vi.fn().mockReturnValue(true), selectedRow: vi.fn(), getSelection: () => currentPayload}
+    const mountEditor = vi.mocked(mountWorkbook).mockClear().mockReturnValue(renderer)
+    const wrapper = mount(VaulterSpreadsheet, {props: {node: makeSheetNode(), workbookClient: workbooks}})
+    await flushPromises()
+    mountEditor.mock.calls[0][5]?.onSelectionChange?.(tablePayload)
+    expect(wrapper.vm.getSemanticReference()).toEqual({
+      kind: 'semantic',
+      nodeId: '20',
+      tableId: 'items',
+      rowIds: ['apples', 'pears'],
+      columnIds: ['sum'],
+    })
+
+    currentPayload = plainPayload
+    mountEditor.mock.calls[0][5]?.onSelectionChange?.(plainPayload)
+    expect(wrapper.vm.getSemanticReference()).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('tracks unified saveStatus, lastSavedMarker, pendingCount, and draftConflict in snapshot and realtime modes', async () => {
+    const workbooks = client()
+    const wrapper = view(workbooks)
+    await flushPromises()
+    expect(wrapper.vm.saveStatus).toBe('saved')
+    expect(wrapper.vm.lastSavedMarker).toEqual(snapshot.marker)
+    expect(wrapper.vm.pendingCount).toBe(0)
+
+    let resolveSubmit!: (value: typeof receipt) => void
+    workbooks.submit.mockImplementationOnce(() => new Promise(resolve => { resolveSubmit = resolve }))
+    const savingPromise = wrapper.vm.submit([command])
+    await flushPromises()
+    expect(wrapper.vm.saveStatus).toBe('saving')
+    const savedMarker = {generation: 0, position: 2, sha256: 'c'.repeat(64)}
+    resolveSubmit({...receipt, marker: savedMarker})
+    await savingPromise
+    await flushPromises()
+    expect(wrapper.vm.saveStatus).toBe('saved')
+    expect(wrapper.vm.lastSavedMarker).toEqual(savedMarker)
+    wrapper.unmount()
+
+    const rtWorkbooks = client()
+    const mountEditor = vi.mocked(mountWorkbook).mockClear().mockReturnValue({
+      dispose: vi.fn(), accept: vi.fn(), sync: vi.fn().mockReturnValue(true), selectedRow: vi.fn(),
+    })
+    const rtWrapper = mount(VaulterSpreadsheet, {
+      props: {
+        node: makeSheetNode(),
+        workbookClient: rtWorkbooks,
+        realtime: {enabled: true, session: async () => ({endpoint: 'ws://localhost/v1/rooms/1', token: 't', generation: 0, mode: 'write'})},
+      },
+    })
+    await flushPromises()
+    const rt = mountEditor.mock.calls[0][5]?.realtime
+    const rtMarker1 = {generation: 0, position: 3, sha256: 'd'.repeat(64)}
+    const rtMarker2 = {generation: 0, position: 4, sha256: 'e'.repeat(64)}
+    rt?.onConnection?.('reconnecting')
+    rt?.onState?.(snapshot.workbook, {marker: rtMarker1, pendingCount: 2})
+    await flushPromises()
+    expect(rtWrapper.vm.saveStatus).toBe('reconnecting_unsaved')
+    expect(rtWrapper.vm.pendingCount).toBe(2)
+
+    rt?.onConnection?.('connected')
+    rt?.onState?.(snapshot.workbook, {marker: rtMarker2, pendingCount: 0})
+    await flushPromises()
+    expect(rtWrapper.vm.saveStatus).toBe('saved')
+    expect(rtWrapper.vm.lastSavedMarker).toEqual(rtMarker2)
+    expect(rtWrapper.vm.pendingCount).toBe(0)
+
+    rt?.onDraftConflict?.()
+    await flushPromises()
+    expect(rtWrapper.vm.saveStatus).toBe('conflict')
+    expect(rtWrapper.emitted('draftConflict')).toEqual([[]])
+    rtWrapper.unmount()
+  })
+
   it('parses html table clipboard payloads', () => {
     expect(htmlClipboardValues('<table><tr><td>12</td><td>Oranges</td></tr><tr><td>15</td><td></td></tr></table>')).toEqual([
       [{ number: 12 }, { text: 'Oranges' }],

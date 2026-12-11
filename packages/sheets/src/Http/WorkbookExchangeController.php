@@ -41,7 +41,7 @@ final readonly class WorkbookExchangeController
             }
 
             $sourceContext = null;
-            if (($body->kind ?? null) === 'import' && ($body->source ?? null) instanceof stdClass) {
+            if (in_array($body->kind ?? null, ['import', 'import_preview'], true) && ($body->source ?? null) instanceof stdClass) {
                 $sourceNode = $body->source->node_id ?? null;
                 if ((is_string($sourceNode) || is_int($sourceNode)) && (string) $sourceNode !== '') {
                     $sourceContext = $this->contexts->resolve($request, (string) $sourceNode);

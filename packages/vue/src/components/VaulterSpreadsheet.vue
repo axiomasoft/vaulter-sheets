@@ -9,13 +9,22 @@ import {
   type Receipt,
   type Workbook,
   type WorkbookLocale,
+  type WorkbookMarker,
   type WorkbookPresence,
   type WorkbookRoomSession,
   type WorkbooksClient,
   type WorkbookSelectionPayload,
 } from '../api/workbooks'
-import { pendingCellKeys, useWorkbook } from '../composables/useWorkbook'
+import { pendingCellKeys, useWorkbook, type WorkbookSaveStatus } from '../composables/useWorkbook'
 import type { MountedWorkbook } from '../editor/mountWorkbook'
+
+export interface WorkbookSemanticReferenceSelection {
+  kind: 'semantic'
+  nodeId: string
+  tableId: string
+  rowIds: string[]
+  columnIds: string[]
+}
 
 export interface VaulterRealtimeOptions {
   enabled?: boolean
@@ -55,10 +64,11 @@ const emit = defineEmits<{
   awarenessChange: [peers: readonly WorkbookPresence[]]
   exchangeComplete: [job: ExchangeJob]
   realtimeStateChange: [state: 'connected' | 'reconnecting' | 'closed']
+  draftConflict: []
 }>()
 
 const client = computed(() => props.workbookClient ?? createWorkbooksClient())
-const { head, localAcknowledgement, pending, loading, saving, error, conflict, load, save, submit, refresh, loadCurrent } = useWorkbook(props.node.id, client.value)
+const { head, localAcknowledgement, pending, pendingCount: snapshotPendingCount, lastSavedMarker: snapshotMarker, loading, saving, error, conflict, load, save, submit, refresh, loadCurrent } = useWorkbook(props.node.id, client.value)
 
 const realtimeConfig = computed<VaulterRealtimeOptions | null>(() => {
   if (!props.realtime) return null
@@ -70,6 +80,22 @@ const realtimeReadonly = ref(false)
 const connectionState = ref<'connected' | 'reconnecting' | 'closed'>('closed')
 const awarenessPeers = ref<readonly WorkbookPresence[]>([])
 const realtimeWorkbook = shallowRef<Workbook>()
+const realtimeMarker = shallowRef<WorkbookMarker>()
+const realtimePendingCount = ref(0)
+const realtimeConflict = ref(false)
+const latestSelection = ref<WorkbookSelectionPayload>()
+
+const lastSavedMarker = computed(() => (realtimeEnabled.value ? (realtimeMarker.value ?? snapshotMarker.value) : snapshotMarker.value))
+const pendingCount = computed(() => (realtimeEnabled.value ? realtimePendingCount.value : snapshotPendingCount.value))
+const saveStatus = computed<WorkbookSaveStatus>(() => {
+  if (conflict.value || realtimeConflict.value) return 'conflict'
+  if (realtimeEnabled.value && connectionState.value !== 'connected' && pendingCount.value > 0) return 'reconnecting_unsaved'
+  if (saving.value) return 'saving'
+  if (pendingCount.value > 0) return 'draft_local'
+  if (error.value) return 'error'
+  if (lastSavedMarker.value) return 'saved'
+  return 'idle'
+})
 
 const isReadonly = computed(() => {
   if (props.readonly || !props.node.abilities.edit) return true
@@ -90,6 +116,7 @@ const exchangeBusy = ref(false)
 const exchangeError = ref<string>()
 const importSourceNodeId = ref('')
 const exchangeLosses = computed<ExchangeLossEntry[]>(() => exchangeJob.value?.report?.losses ?? [])
+const exchangeReconciliation = computed(() => exchangeJob.value?.report?.reconciliation ?? null)
 const exportFormats = computed(() => head.value?.exchange?.export ?? (props.node.abilities.download ? (['xlsx', 'csv'] as const) : []))
 const importFormats = computed(() => head.value?.exchange?.import ?? (!isReadonly.value ? (['xlsx', 'csv'] as const) : []))
 const downloadHref = computed(() => {
@@ -154,13 +181,21 @@ async function mount() {
         locale: props.locale,
         allowedCommands: () => realtimeEnabled.value ? [] : (head.value?.commands ?? []),
         pendingCellKeys: () => pending.value ? pendingCellKeys(pending.value.intent.commands) : new Set<string>(),
-        onSelectionChange: payload => emit('selectionChange', payload),
+        onSelectionChange: payload => {
+          latestSelection.value = payload
+          emit('selectionChange', payload)
+        },
         ...(rt ? {
           realtime: {
             session: resolveRealtimeSession,
             user: rt.user,
-            onState: wb => {
+            onState: (wb, meta) => {
               realtimeWorkbook.value = wb
+              if (meta) {
+                realtimeMarker.value = meta.marker
+                realtimePendingCount.value = meta.pendingCount
+                if (meta.pendingCount === 0) realtimeConflict.value = false
+              }
               notifyWorkbookChanged()
             },
             onConnection: st => {
@@ -172,7 +207,13 @@ async function mount() {
               renderer.value?.setPeerSelections?.(peers)
               emit('awarenessChange', peers)
             },
+            onDraftConflict: () => {
+              realtimeConflict.value = true
+              error.value = 'Realtime draft conflict.'
+              emit('draftConflict')
+            },
             onConflict: code => {
+              realtimeConflict.value = true
               error.value = `Realtime conflict: ${code}`
             },
           },
@@ -229,12 +270,26 @@ async function insertRow() {
 }
 
 async function reload() {
+  realtimeConflict.value = false
   await loadCurrent()
   await nextTick()
 }
 
 function getSelection(): WorkbookSelectionPayload | undefined {
-  return renderer.value?.getSelection?.()
+  return renderer.value?.getSelection?.() ?? latestSelection.value
+}
+
+function getSemanticReference(): WorkbookSemanticReferenceSelection | undefined {
+  const sel = getSelection()
+  const table = sel?.table ?? sel?.sheet_table
+  if (!table || table.row_ids.length === 0 || table.column_ids.length === 0) return undefined
+  return {
+    kind: 'semantic',
+    nodeId: props.node.id,
+    tableId: table.table_id,
+    rowIds: [...table.row_ids],
+    columnIds: [...table.column_ids],
+  }
 }
 
 async function pollExchange(exchangeId: string): Promise<ExchangeJob | undefined> {
@@ -290,7 +345,10 @@ async function exportWorkbook(format: 'xlsx' | 'csv', options?: Record<string, u
   }
 }
 
-async function importWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: string; file?: File; options?: Record<string, unknown> }): Promise<ExchangeJob | undefined> {
+async function runExchangeImport(
+  kind: 'import' | 'import_preview',
+  params: { format: 'xlsx' | 'csv'; sourceNodeId?: string; file?: File; options?: Record<string, unknown> },
+): Promise<ExchangeJob | undefined> {
   const c = client.value
   if (!c.registerExchange || !head.value || isReadonly.value) return undefined
   exchangeBusy.value = true
@@ -307,8 +365,8 @@ async function importWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: s
       return undefined
     }
     const job = await c.registerExchange(props.node.id, {
-      request_key: `import-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      kind: 'import',
+      request_key: `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      kind,
       format: params.format,
       source: { node_id: nodeId, expected_generation: head.value.marker.generation },
       ...(params.options ? { options: params.options } : {}),
@@ -319,7 +377,7 @@ async function importWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: s
     }
     exchangeBusy.value = false
     emit('exchangeComplete', job)
-    if (job.state === 'succeeded') {
+    if (job.state === 'succeeded' && kind === 'import') {
       await loadCurrent()
       notifyWorkbookChanged()
     }
@@ -329,6 +387,14 @@ async function importWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: s
     exchangeError.value = err instanceof Error ? err.message : 'import_failed'
     return undefined
   }
+}
+
+async function importWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: string; file?: File; options?: Record<string, unknown> }): Promise<ExchangeJob | undefined> {
+  return runExchangeImport('import', params)
+}
+
+async function previewImportWorkbook(params: { format: 'xlsx' | 'csv'; sourceNodeId?: string; file?: File; options?: Record<string, unknown> }): Promise<ExchangeJob | undefined> {
+  return runExchangeImport('import_preview', params)
 }
 
 async function onImportFileSelected(event: Event) {
@@ -366,11 +432,17 @@ defineExpose({
   workbook: head,
   saving,
   conflict,
+  saveStatus,
+  lastSavedMarker,
+  pendingCount,
   getSelection,
+  getSemanticReference,
   exportWorkbook,
   importWorkbook,
+  previewImportWorkbook,
   exchangeJob,
   exchangeLosses,
+  exchangeReconciliation,
   awarenessPeers,
   connectionState,
 })
@@ -408,7 +480,11 @@ defineExpose({
       :submit="persist"
       :saving="saving"
       :conflict="conflict"
+      :save-status="saveStatus"
+      :last-saved-marker="lastSavedMarker"
+      :pending-count="pendingCount"
       :get-selection="getSelection"
+      :get-semantic-reference="getSemanticReference"
       :export-workbook="exportWorkbook"
       :import-workbook="importWorkbook"
       :exchange-job="exchangeJob"
@@ -425,8 +501,10 @@ defineExpose({
         name="exchange"
         :export-workbook="exportWorkbook"
         :import-workbook="importWorkbook"
+        :preview-import="previewImportWorkbook"
         :job="exchangeJob"
         :losses="exchangeLosses"
+        :reconciliation="exchangeReconciliation"
         :busy="exchangeBusy"
         :error="exchangeError"
         :download-url="downloadHref"
@@ -481,6 +559,21 @@ defineExpose({
             {{ loss.scope }} {{ loss.target }} ({{ loss.property }}): {{ loss.status }} — {{ loss.reason }}
           </li>
         </ul>
+        <slot
+          v-if="exchangeReconciliation"
+          name="exchange-preview"
+          :reconciliation="exchangeReconciliation"
+          :job="exchangeJob"
+        >
+          <div class="vaulter-spreadsheet__reconciliation" data-exchange-reconciliation :data-can-apply="String(exchangeReconciliation.can_apply)">
+            <span>Matched: {{ exchangeReconciliation.matched.length }}</span>
+            <span>Added: {{ exchangeReconciliation.added.length }}</span>
+            <span>Missing: {{ exchangeReconciliation.missing.length }}</span>
+            <span v-if="exchangeReconciliation.duplicate_keys.length > 0" data-reconciliation-duplicates>
+              Duplicates: {{ exchangeReconciliation.duplicate_keys.join(', ') }}
+            </span>
+          </div>
+        </slot>
       </slot>
     </div>
 

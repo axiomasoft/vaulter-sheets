@@ -4,14 +4,17 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import {mount as mountVue, flushPromises} from '@vue/test-utils'
 import {
   buildWorkbookReferenceUrl,
+  classifyWorkbookReference,
   createWorkbookRangeReader,
   exportWorkbookReferences,
+  isSemanticTarget,
   parseWorkbookReference,
   WorkbookPreview,
   WorkbookReference,
   type WorkbookRangeReader,
   type WorkbookRangeRequest,
   type WorkbookRangeResult,
+  type WorkbookSemanticTarget,
 } from '../src/index'
 
 const location = {origin: 'https://fixture.example', pathPrefix: '/office/workbooks'}
@@ -114,7 +117,7 @@ describe('WorkbookReference', () => {
 
   it('shows one neutral state for a denied book, a deleted sheet and an invalid address', async () => {
     const readRange = reader(async (request: WorkbookRangeRequest) => {
-      if (request.sheetId === 'missing') return {status: 'unavailable', title, cells: cells([20])} as never
+      if (!isSemanticTarget(request) && request.sheetId === 'missing') return {status: 'unavailable', title, cells: cells([20])} as never
       return {status: 'unavailable'}
     })
     const editor = mount([StarterKit, WorkbookReference.configure({...location, readRange})], {
@@ -193,7 +196,7 @@ describe('createWorkbookRangeReader', () => {
     expect(await readRange({...target, purpose: 'preview'})).toEqual({status: 'ready', cells: [{a1: 'D2', value: 20}]})
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     const url = String(fetchImpl.mock.calls[0]?.[0])
-    expect(url).toBe('/api/vaulter-sheets/v1/workbooks/n1/ranges?sheet_id=s1&range=D2%3AD4&fields=value&purpose=preview')
+    expect(url).toBe('/api/vaulter-sheets/v1/workbooks/n1/ranges?sheet_id=s1&range=D2%3AD4&fields=value%2Cdisplay_text%2Cnumber_format&purpose=preview')
     expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({cache: 'no-store'})
     expect(url).not.toContain('fixture.example')
     expect(await readRange({...target, purpose: 'export'})).toEqual({status: 'unavailable'})
@@ -330,7 +333,7 @@ describe('WorkbookPreview', () => {
     let currentValue = 20
     const readRange = reader(async req => ({
       status: 'ready',
-      title: `${title} (${req.range})`,
+      title: `${title} (${isSemanticTarget(req) ? req.tableId : req.range})`,
       cells: [{a1: 'D2', value: currentValue}, {a1: 'E2', value: 0.5, format: '0%'}],
     }))
     const wrapper = mountVue(WorkbookPreview, {
@@ -358,6 +361,172 @@ describe('WorkbookPreview', () => {
     await flushPromises()
     expect(wrapper.get('[data-cell="D2"]').text()).toBe('99')
     wrapper.unmount()
+  })
+
+  it('renders formatted displayText values (currency, dates, ;;; hidden) without leaking formulas', async () => {
+    const readRange = reader(async () => ({
+      status: 'ready',
+      title,
+      cells: [
+        {a1: 'D2', value: 1234.5, displayText: '$1,234.50', numberFormat: '$#,##0.00', formula: '=SUM(A1:A2)'},
+        {a1: 'D3', value: 45659, displayText: '2025-01-02', numberFormat: 'yyyy-mm-dd'},
+        {a1: 'D4', value: 999, displayText: '', numberFormat: ';;;'},
+      ],
+    }))
+    const wrapper = mountVue(WorkbookPreview, {props: {target, readRange}})
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-cell="D2"]').text()).toBe('$1,234.50')
+      expect(wrapper.get('[data-cell="D2"]').attributes('title')).toBeUndefined()
+      expect(wrapper.get('[data-cell="D3"]').text()).toBe('2025-01-02')
+      expect(wrapper.get('[data-cell="D4"]').text()).toBe('')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('supports semantic targets (URL round-trip, default tableId label, reader /references, stale & pinned modes, and export)', async () => {
+    const semanticTarget: WorkbookSemanticTarget = {
+      kind: 'semantic',
+      nodeId: 'n1',
+      tableId: 'expenses',
+      rowIds: ['r1', 'r2'],
+      columnIds: ['col_amt'],
+    }
+    const pinnedSemanticTarget: WorkbookSemanticTarget = {...semanticTarget, revisionId: 'rev-9'}
+    const semanticHref = buildWorkbookReferenceUrl(location, semanticTarget)
+    const pinnedHref = buildWorkbookReferenceUrl(location, pinnedSemanticTarget)
+    expect(semanticHref).toBe('https://fixture.example/office/workbooks/n1/tables/expenses?rows=r1%2Cr2&cols=col_amt')
+    expect(pinnedHref).toBe('https://fixture.example/office/workbooks/n1/tables/expenses?rows=r1%2Cr2&cols=col_amt&rev=rev-9')
+    expect(parseWorkbookReference(semanticHref!, location)).toEqual(semanticTarget)
+    expect(parseWorkbookReference(pinnedHref!, location)).toEqual(pinnedSemanticTarget)
+    expect(classifyWorkbookReference('https://fixture.example/office/workbooks/n1/tables/expenses?rows=r1', location)).toEqual({kind: 'invalid'})
+
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: {
+          status: 'resolved',
+          pinned: true,
+          revision_id: 'rev-9',
+          cells: [{a1: 'B2', value: 120, display_text: '$120.00', number_format: '$#,##0.00', formula: '=A2*2', row_id: 'r1', column_id: 'col_amt'}],
+        },
+      }), {status: 200, headers: {'Vaulter-Workbook-Purpose': 'preview'}}))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: {
+          status: 'stale',
+          stale_reason: 'row_deleted',
+          missing_row_ids: ['r2'],
+          missing_column_ids: [],
+        },
+      }), {status: 200, headers: {'Vaulter-Workbook-Purpose': 'export'}}))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [{cells: [{a1: 'D2', value: 20, display_text: '20.0'}]}],
+      }), {status: 200, headers: {'Vaulter-Workbook-Purpose': 'preview'}}))
+
+    const httpReader = createWorkbookRangeReader({fetch: fetchImpl})
+    const pinnedRead = await httpReader({...pinnedSemanticTarget, purpose: 'preview'})
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      '/api/vaulter-sheets/v1/workbooks/n1/references?table_id=expenses&rows=r1%2Cr2&columns=col_amt&fields=value%2Cdisplay_text%2Cnumber_format&purpose=preview&revision_id=rev-9',
+    )
+    expect(pinnedRead).toEqual({
+      status: 'ready',
+      pinned: true,
+      revisionId: 'rev-9',
+      cells: [{a1: 'B2', value: 120, displayText: '$120.00', numberFormat: '$#,##0.00', format: '$#,##0.00', rowId: 'r1', columnId: 'col_amt'}],
+    })
+
+    expect(await httpReader({...semanticTarget, purpose: 'export'})).toEqual({
+      status: 'stale',
+      staleReason: 'row_deleted',
+      missingRowIds: ['r2'],
+      missingColumnIds: [],
+    })
+
+    expect(await httpReader({...target, revisionId: 'rev-7', purpose: 'preview'})).toEqual({
+      status: 'ready',
+      pinned: true,
+      revisionId: 'rev-7',
+      cells: [{a1: 'D2', value: 20, displayText: '20.0'}],
+    })
+    expect(String(fetchImpl.mock.calls[2]?.[0])).toContain('&revision_id=rev-7')
+
+    const stalePreview = mountVue(WorkbookPreview, {
+      props: {
+        target: semanticTarget,
+        readRange: reader(async () => ({status: 'stale', staleReason: 'row_deleted', missingRowIds: ['r2'], missingColumnIds: []})),
+      },
+    })
+    await flushPromises()
+    expect(stalePreview.attributes('data-state')).toBe('stale')
+    expect(stalePreview.attributes('data-workbook-stale')).toBe('true')
+    expect(stalePreview.attributes('data-stale-reason')).toBe('row_deleted')
+    expect(stalePreview.find('[data-workbook-values]').exists()).toBe(false)
+    stalePreview.unmount()
+
+    let aclAllowed = true
+    const pinnedReader = reader(async () => aclAllowed
+      ? {status: 'ready', title, pinned: true, revisionId: 'rev-9', cells: [{a1: 'B2', value: 120, displayText: '$120.00'}]}
+      : {status: 'unavailable'})
+    const pinnedPreview = mountVue(WorkbookPreview, {props: {target: pinnedSemanticTarget, readRange: pinnedReader}})
+    await flushPromises()
+    expect(pinnedPreview.attributes('data-workbook-pinned')).toBe('true')
+    expect(pinnedPreview.attributes('data-revision-id')).toBe('rev-9')
+    expect(pinnedReader).toHaveBeenCalledTimes(1)
+
+    // Pinned previews ignore live workbook edits.
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:workbook-changed', {detail: {nodeId: 'n1'}}))
+    await flushPromises()
+    expect(pinnedReader).toHaveBeenCalledTimes(1)
+
+    // Pinned previews still re-check access changes.
+    aclAllowed = false
+    window.dispatchEvent(new CustomEvent('vaulter-sheets:reference-access-changed', {detail: {nodeId: 'n1'}}))
+    await flushPromises()
+    expect(pinnedReader).toHaveBeenCalledTimes(2)
+    expect(pinnedPreview.attributes('data-state')).toBe('unavailable')
+    pinnedPreview.unmount()
+
+    // Tiptap command default text & exportWorkbookReferences handle semantic targets.
+    const editorReader = reader(async req => {
+      if (req.revisionId === 'rev-9') return {status: 'ready', title, pinned: true, revisionId: 'rev-9', cells: [{a1: 'B2', value: 120}]}
+      return {status: 'stale', staleReason: 'table_deleted', missingRowIds: ['r1', 'r2'], missingColumnIds: ['col_amt']}
+    })
+    const editor = mount([StarterKit, WorkbookReference.configure({...location, readRange: editorReader})])
+    editors.push(editor)
+    expect(editor.commands.insertWorkbookReference(semanticTarget)).toBe(true)
+    editor.commands.insertContent(' ')
+    expect(editor.commands.insertWorkbookReference(pinnedSemanticTarget, 'Pinned Expenses')).toBe(true)
+    const docJson = editor.getJSON()
+    expect(textNodes(docJson).some(n => n.text === 'expenses' && n.marks?.[0]?.attrs?.href === semanticHref)).toBe(true)
+    expect(textNodes(docJson).some(n => n.text === 'Pinned Expenses' && n.marks?.[0]?.attrs?.href === pinnedHref)).toBe(true)
+
+    const exported = await exportWorkbookReferences(docJson, location, editorReader)
+    expect(exported).toEqual([
+      {
+        href: semanticHref,
+        text: 'expenses',
+        status: 'stale',
+        nodeId: 'n1',
+        tableId: 'expenses',
+        rowIds: ['r1', 'r2'],
+        columnIds: ['col_amt'],
+        staleReason: 'table_deleted',
+        missingRowIds: ['r1', 'r2'],
+        missingColumnIds: ['col_amt'],
+      },
+      {
+        href: pinnedHref,
+        text: 'Pinned Expenses',
+        status: 'ready',
+        nodeId: 'n1',
+        tableId: 'expenses',
+        rowIds: ['r1', 'r2'],
+        columnIds: ['col_amt'],
+        revisionId: 'rev-9',
+        title,
+        cells: [{a1: 'B2', value: 120}],
+      },
+    ])
   })
 })
 

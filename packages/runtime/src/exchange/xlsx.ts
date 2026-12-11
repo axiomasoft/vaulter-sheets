@@ -6,6 +6,7 @@ import {columnLetters} from '../coordinates.ts';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type TableBinding, type WorkbookV2} from '../protocol.ts';
+import {reconcileImportedWorkbook} from './reconcile.ts';
 import {
     ExchangeError,
     type ExchangeDiagnostic,
@@ -899,7 +900,7 @@ function mapCfOperator(op: string | undefined): string {
     }
 }
 
-function parseTableXml(xmlText: string, sheetId: string): TableBinding | null {
+function parseTableXml(xmlText: string, sheetId: string, usedTableIds: Set<string>): TableBinding | null {
     let tableInfo: TableBinding | null = null;
     let startCol = 0;
     const parser = new SaxesParser({xmlns: true, position: false});
@@ -918,8 +919,16 @@ function parseTableXml(xmlText: string, sheetId: string): TableBinding | null {
             for (let r = firstDataRow; r <= lastDataRow; r++) {
                 rows.push({row_id: `row_${r}`, row: r});
             }
+            const namedCandidate = (attrVal(tag, 'name') ?? attrVal(tag, 'displayName') ?? '').trim();
+            let tableId = namedCandidate !== '' && namedCandidate.length <= 255 && !/[\x00-\x1f]/.test(namedCandidate) && !usedTableIds.has(namedCandidate)
+                ? namedCandidate
+                : `tbl_${attrVal(tag, 'id') ?? randomUUID()}`;
+            if (usedTableIds.has(tableId)) {
+                tableId = `tbl_${randomUUID()}`;
+            }
+            usedTableIds.add(tableId);
             tableInfo = {
-                table_id: `tbl_${attrVal(tag, 'id') ?? randomUUID()}`,
+                table_id: tableId,
                 sheet_id: sheetId,
                 header_row: parsedRange.startRow + 1,
                 columns: [],
@@ -973,6 +982,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
     const knownEntries = new Set<string>();
     let hasHyperlinks = false;
     const importedTables: TableBinding[] = [];
+    const usedTableIds = new Set<string>();
     const protectionRules: JsonObject[] = [];
 
     const styleKeyForXf = (xfIdx: number): string | undefined => {
@@ -1705,7 +1715,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             const tableXml = archive.xmlTexts.get(tablePath);
             if (!tableXml) continue;
             knownEntries.add(tablePath);
-            const parsedTable = parseTableXml(tableXml, sheetId);
+            const parsedTable = parseTableXml(tableXml, sheetId, usedTableIds);
             if (parsedTable) importedTables.push(parsedTable);
         }
 
@@ -1913,7 +1923,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
     };
     const outputSha = sha256Canonical(workbook);
 
-    return {
+    const result: ImportResult = {
         workbook,
         report: {
             ...report,
@@ -1921,6 +1931,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             editable_published: true,
         },
     };
+    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options) : result;
 }
 
 export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Promise<ExportResult> {

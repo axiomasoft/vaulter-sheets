@@ -7,7 +7,7 @@ CREATE TABLE v_sheets_exchange_jobs (
     subject_id bigint NOT NULL,
     request_key text NOT NULL CHECK (octet_length(request_key) BETWEEN 1 AND 255),
     fingerprint text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
-    kind text NOT NULL CHECK (kind IN ('import','export')),
+    kind text NOT NULL CHECK (kind IN ('import','import_preview','export')),
     format text NOT NULL CHECK (format IN ('csv','xlsx')),
     generation bigint NOT NULL CHECK (generation >= 0),
     source_position bigint NOT NULL CHECK (source_position >= 0),

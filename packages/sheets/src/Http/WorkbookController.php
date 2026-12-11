@@ -9,6 +9,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use stdClass;
 use Symfony\Component\HttpFoundation\HeaderUtils;
+use Vaulter\Documents\Exceptions\DocumentRevisionNotFoundException;
 use Vaulter\Drive\Enums\Access\Ability;
 use Vaulter\Drive\Exceptions\Access\PermissionDeniedException;
 use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
@@ -19,6 +20,7 @@ use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeEditAccess;
 use Vaulter\Drive\Vaulter;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Queries\ReadWorkbookRange;
@@ -31,6 +33,7 @@ final readonly class WorkbookController
         private NodeRequestContext $contexts,
         private WorkbookOperations $workbooks,
         private ReadWorkbookRange $ranges,
+        private WorkbookSemanticReferenceReader $semanticReferences,
         private NodeEditAccess $access,
         private Vaulter $vaulter,
     ) {}
@@ -83,12 +86,14 @@ final readonly class WorkbookController
             $sheet = $request->query('sheet_id');
             $range = $request->query('range');
             $fields = $request->query('fields');
+            $revisionId = $request->query('revision_id');
             $limit = $request->query('limit', '10000');
             // Laravel trims query strings and maps empty strings to null. Validate the supplied enum as sent.
             $purpose = $request->query->has('purpose')
                 ? (HeaderUtils::parseQuery($request->server->getString('QUERY_STRING'))['purpose'] ?? $request->query('purpose'))
                 : 'preview';
             if (!is_string($sheet) || $sheet === '' || !is_string($range) || strlen($range) > 32 || strlen($sheet) > 255
+                || ($request->query->has('revision_id') && (!is_string($revisionId) || $revisionId === '' || strlen($revisionId) > 255))
                 || !is_string($limit) || !ctype_digit($limit) || (int) $limit < 1 || (int) $limit > 10_000
                 || ($fields !== null && !is_string($fields))
                 || ($purpose !== 'preview' && $purpose !== 'export')) {
@@ -102,9 +107,64 @@ final readonly class WorkbookController
             try {
                 $context = $this->contexts->resolve($request, $node);
                 $this->authorizeRange($context, $node, $exporting);
-                $data = $this->ranges->execute($context, $node, $sheet, $range, (int) $limit, $fields);
+                $data = is_string($revisionId)
+                    ? $this->semanticReferences->readRangeAtRevision($context, $node, $sheet, $range, (int) $limit, $fields, $revisionId)['ranges']
+                    : $this->ranges->execute($context, $node, $sheet, $range, (int) $limit, $fields);
                 $this->authorizeRange($this->contexts->resolve($request, $node), $node, $exporting);
-            } catch (PermissionDeniedException|ProfileRestrictionException|StorageNotFoundException) {
+            } catch (PermissionDeniedException|ProfileRestrictionException|StorageNotFoundException|DocumentRevisionNotFoundException) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+
+            return response()->json(['data' => $data], headers: ['Vaulter-Workbook-Purpose' => $purpose]);
+        });
+        $response->headers->set('Cache-Control', 'private, no-store');
+
+        return $response;
+    }
+
+    public function references(Request $request, string $node): JsonResponse
+    {
+        $response = $this->respond(function () use ($request, $node): JsonResponse {
+            $tableId = $request->query('table_id');
+            $rowsRaw = $request->query('rows');
+            $columnsRaw = $request->query('columns');
+            $fieldsRaw = $request->query('fields');
+            $revisionId = $request->query('revision_id');
+            $purpose = $request->query->has('purpose')
+                ? (HeaderUtils::parseQuery($request->server->getString('QUERY_STRING'))['purpose'] ?? $request->query('purpose'))
+                : 'preview';
+            if (!is_string($tableId) || $tableId === '' || strlen($tableId) > 255
+                || !is_string($rowsRaw) || $rowsRaw === ''
+                || !is_string($columnsRaw) || $columnsRaw === ''
+                || ($request->query->has('revision_id') && (!is_string($revisionId) || $revisionId === '' || strlen($revisionId) > 255))
+                || ($fieldsRaw !== null && !is_string($fieldsRaw))
+                || ($purpose !== 'preview' && $purpose !== 'export')) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            $rowIds = array_values(array_filter(explode(',', $rowsRaw), static fn (string $v): bool => $v !== ''));
+            $columnIds = array_values(array_filter(explode(',', $columnsRaw), static fn (string $v): bool => $v !== ''));
+            if ($rowIds === [] || $columnIds === [] || count($rowIds) > 255 || count($columnIds) > 255) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            $fields = $fieldsRaw === null ? ['value', 'display_text', 'number_format', 'formula'] : explode(',', $fieldsRaw);
+            if (array_diff($fields, ['value', 'formula', 'literal', 'display_text', 'number_format', 'calc_error', 'calculated_position']) !== []) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            $exporting = $purpose === 'export';
+            try {
+                $context = $this->contexts->resolve($request, $node);
+                $this->authorizeRange($context, $node, $exporting);
+                $data = $this->semanticReferences->resolveReference(
+                    context: $context,
+                    node: $node,
+                    tableId: $tableId,
+                    rowIds: $rowIds,
+                    columnIds: $columnIds,
+                    revisionId: is_string($revisionId) ? $revisionId : null,
+                    fields: $fields,
+                );
+                $this->authorizeRange($this->contexts->resolve($request, $node), $node, $exporting);
+            } catch (PermissionDeniedException|ProfileRestrictionException|StorageNotFoundException|DocumentRevisionNotFoundException) {
                 throw new WorkbookProblem('resource_unavailable', 404);
             }
 

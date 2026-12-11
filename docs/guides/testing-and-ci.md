@@ -62,7 +62,7 @@ owner and a Vite page, then drive Chromium through Playwright. They need Docker 
 The workflow is a DAG. GitHub draws it from each job's `needs`:
 
 ```
-changes ──► quality ──► php (8.4/8.5 × PostgreSQL 18.7/19.0; default SQLite is local)
+changes ──► quality ──► php (8.4/8.5/8.6 × PostgreSQL 18.7/19.0; default SQLite is local)
                    ├──► node (workspaces, then the end-to-end lanes)
                    └──► images (runtime and realtime Docker builds)
                          └──► CI gate

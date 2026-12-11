@@ -193,7 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.4', '8.5']
+        php: ['8.4', '8.5', '8.6']
         postgres: ['18.7', '19.0']
         include:
           - postgres: '18.7'
@@ -360,12 +360,17 @@ jobs:
         run: bash scripts/ci/workbook-browser.sh
 
       - name: Office sheets
-        run: bash scripts/ci/office-sheets.sh
-
-      - name: Reference
+        env:
+          SHEETS_REQUIRE_AI_TESTS: "1"
         run: |
           scripts/ci/checkout-ecosystem.sh vaulter-ai
-          bash scripts/ci/reference.sh
+          if [[ ! -d ../vaulter-ai/vendor ]]; then
+            (cd ../vaulter-ai && composer install --no-interaction --no-progress --prefer-dist)
+          fi
+          bash scripts/ci/office-sheets.sh
+
+      - name: Reference
+        run: bash scripts/ci/reference.sh
 
   images:
     name: Runtime and realtime images

@@ -10,12 +10,15 @@ use stdClass;
 use Vaulter\Documents\Data\Documents\DocumentMetadata;
 use Vaulter\Documents\Data\Snapshots\DocumentSnapshot;
 use Vaulter\Documents\DocumentsManager;
+use Vaulter\Documents\Exceptions\DocumentRevisionNotFoundException;
 use Vaulter\Documents\Exceptions\NotADocumentException;
+use Vaulter\Drive\Enums\Access\Ability;
 use Vaulter\Drive\Exceptions\Access\PermissionDeniedException;
 use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
 use Vaulter\Drive\Exceptions\Profiles\ProfileRestrictionException;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeEditAccess;
+use Vaulter\Drive\Vaulter;
 use Vaulter\Sheets\Actions\CommitWorkbookCommand;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
@@ -23,19 +26,21 @@ use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
+use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Projections\ReadCellProjection;
 use Vaulter\Sheets\Queries\ReadWorkbookRange;
+use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 
 /**
  * @phpstan-import-type ProjectionHead from ReadCellProjection
  * @phpstan-import-type Rectangle from ReadCellProjection
  */
-final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader
+final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
 {
     public function __construct(
         private DocumentsManager $documents,
@@ -45,6 +50,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         private NodeEditAccess $access,
         private WorkbookExchange $exchange,
         private ReadCellProjection $projections,
+        private Vaulter $vaulter,
     ) {}
 
     /**
@@ -88,6 +94,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
                     'insert_row_before', 'delete_row', 'insert_column_before', 'delete_column',
                     'add_sheet', 'rename_sheet', 'delete_sheet',
                     'set_format', 'merge_cells', 'unmerge_cells', 'set_freeze', 'fill_formula',
+                    'define_table', 'append_table_row', 'sort_table',
                 ] : [],
             'exchange' => $this->exchange->capabilitiesForAccess($context, $node, $editable, $protocol),
         ];
@@ -157,6 +164,353 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         }
 
         throw new WorkbookProblem('contention', 503);
+    }
+
+    /**
+     * @param  list<string>                                          $fields
+     * @return array{marker: WorkbookMarker, ranges: list<stdClass>}
+     */
+    public function readRangeAtRevision(
+        DriveContext $context,
+        string $node,
+        string $sheet,
+        string $range,
+        int $maxCells,
+        array $fields,
+        string $revisionId,
+    ): array {
+        $bounds = ReadCellProjection::bounds($range);
+        if ($sheet === '' || strlen($sheet) > 255 || $bounds === null || $maxCells < 1 || $maxCells > 10_000 || $revisionId === '') {
+            throw new WorkbookProblem('invalid_command', 422);
+        }
+        [$firstRow, $firstColumn, $lastRow, $lastColumn] = $bounds;
+        if (($lastRow - $firstRow + 1) * ($lastColumn - $firstColumn + 1) > $maxCells) {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
+
+        try {
+            $state = $this->loadWorkbook($context, $node, $revisionId);
+        } catch (NodeNotFoundException|NotADocumentException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+
+        $marker = self::marker($state);
+        $cachedHead = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
+        if ($cachedHead !== null) {
+            $ranges = $this->projections->ranges($cachedHead, $sheet, [$range => $bounds], $maxCells);
+            self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
+        } else {
+            $snapshot = $this->codec->snapshot($state->content);
+            $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
+            self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
+        }
+
+        $this->authorizeDelivery($context, $node);
+
+        return ['marker' => $marker, 'ranges' => ReadWorkbookRange::selectFields($ranges, $fields)];
+    }
+
+    /**
+     * @param  list<string>         $rowIds
+     * @param  list<string>         $columnIds
+     * @param  list<string>         $fields
+     * @return array<string, mixed>
+     */
+    public function resolveReference(
+        DriveContext $context,
+        string $node,
+        string $tableId,
+        array $rowIds,
+        array $columnIds,
+        ?string $revisionId = null,
+        array $fields = [],
+    ): array {
+        if ($tableId === '' || strlen($tableId) > 255 || $rowIds === [] || $columnIds === []) {
+            throw new WorkbookProblem('invalid_command', 422);
+        }
+        foreach ($rowIds as $rowId) {
+            if ($rowId === '' || strlen($rowId) > 255) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+        }
+        foreach ($columnIds as $columnId) {
+            if ($columnId === '' || strlen($columnId) > 255) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+        }
+        if (count($rowIds) * count($columnIds) > 10_000) {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
+
+        $effectiveFields = $fields === [] ? ['value', 'display_text', 'number_format', 'formula'] : $fields;
+
+        if ($revisionId !== null) {
+            if ($revisionId === '') {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            try {
+                $state = $this->loadWorkbook($context, $node, $revisionId);
+            } catch (NodeNotFoundException|NotADocumentException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            $marker = self::marker($state);
+            $snapshot = $this->codec->snapshot($state->content);
+            $cached = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
+
+            $resolved = $this->resolveAgainstSnapshot($node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, $cached, $revisionId);
+            $this->authorizeDelivery($context, $node);
+
+            return $resolved;
+        }
+
+        ['result' => $indexed, 'headChanged' => $headChanged] = $this->projected($context, $node, function (array $head) use ($node, $tableId, $rowIds, $columnIds, $effectiveFields): array {
+            $snapshot = $this->projections->snapshot($head['id']);
+            if ($snapshot === null) {
+                throw new WorkbookProblem('runtime_failed', 503);
+            }
+
+            return $this->resolveAgainstSnapshot($node, $tableId, $rowIds, $columnIds, $effectiveFields, $head['marker'], $snapshot, $head, null);
+        });
+        if ($indexed !== null) {
+            return $indexed;
+        }
+
+        for ($attempt = $headChanged ? 1 : 0; $attempt < 2; $attempt++) {
+            try {
+                $state = $this->loadWorkbook($context, $node);
+            } catch (NodeNotFoundException|NotADocumentException|PermissionDeniedException|ProfileRestrictionException) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            $marker = self::marker($state);
+            $snapshot = $this->codec->snapshot($state->content);
+            $failure = null;
+            try {
+                $resolved = $this->resolveAgainstSnapshot($node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, null, null);
+            } catch (WorkbookProblem $failure) {
+                $resolved = [];
+            }
+            $current = $this->authorizeDelivery($context, $node);
+            if ($current->documentId !== $state->documentId || $current->generation !== $marker->generation
+                || $current->stateVersion !== $marker->position) {
+                continue;
+            }
+            if ($failure !== null) {
+                throw $failure;
+            }
+
+            return $resolved;
+        }
+
+        throw new WorkbookProblem('contention', 503);
+    }
+
+    /**
+     * @param  list<string>         $rowIds
+     * @param  list<string>         $columnIds
+     * @return array<string, mixed>
+     */
+    public function snapshotReference(
+        DriveContext $context,
+        string $node,
+        string $tableId,
+        array $rowIds,
+        array $columnIds,
+        string $revisionId,
+    ): array {
+        if ($revisionId === '') {
+            throw new WorkbookProblem('invalid_command', 422);
+        }
+        $this->authorizeDownload($context, $node);
+        $resolved = $this->resolveReference(
+            context: $context,
+            node: $node,
+            tableId: $tableId,
+            rowIds: $rowIds,
+            columnIds: $columnIds,
+            revisionId: $revisionId,
+            fields: ['value', 'display_text', 'number_format', 'formula', 'literal', 'calc_error'],
+        );
+        $this->authorizeDownload($context, $node);
+
+        if (($resolved['status'] ?? null) !== 'resolved') {
+            throw new WorkbookProblem('unknown_target', 422, [
+                'stale_reason' => $resolved['stale_reason'] ?? null,
+            ]);
+        }
+
+        $digest = CanonicalJson::sha256((object) [
+            'node_id' => $node,
+            'revision_id' => $revisionId,
+            'table_id' => $tableId,
+            'row_ids' => $rowIds,
+            'column_ids' => $columnIds,
+            'cells' => $resolved['cells'] ?? [],
+        ]);
+
+        return $resolved + ['digest' => $digest];
+    }
+
+    /**
+     * @param  list<string>         $rowIds
+     * @param  list<string>         $columnIds
+     * @param  list<string>         $fields
+     * @param  ProjectionHead|null  $cachedHead
+     * @return array<string, mixed>
+     */
+    private function resolveAgainstSnapshot(
+        string $node,
+        string $tableId,
+        array $rowIds,
+        array $columnIds,
+        array $fields,
+        WorkbookMarker $marker,
+        stdClass $snapshot,
+        ?array $cachedHead,
+        ?string $revisionId,
+    ): array {
+        $pinned = $revisionId !== null;
+        $binding = null;
+        foreach (self::objectList($snapshot->tables ?? null) as $candidate) {
+            if (($candidate->table_id ?? null) === $tableId) {
+                $binding = $candidate;
+
+                break;
+            }
+        }
+        if ($binding === null) {
+            return [
+                'status' => 'stale',
+                'stale_reason' => 'table_deleted',
+                'pinned' => $pinned,
+                'revision_id' => $revisionId,
+                'node_id' => $node,
+                'table_id' => $tableId,
+                'sheet_id' => null,
+                'marker' => $marker,
+                'missing_row_ids' => $rowIds,
+                'missing_column_ids' => $columnIds,
+                'cells' => [],
+                'ranges' => [],
+            ];
+        }
+
+        $rowPositions = [];
+        foreach (self::objectList($binding->rows ?? null) as $rowObj) {
+            if (is_string($rowObj->row_id ?? null) && is_int($rowObj->row ?? null)) {
+                $rowPositions[$rowObj->row_id] = $rowObj->row;
+            }
+        }
+        $colPositions = [];
+        foreach (self::objectList($binding->columns ?? null) as $colObj) {
+            if (is_string($colObj->column_id ?? null) && is_int($colObj->column ?? null)) {
+                $colPositions[$colObj->column_id] = $colObj->column;
+            }
+        }
+
+        $missingRows = array_values(array_filter($rowIds, static fn (string $id): bool => !array_key_exists($id, $rowPositions)));
+        $missingCols = array_values(array_filter($columnIds, static fn (string $id): bool => !array_key_exists($id, $colPositions)));
+        $sheetId = is_string($binding->sheet_id ?? null) ? $binding->sheet_id : '';
+
+        if ($missingRows !== [] || $missingCols !== []) {
+            $reason = $missingCols !== [] ? 'column_deleted' : 'row_deleted';
+
+            return [
+                'status' => 'stale',
+                'stale_reason' => $reason,
+                'pinned' => $pinned,
+                'revision_id' => $revisionId,
+                'node_id' => $node,
+                'table_id' => $tableId,
+                'sheet_id' => $sheetId,
+                'marker' => $marker,
+                'missing_row_ids' => $missingRows,
+                'missing_column_ids' => $missingCols,
+                'cells' => [],
+                'ranges' => [],
+            ];
+        }
+
+        $uniqueRows = array_values(array_unique(array_map(static fn (string $id): int => $rowPositions[$id], $rowIds)));
+        $uniqueCols = array_values(array_unique(array_map(static fn (string $id): int => $colPositions[$id], $columnIds)));
+        sort($uniqueRows);
+        sort($uniqueCols);
+
+        $ranges = [];
+        $columnRuns = self::runs($uniqueCols);
+        foreach (self::runs($uniqueRows) as [$firstRow, $lastRow]) {
+            foreach ($columnRuns as [$firstCol, $lastCol]) {
+                $first = ReadCellProjection::address($firstCol, $firstRow);
+                $last = ReadCellProjection::address($lastCol, $lastRow);
+                $ranges[$first === $last ? $first : $first.':'.$last] = [$firstRow, $firstCol, $lastRow, $lastCol];
+            }
+        }
+
+        $rawRanges = $cachedHead !== null
+            ? $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols)
+            : $this->read($marker, $snapshot, $sheetId, $ranges);
+
+        /** @var array<string, array<string, mixed>> $cellLookup */
+        $cellLookup = [];
+        $selectedFields = array_fill_keys(['sheet_id', 'a1', 'row', 'column', ...$fields], true);
+        foreach ($rawRanges as $part) {
+            foreach (is_array($part->cells ?? null) ? $part->cells : [] as $cell) {
+                if ($cell instanceof stdClass && is_int($cell->row ?? null) && is_int($cell->column ?? null)) {
+                    $cellLookup[$cell->row.':'.$cell->column] = array_intersect_key(get_object_vars($cell), $selectedFields);
+                }
+            }
+        }
+
+        $orderedCells = [];
+        foreach ($rowIds as $rowId) {
+            $r = $rowPositions[$rowId];
+            foreach ($columnIds as $colId) {
+                $c = $colPositions[$colId];
+                $cellVars = $cellLookup[$r.':'.$c] ?? [
+                    'sheet_id' => $sheetId,
+                    'a1' => ReadCellProjection::address($c, $r),
+                    'row' => $r,
+                    'column' => $c,
+                    'value' => null,
+                ];
+                $cellVars['row_id'] = $rowId;
+                $cellVars['column_id'] = $colId;
+                $orderedCells[] = (object) $cellVars;
+            }
+        }
+
+        return [
+            'status' => 'resolved',
+            'pinned' => $pinned,
+            'revision_id' => $revisionId,
+            'node_id' => $node,
+            'table_id' => $tableId,
+            'sheet_id' => $sheetId,
+            'marker' => $marker,
+            'missing_row_ids' => [],
+            'missing_column_ids' => [],
+            'cells' => $orderedCells,
+            'ranges' => ReadWorkbookRange::selectFields($rawRanges, $fields),
+        ];
+    }
+
+    private function authorizeDownload(DriveContext $context, string $node): void
+    {
+        $actor = $context->actor->authorizable();
+        if ($actor === null) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        $handle = $this->vaulter->findDriveById($context->operation->scope->id);
+        if ($handle === null) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        try {
+            $flags = $handle->actingAs($actor)->nodes()->abilities($node)->flags;
+        } catch (NodeNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        if (($flags[Ability::View->value] ?? false) !== true || ($flags[Ability::Download->value] ?? false) !== true) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
     }
 
     /**
@@ -436,9 +790,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         return $result;
     }
 
-    private function loadWorkbook(DriveContext $context, string $node): DocumentSnapshot
+    private function loadWorkbook(DriveContext $context, string $node, ?string $revisionId = null): DocumentSnapshot
     {
-        $state = $this->documents->forContext($context)->content($node);
+        $state = $this->documents->forContext($context)->content($node, $revisionId);
         if (!$state->content instanceof WorkbookContent) {
             throw $state->type === SpreadsheetDocumentType::KEY
                 ? new WorkbookProblem('unsupported_content', 422)

@@ -6,6 +6,7 @@ export {
   classifyWorkbookReference,
   createWorkbookRangeReader,
   exportWorkbookReferences,
+  isSemanticTarget,
   parseWorkbookReference,
   settleRange,
 } from './contract'
@@ -18,6 +19,9 @@ export type {
   WorkbookRangeReader,
   WorkbookRangeRequest,
   WorkbookRangeResult,
+  WorkbookRangeTarget,
   WorkbookReferenceLocation,
   WorkbookReferenceTarget,
+  WorkbookSemanticTarget,
+  WorkbookStaleReason,
 } from './contract'

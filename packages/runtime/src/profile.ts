@@ -89,6 +89,9 @@ export const SUPPORTED_COMMANDS = [
     'unmerge_cells',
     'set_freeze',
     'fill_formula',
+    'define_table',
+    'append_table_row',
+    'sort_table',
 ] as const;
 
 export type SupportedCommand = (typeof SUPPORTED_COMMANDS)[number];
@@ -102,6 +105,7 @@ const STRUCTURAL_COMMANDS: ReadonlySet<string> = new Set([
     'delete_row',
     'insert_column_before',
     'delete_column',
+    'sort_table',
 ]);
 
 export const DEFAULT_LIMITS = {

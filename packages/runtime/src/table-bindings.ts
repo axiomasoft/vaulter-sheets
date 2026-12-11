@@ -135,6 +135,62 @@ export class TableBindings {
         }
     }
 
+    /** Defines a new logical table binding on an existing sheet. */
+    defineTable(binding: TableBinding): TableBinding {
+        if (this.#tables.some(candidate => candidate.table_id === binding.table_id)) {
+            throw new WireError('precondition_failed', `table ${binding.table_id} already exists`, {table_id: binding.table_id});
+        }
+        const columns = new Set<number>();
+        const columnIds = new Set<string>();
+        for (const col of binding.columns) {
+            if (columnIds.has(col.column_id) || columns.has(col.column)) {
+                throw new WireError('invalid_message', `inconsistent column binding ${col.column_id} in ${binding.table_id}`);
+            }
+            columnIds.add(col.column_id);
+            columns.add(col.column);
+        }
+        const rows = new Set<number>();
+        const rowIds = new Set<string>();
+        for (const row of binding.rows) {
+            if (rowIds.has(row.row_id) || rows.has(row.row) || row.row <= binding.header_row) {
+                throw new WireError('invalid_message', `inconsistent row binding ${row.row_id} in ${binding.table_id}`);
+            }
+            rowIds.add(row.row_id);
+            rows.add(row.row);
+        }
+        const copy: TableBinding = structuredClone(binding);
+        this.#tables.push(copy);
+        return copy;
+    }
+
+    /** Appends rows after the table's current last row with owner-assigned row IDs. */
+    appendRows(sheetId: string, tableId: string, rowIds: string[], maxRows?: number): number[] {
+        const table = this.table(sheetId, tableId);
+        if (rowIds.length === 0) {
+            throw new WireError('identity_required', `append_table_row on ${tableId} requires new_row_ids`, {table_id: tableId});
+        }
+        const startRow = Math.max(table.header_row, ...table.rows.map(binding => binding.row)) + 1;
+        if (maxRows !== undefined && startRow + rowIds.length - 1 > maxRows) {
+            throw new WireError('unknown_target', `rows ${startRow}:${startRow + rowIds.length - 1} are outside sheet ${sheetId}`);
+        }
+        const assignedRows: number[] = [];
+        for (const [offset, rowId] of rowIds.entries()) {
+            if (table.rows.some(binding => binding.row_id === rowId) || rowIds.indexOf(rowId) !== offset) {
+                throw new WireError('identity_required', `row ID ${rowId} is already used in ${tableId}`, {row_id: rowId});
+            }
+            const targetRow = startRow + offset;
+            table.rows.push({row_id: rowId, row: targetRow});
+            assignedRows.push(targetRow);
+        }
+        return assignedRows;
+    }
+
+    /** Assigns reordered logical row IDs to the sorted sequence of slot row numbers. */
+    reorderRows(sheetId: string, tableId: string, orderedPairs: {row_id: string; row: number}[]): void {
+        const table = this.table(sheetId, tableId);
+        table.rows = orderedPairs.map(pair => ({row_id: pair.row_id, row: pair.row}));
+    }
+
     toJSON(): TableBinding[] {
         return [...this.#tables]
             .sort((a, b) => (a.table_id < b.table_id ? -1 : a.table_id > b.table_id ? 1 : 0))

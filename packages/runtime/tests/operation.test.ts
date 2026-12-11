@@ -942,3 +942,158 @@ test('returns HTTP 200 at M=13993 and HTTP 413 at M=13992 (while keeping CLI wir
         await overServer.close();
     }
 });
+
+test('supports define_table, append_table_row, and sort_table while refusing unsafe cross-row formulas', async () => {
+    const base = request('apply');
+    const wb = base.workbook as JsonObject;
+    wb.tables = [];
+    const detail = ((wb.native as JsonObject).sheets as JsonObject).detail as JsonObject;
+    detail.cellData = {
+        '0': {'0': {v: 'Item', t: 1}, '1': {v: 'Qty', t: 1}, '2': {v: 'Price', t: 1}, '3': {v: 'Total', t: 1}},
+        '1': {'0': {v: 'Beta', t: 1}, '1': {v: 2, t: 2}, '2': {v: 15, t: 2}, '3': {f: '=B2*C2'}},
+    };
+    (base.base as JsonObject).sha256 = sha256Canonical(wb);
+    base.commands = [
+        {
+            kind: 'define_table',
+            sheet_id: 'detail',
+            table_id: 'orders',
+            header_row: 1,
+            columns: [
+                {column_id: 'item', column: 1},
+                {column_id: 'qty', column: 2},
+                {column_id: 'price', column: 3},
+                {column_id: 'total', column: 4},
+            ],
+            rows: [{row_id: 'r_beta', row: 2}],
+        },
+        {
+            kind: 'append_table_row',
+            sheet_id: 'detail',
+            table_id: 'orders',
+            values: [{item: {text: 'Alpha'}, qty: {number: 5}, price: {number: 2}}],
+            new_row_ids: ['r_alpha'],
+        },
+        {
+            kind: 'set_formula',
+            sheet_id: 'detail',
+            row: 3,
+            column: 4,
+            expected: null,
+            formula: '=B3*C3',
+        },
+        {
+            kind: 'sort_table',
+            sheet_id: 'detail',
+            table_id: 'orders',
+            column_id: 'total',
+            direction: 'asc',
+        },
+    ];
+    const applied = await processFrame(Buffer.from(JSON.stringify(base) + '\n'));
+    assert.equal(applied.ok, true, JSON.stringify(applied));
+    if (!applied.ok || applied.operation !== 'apply') assert.fail('expected apply success');
+
+    const sortedTable = applied.workbook.tables.find(t => t.table_id === 'orders');
+    assert.ok(sortedTable);
+    assert.deepEqual(sortedTable.rows, [{row_id: 'r_alpha', row: 2}, {row_id: 'r_beta', row: 3}]);
+
+    // Readback confirms formulas moved and rewritten to their new rows: row 2 = Alpha (5*2=10), row 3 = Beta (2*15=30).
+    const readReq = request('apply');
+    readReq.operation = 'read';
+    delete readReq.commands;
+    readReq.workbook = JSON.parse(JSON.stringify(applied.workbook));
+    (readReq.base as JsonObject).sha256 = applied.candidate_sha256;
+    readReq.selector = {ranges: [{sheet_id: 'detail', range: 'A2:D3'}]};
+    const readRes = await processFrame(Buffer.from(JSON.stringify(readReq) + '\n'));
+    assert.equal(readRes.ok, true, JSON.stringify(readRes));
+    if (!readRes.ok || readRes.operation !== 'read') assert.fail('expected read success');
+    const cells = readRes.data.ranges[0].cells;
+    assert.equal(cells.find(c => c.a1 === 'A2')?.value, 'Alpha');
+    assert.equal(cells.find(c => c.a1 === 'D2')?.formula, '=B2*C2');
+    assert.equal(cells.find(c => c.a1 === 'D2')?.value, 10);
+    assert.equal(cells.find(c => c.a1 === 'A3')?.value, 'Beta');
+    assert.equal(cells.find(c => c.a1 === 'D3')?.formula, '=B3*C3');
+    assert.equal(cells.find(c => c.a1 === 'D3')?.value, 30);
+
+    // Fail-closed when a table row holds a cross-row relative formula (=B2 on row 3).
+    const unsafeReq = request('apply');
+    unsafeReq.workbook = JSON.parse(JSON.stringify(applied.workbook));
+    (unsafeReq.base as JsonObject).sha256 = applied.candidate_sha256;
+    unsafeReq.commands = [
+        {kind: 'set_formula', sheet_id: 'detail', row: 3, column: 4, expected: {formula: '=B3*C3'}, formula: '=D2+1'},
+        {kind: 'sort_table', sheet_id: 'detail', table_id: 'orders', column_id: 'item', direction: 'desc'},
+    ];
+    const unsafeRes = await processFrame(Buffer.from(JSON.stringify(unsafeReq) + '\n'));
+    assert.equal(unsafeRes.ok, false);
+    if (!unsafeRes.ok) {
+        assert.equal(unsafeRes.error.code, 'unsupported_content');
+        assert.equal((unsafeRes.error.detail as {reason?: string})?.reason, 'unsafe_cross_row_formula');
+    }
+});
+
+test('sort_table preserves raw numeric values and numfmt display_text across styled cells', async () => {
+    const base = request('apply');
+    base.commands = [
+        {
+            kind: 'define_table',
+            sheet_id: 'detail',
+            table_id: 'styled_orders',
+            header_row: 1,
+            columns: [
+                {column_id: 'item', column: 1},
+                {column_id: 'amount', column: 2},
+            ],
+            rows: [{row_id: 'r_big', row: 2}],
+        },
+        {
+            kind: 'set_number',
+            sheet_id: 'detail',
+            row: 2,
+            column: 2,
+            expected: {number: 2},
+            value: 200,
+        },
+        {
+            kind: 'append_table_row',
+            sheet_id: 'detail',
+            table_id: 'styled_orders',
+            values: [{item: {text: 'Small'}, amount: {number: 50}}],
+            new_row_ids: ['r_small'],
+        },
+        {
+            kind: 'set_format',
+            sheet_id: 'detail',
+            start_row: 2,
+            start_column: 2,
+            end_row: 3,
+            end_column: 2,
+            format: {numFmt: '$#,##0.00'},
+        },
+        {
+            kind: 'sort_table',
+            sheet_id: 'detail',
+            table_id: 'styled_orders',
+            column_id: 'amount',
+            direction: 'asc',
+        },
+    ];
+    const applied = await processFrame(Buffer.from(JSON.stringify(base) + '\n'));
+    assert.equal(applied.ok, true, JSON.stringify(applied));
+    if (!applied.ok || applied.operation !== 'apply') assert.fail('expected apply success');
+
+    const readReq = request('apply');
+    readReq.operation = 'read';
+    delete readReq.commands;
+    readReq.workbook = JSON.parse(JSON.stringify(applied.workbook));
+    (readReq.base as JsonObject).sha256 = applied.candidate_sha256;
+    readReq.selector = {ranges: [{sheet_id: 'detail', range: 'B2:B3'}]};
+    const readRes = await processFrame(Buffer.from(JSON.stringify(readReq) + '\n'));
+    assert.equal(readRes.ok, true, JSON.stringify(readRes));
+    if (!readRes.ok || readRes.operation !== 'read') assert.fail('expected read success');
+    const cells = readRes.data.ranges[0].cells;
+    assert.equal(cells[0]?.value, 50);
+    assert.equal(cells[0]?.display_text, '$50.00');
+    assert.equal(cells[1]?.value, 200);
+    assert.equal(cells[1]?.display_text, '$200.00');
+});

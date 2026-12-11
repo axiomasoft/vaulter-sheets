@@ -9,6 +9,7 @@ CREATE TABLE v_sheets_projection_builds (
     locale text NOT NULL CHECK (locale <> ''),
     state text NOT NULL CHECK (state IN ('building','ready')),
     calculated_position bigint CHECK (calculated_position >= 0 AND calculated_position <= source_position),
+    snapshot text,
     created_at timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
     UNIQUE (document_id, id, state),

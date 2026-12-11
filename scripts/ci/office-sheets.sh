@@ -38,10 +38,17 @@ docker exec -i "${container}" psql -X -v ON_ERROR_STOP=1 -U "${DB_USERNAME}" -d 
 vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests --filter="WorkbookCommandTest|WorkbookRealtimeTest|WorkbookExchangeTest"
 
 VAULTER_AI_DIR="${VAULTER_AI_DIR:-../vaulter-ai}"
-if [[ -d "${VAULTER_AI_DIR}/packages/sheets/tests" ]]; then
+ai_status="skipped"
+if [[ -d "${VAULTER_AI_DIR}/packages/sheets/tests" && -x "${VAULTER_AI_DIR}/vendor/bin/pest" ]]; then
     (
         cd "${VAULTER_AI_DIR}"
         vendor/bin/pest packages/sheets/tests/CurrentRowsTest.php packages/sheets/tests/CalculationTest.php packages/sheets/tests/SheetAclTest.php
         vendor/bin/pest packages/sheets/tests/FixedMembersTest.php --filter="PHP and HTTP replay|missing row_id|22x3"
     )
+    ai_status="passed"
+elif [[ "${SHEETS_REQUIRE_AI_TESTS:-0}" == "1" ]]; then
+    echo "SHEETS_REQUIRE_AI_TESTS=1 requires ${VAULTER_AI_DIR}/packages/sheets/tests and ${VAULTER_AI_DIR}/vendor/bin/pest" >&2
+    exit 1
 fi
+
+echo "==> Office sheets summary: pg=${SHEETS_POSTGRES_IMAGE:-postgres:18.7} runtime=built realtime=built vue=built sheets_tests=passed ai_tests=${ai_status}"

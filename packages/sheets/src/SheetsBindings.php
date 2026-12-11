@@ -10,10 +10,13 @@ use Vaulter\Modules\ModuleBindings;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
 use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookProvisioner;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
+use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Exchange\HttpWorkbookExchangeRuntime;
+use Vaulter\Sheets\Exchange\LaravelWorkbookProvisioner;
 use Vaulter\Sheets\Exchange\NodeWorkbookExchangeRuntime;
 use Vaulter\Sheets\Operations\LaravelWorkbookOperations;
 use Vaulter\Sheets\Operations\LaravelWorkbookRecoveryContext;
@@ -34,6 +37,8 @@ final class SheetsBindings implements ModuleBindings
         $app->scoped(WorkbookOperations::class, LaravelWorkbookOperations::class);
         $app->scoped(WorkbookFormulaAddition::class, LaravelWorkbookOperations::class);
         $app->scoped(WorkbookRangeReader::class, LaravelWorkbookOperations::class);
+        $app->scoped(WorkbookSemanticReferenceReader::class, LaravelWorkbookOperations::class);
+        $app->scoped(WorkbookProvisioner::class, LaravelWorkbookProvisioner::class);
         if (!$app->bound(WorkbookRecoveryContext::class)) {
             $app->scoped(WorkbookRecoveryContext::class, LaravelWorkbookRecoveryContext::class);
         }

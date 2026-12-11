@@ -102,7 +102,62 @@
         "losses": {"type": "array", "items": {"$ref": "#/$defs/lossEntry"}},
         "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
         "unknown_parts": {"type": "array", "items": {"type": "string"}},
-        "editable_published": {"type": "boolean"}
+        "editable_published": {"type": "boolean"},
+        "reconciliation": {"$ref": "#/$defs/reconciliationReport"}
+      }
+    },
+    "reconciliationReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["table_id", "sheet_id", "key_column", "mode", "matched", "added", "missing", "duplicate_keys", "missing_keys", "can_apply"],
+      "properties": {
+        "table_id": {"type": "string", "minLength": 1},
+        "sheet_id": {"type": "string", "minLength": 1},
+        "key_column": {"type": "string", "minLength": 1},
+        "mode": {"enum": ["preview", "apply"]},
+        "matched": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "row_id", "old_row", "new_row"],
+            "properties": {
+              "key": {"type": "string"},
+              "row_id": {"type": "string"},
+              "old_row": {"type": "integer", "minimum": 1},
+              "new_row": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "added": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "row_id", "new_row"],
+            "properties": {
+              "key": {"type": "string"},
+              "row_id": {"type": "string"},
+              "new_row": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "row_id", "old_row"],
+            "properties": {
+              "key": {"type": "string"},
+              "row_id": {"type": "string"},
+              "old_row": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "duplicate_keys": {"type": "array", "items": {"type": "string"}},
+        "missing_keys": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+        "can_apply": {"type": "boolean"}
       }
     },
     "exchangeSuccessResponse": {
@@ -133,7 +188,7 @@
           "additionalProperties": false,
           "required": ["code", "message"],
           "properties": {
-            "code": {"enum": ["invalid_message", "unsupported_version", "profile_mismatch", "format_disabled", "base_mismatch", "unsafe_archive", "unsupported_content", "unknown_target", "limit_exceeded", "calculation_timeout", "runtime_failed"]},
+            "code": {"enum": ["invalid_message", "unsupported_version", "profile_mismatch", "format_disabled", "base_mismatch", "unsafe_archive", "unsupported_content", "unknown_target", "reconciliation_blocked", "limit_exceeded", "calculation_timeout", "runtime_failed"]},
             "message": {"type": "string"},
             "detail": {"type": "object"}
           }

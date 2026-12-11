@@ -224,7 +224,12 @@ async function preview(view: WorkbookView, command: Command): Promise<void> {
 }
 
 /** Bind the public Univer command hook and keep optimistic mutations separate from the confirmed workbook. */
-export function connectNativeWorkbook(view: WorkbookView, options: Omit<ConstructorParameters<typeof WorkbookRoomClient>[0], 'onState'>) {
+export function connectNativeWorkbook(
+    view: WorkbookView,
+    options: Omit<ConstructorParameters<typeof WorkbookRoomClient>[0], 'onState'> & {
+        onState?: (state: WorkbookRoomState, pending: readonly PendingIntent[], delta?: WorkbookRoomDelta) => void;
+    },
+) {
     let disposed = false;
     let last: WorkbookRoomState | undefined;
     let pendingView: readonly PendingIntent[] = [];
@@ -380,6 +385,7 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
             }
             renderedPending = items;
         }).catch(cause => view.onRenderError?.(cause));
+        options.onState?.(state, pending, delta);
     }
 
     const client = new WorkbookRoomClient({...options, onState: render});

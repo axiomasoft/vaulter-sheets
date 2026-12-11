@@ -21,6 +21,7 @@ final readonly class SheetsSchema implements ModuleSchema
             'sheets_commands', 'sheets_projection_builds', 'sheets_projection_heads',
             'sheets_projection_sheets', 'sheets_projection_tables', 'sheets_projection_columns',
             'sheets_projection_rows', 'sheets_projection_cells', 'sheets_exchange_jobs', 'sheets_exchange_admissions',
+            'sheets_workbook_provisions',
         ];
     }
 
@@ -34,6 +35,8 @@ final readonly class SheetsSchema implements ModuleSchema
             new KeyColumnExpectation('sheets_exchange_jobs', 'document_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'source_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'output_blob_id', 'REF'),
+            new KeyColumnExpectation('sheets_workbook_provisions', 'source_blob_id', 'REF'),
+            new KeyColumnExpectation('sheets_workbook_provisions', 'created_document_id', 'REF'),
         ];
     }
 
@@ -54,6 +57,7 @@ final readonly class SheetsSchema implements ModuleSchema
             $db->statement("SET LOCAL statement_timeout = '15s'");
             foreach ([
                 'document_id' => 'documents',
+                'created_document_id' => 'documents',
                 'evidence_blob_id' => 'blobs',
                 'source_blob_id' => 'blobs',
                 'output_blob_id' => 'blobs',

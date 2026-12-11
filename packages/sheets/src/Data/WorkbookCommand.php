@@ -35,10 +35,12 @@ final readonly class WorkbookCommand
             'insert_row_before', 'delete_row', 'insert_column_before', 'delete_column',
             'add_sheet', 'rename_sheet', 'delete_sheet',
             'set_format', 'merge_cells', 'unmerge_cells', 'set_freeze', 'fill_formula',
+            'define_table', 'append_table_row', 'sort_table',
         ];
         $structural = [
             'insert_row_before', 'delete_row', 'insert_column_before', 'delete_column',
             'add_sheet', 'rename_sheet', 'delete_sheet',
+            'define_table', 'append_table_row', 'sort_table',
         ];
         $normalized = [];
         foreach ($commands as $command) {
@@ -117,6 +119,20 @@ final readonly class WorkbookCommand
         }
         if ($command->kind === 'delete_sheet') {
             return array_diff(array_keys(get_object_vars($command)), ['kind', 'sheet_id']) === [];
+        }
+        if ($command->kind === 'define_table') {
+            return self::validDefineTable($command);
+        }
+        if ($command->kind === 'append_table_row') {
+            return self::validAppendTableRow($command);
+        }
+        if ($command->kind === 'sort_table') {
+            $extra = array_diff(array_keys(get_object_vars($command)), ['kind', 'sheet_id', 'table_id', 'column_id', 'direction']);
+
+            return $extra === []
+                && is_string($command->table_id ?? null) && $command->table_id !== '' && strlen($command->table_id) <= 255
+                && is_string($command->column_id ?? null) && $command->column_id !== '' && strlen($command->column_id) <= 255
+                && (!property_exists($command, 'direction') || in_array($command->direction, ['asc', 'desc'], true));
         }
         if ($command->kind === 'set_freeze') {
             return array_diff(array_keys(get_object_vars($command)), ['kind', 'sheet_id', 'row_count', 'column_count']) === []
@@ -318,6 +334,86 @@ final readonly class WorkbookCommand
         if (property_exists($format, 'numFmt') && $format->numFmt !== null
             && (!is_string($format->numFmt) || $format->numFmt === '' || strlen($format->numFmt) > 255)) {
             return false;
+        }
+
+        return true;
+    }
+
+    private static function validDefineTable(stdClass $command): bool
+    {
+        $extra = array_diff(array_keys(get_object_vars($command)), ['kind', 'sheet_id', 'table_id', 'header_row', 'columns', 'rows']);
+        if ($extra !== []
+            || !is_string($command->table_id ?? null) || $command->table_id === '' || strlen($command->table_id) > 255
+            || !self::coordinate($command->header_row ?? null)
+            || !is_array($command->columns ?? null) || !array_is_list($command->columns) || $command->columns === []) {
+            return false;
+        }
+        $colIds = [];
+        $colNums = [];
+        foreach ($command->columns as $col) {
+            if (!$col instanceof stdClass || array_diff(array_keys(get_object_vars($col)), ['column_id', 'column']) !== []
+                || !is_string($col->column_id ?? null) || $col->column_id === '' || strlen($col->column_id) > 255
+                || !self::coordinate($col->column ?? null)
+                || in_array($col->column_id, $colIds, true) || in_array($col->column, $colNums, true)) {
+                return false;
+            }
+            $colIds[] = $col->column_id;
+            $colNums[] = $col->column;
+        }
+        if (!property_exists($command, 'rows')) {
+            return true;
+        }
+        if (!is_array($command->rows) || !array_is_list($command->rows)) {
+            return false;
+        }
+        $rowIds = [];
+        $rowNums = [];
+        foreach ($command->rows as $row) {
+            if (!$row instanceof stdClass || array_diff(array_keys(get_object_vars($row)), ['row_id', 'row']) !== []
+                || !is_string($row->row_id ?? null) || $row->row_id === '' || strlen($row->row_id) > 255
+                || !self::coordinate($row->row ?? null) || $row->row <= $command->header_row
+                || in_array($row->row_id, $rowIds, true) || in_array($row->row, $rowNums, true)) {
+                return false;
+            }
+            $rowIds[] = $row->row_id;
+            $rowNums[] = $row->row;
+        }
+
+        return true;
+    }
+
+    private static function validAppendTableRow(stdClass $command): bool
+    {
+        $extra = array_diff(array_keys(get_object_vars($command)), ['kind', 'sheet_id', 'table_id', 'count', 'values']);
+        if ($extra !== []
+            || !is_string($command->table_id ?? null) || $command->table_id === '' || strlen($command->table_id) > 255) {
+            return false;
+        }
+        $count = null;
+        if (property_exists($command, 'count')) {
+            if (!self::coordinate($command->count) || $command->count > 10_000) {
+                return false;
+            }
+            $count = $command->count;
+        }
+        if (!property_exists($command, 'values')) {
+            return true;
+        }
+        if (!is_array($command->values) || !array_is_list($command->values) || $command->values === []) {
+            return false;
+        }
+        if ($count !== null && $count !== count($command->values)) {
+            return false;
+        }
+        foreach ($command->values as $rowMap) {
+            if (!$rowMap instanceof stdClass) {
+                return false;
+            }
+            foreach (get_object_vars($rowMap) as $colId => $literal) {
+                if ($colId === '' || !self::validContent($literal, literal: true)) {
+                    return false;
+                }
+            }
         }
 
         return true;
