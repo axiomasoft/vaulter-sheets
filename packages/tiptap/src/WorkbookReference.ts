@@ -4,6 +4,7 @@ import WorkbookPreview from './WorkbookPreview.vue'
 import {
   buildWorkbookReferenceUrl,
   classifyWorkbookReference,
+  isSemanticTarget,
   type WorkbookRangeReader,
   type WorkbookReferenceLocation,
   type WorkbookReferenceTarget,
@@ -51,7 +52,9 @@ export const WorkbookReference = Extension.create<WorkbookReferenceOptions>({
         if (editor.schema.marks.link === undefined) return false
         const href = buildWorkbookReferenceUrl(this.options, target)
         if (href === null) return false
-        const label = text && text.trim() !== '' ? text : target.range
+        const label = text && text.trim() !== ''
+          ? text
+          : (isSemanticTarget(target) ? target.tableId : target.range)
         return commands.insertContent({type: 'text', text: label, marks: [{type: 'link', attrs: {href}}]})
       },
     }

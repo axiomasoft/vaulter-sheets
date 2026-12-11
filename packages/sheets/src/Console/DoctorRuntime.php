@@ -48,9 +48,14 @@ final class DoctorRuntime extends Command
         $urlRaw = config('vaulter-sheets.runtime_url');
         $url = is_string($urlRaw) ? rtrim($urlRaw, '/') : '';
 
-        return $url !== ''
+        $status = $url !== ''
             ? $this->checkHttp($url, $limits, $exchangeRuntime)
             : $this->checkCli($limits, $exchangeRuntime);
+        if ($status !== self::SUCCESS) {
+            return $status;
+        }
+
+        return $this->checkRealtime();
     }
 
     private function checkHttp(string $url, WorkbookLimits $limits, WorkbookExchangeRuntime $exchangeRuntime): int
@@ -192,6 +197,52 @@ final class DoctorRuntime extends Command
         }
 
         $this->info('runtime ok');
+
+        return self::SUCCESS;
+    }
+
+    private function checkRealtime(): int
+    {
+        $enabled = config()->boolean('vaulter.modules.sheets-realtime', false);
+        $urlRaw = config('vaulter-sheets.realtime.url');
+        $url = is_string($urlRaw) ? rtrim($urlRaw, '/') : '';
+        if (!$enabled && $url === '') {
+            return self::SUCCESS;
+        }
+        if ($url === '') {
+            $this->error('realtime_unavailable');
+
+            return self::FAILURE;
+        }
+
+        $httpUrl = match (true) {
+            str_starts_with($url, 'ws://') => 'http://'.substr($url, 5),
+            str_starts_with($url, 'wss://') => 'https://'.substr($url, 6),
+            default => $url,
+        };
+
+        try {
+            $response = Http::withOptions(['allow_redirects' => false, 'decode_content' => false, 'stream' => true])
+                ->timeout(self::PROBE_TIMEOUT_SECONDS)
+                ->get($httpUrl.'/readyz');
+            if ($response->status() !== 200) {
+                $this->error('realtime_unavailable');
+
+                return self::FAILURE;
+            }
+            $body = BoundedHttpStream::read($response, self::MAX_CAPABILITIES_BYTES);
+        } catch (ConnectionException|RuntimeException) {
+            $this->error('realtime_unavailable');
+
+            return self::FAILURE;
+        }
+
+        $decoded = $this->decodeSingleJson(trim($body));
+        if (!$decoded instanceof stdClass || ($decoded->ready ?? null) !== true) {
+            $this->error('realtime_unavailable');
+
+            return self::FAILURE;
+        }
 
         return self::SUCCESS;
     }

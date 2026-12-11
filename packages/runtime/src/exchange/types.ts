@@ -3,6 +3,48 @@ import type {Json, JsonObject, WorkbookV2} from '../protocol.ts';
 export type ExchangeFormat = 'csv' | 'xlsx';
 export type ExchangeOperation = 'import' | 'export';
 
+export interface ReconcileOptions {
+    table_id: string;
+    sheet_id?: string;
+    header_row?: number;
+    key_column: string;
+    mode: 'preview' | 'apply';
+    column_mapping?: Record<string, string>;
+    missing_row_policy?: 'keep_missing' | 'drop_missing';
+}
+
+export interface ReconciliationMatchedRow {
+    key: string;
+    row_id: string;
+    old_row: number;
+    new_row: number;
+}
+
+export interface ReconciliationAddedRow {
+    key: string;
+    row_id: string;
+    new_row: number;
+}
+
+export interface ReconciliationMissingRow {
+    key: string;
+    row_id: string;
+    old_row: number;
+}
+
+export interface ReconciliationReport {
+    table_id: string;
+    sheet_id: string;
+    key_column: string;
+    mode: 'preview' | 'apply';
+    matched: ReconciliationMatchedRow[];
+    added: ReconciliationAddedRow[];
+    missing: ReconciliationMissingRow[];
+    duplicate_keys: string[];
+    missing_keys: number[];
+    can_apply: boolean;
+}
+
 export interface ExchangeRequest {
     version: 1;
     request_id: string;
@@ -63,6 +105,7 @@ export interface ExchangeReport {
     diagnostics: ExchangeDiagnostic[];
     unknown_parts: string[];
     editable_published: boolean;
+    reconciliation?: ReconciliationReport;
 }
 
 export type ExchangeErrorCode =
@@ -74,6 +117,7 @@ export type ExchangeErrorCode =
     | 'unsafe_archive'
     | 'unsupported_content'
     | 'unknown_target'
+    | 'reconciliation_blocked'
     | 'limit_exceeded'
     | 'calculation_timeout'
     | 'runtime_failed';

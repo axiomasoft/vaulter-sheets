@@ -417,6 +417,190 @@ export class UniverWorkbookSession {
         this.cell(sheetId, coord).setFormula(formula);
     }
 
+    /**
+     * Reorders logical table rows by evaluated column values while keeping styles, formulas, and row bindings consistent.
+     * Refuses any formula referencing another row via relative row references or intersecting merged regions.
+     */
+    async sortTableRows(
+        sheetId: string,
+        table: {header_row: number; columns: {column_id: string; column: number}[]; rows: {row_id: string; row: number}[]},
+        keyColumn: number,
+        direction: 'asc' | 'desc',
+        timeoutMs: number,
+    ): Promise<{ordered: {row_id: string; row: number}[]; startRow: number; endRow: number; startColumn: number; endColumn: number} | null> {
+        const sheet = this.sheet(sheetId);
+        if (table.rows.length <= 1) return null;
+        await this.settle(timeoutMs);
+
+        const sortedBindings = [...table.rows].sort((a, b) => a.row - b.row);
+        const slotRows = sortedBindings.map(r => r.row);
+        const tableRowSet = new Set(slotRows);
+        const cols = [...table.columns].sort((a, b) => a.column - b.column).map(c => c.column);
+        if (cols.length === 0) return null;
+
+        const minRow0 = engineIndex(slotRows[0]);
+        const maxRow0 = engineIndex(slotRows[slotRows.length - 1]);
+        const minCol0 = engineIndex(cols[0]);
+        const maxCol0 = engineIndex(cols[cols.length - 1]);
+        for (const merge of sheet.getMergeData()) {
+            const mr = merge.getRange();
+            if (mr.startRow <= maxRow0 && mr.endRow >= minRow0 && mr.startColumn <= maxCol0 && mr.endColumn >= minCol0) {
+                throw new WireError('unsupported_content', 'cannot sort table containing merged cells', {reason: 'merged_cells_in_table'});
+            }
+        }
+
+        const currentSheetName = sheet.getSheetName();
+        const snapshots = new Map<string, {cellData: Record<string, unknown> | null; formula: string | null}>();
+        const sortKeys = new Map<string, CellReadback['value']>();
+
+        for (const binding of sortedBindings) {
+            const keyRead = this.readback(sheetId, {row: binding.row, column: keyColumn});
+            sortKeys.set(binding.row_id, keyRead.calc_error !== null ? null : keyRead.value);
+            for (const col of cols) {
+                const coord = {row: binding.row, column: col};
+                const range = this.cell(sheetId, coord);
+                const formula = range.getFormula();
+                if (formula !== '') {
+                    this.assertSortSafeFormula(formula, binding.row, tableRowSet, currentSheetName, sheetId, coord);
+                }
+                const rawCell = sheet.getSheet().getCellRaw(engineIndex(binding.row), engineIndex(col));
+                snapshots.set(`${binding.row_id}:${col}`, {
+                    cellData: rawCell == null ? null : (structuredClone(rawCell) as Record<string, unknown>),
+                    formula: formula === '' ? null : formula,
+                });
+            }
+        }
+
+        const cmpVal = (leftVal: CellReadback['value'], rightVal: CellReadback['value']): number => {
+            if (leftVal === null && rightVal === null) return 0;
+            if (leftVal === null) return 1;
+            if (rightVal === null) return -1;
+            const rank = (v: number | string | boolean): number => (typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2);
+            const rLeft = rank(leftVal);
+            const rRight = rank(rightVal);
+            let order = 0;
+            if (rLeft !== rRight) {
+                order = rLeft - rRight;
+            } else if (typeof leftVal === 'number' && typeof rightVal === 'number') {
+                order = leftVal - rightVal;
+            } else if (typeof leftVal === 'boolean' && typeof rightVal === 'boolean') {
+                order = Number(leftVal) - Number(rightVal);
+            } else {
+                const a = String(leftVal);
+                const b = String(rightVal);
+                order = a < b ? -1 : a > b ? 1 : 0;
+            }
+            return direction === 'desc' ? -order : order;
+        };
+
+        const ranked = [...sortedBindings].sort((a, b) => {
+            const d = cmpVal(sortKeys.get(a.row_id) ?? null, sortKeys.get(b.row_id) ?? null);
+            return d !== 0 ? d : a.row - b.row;
+        });
+
+        const ordered = ranked.map((binding, idx) => ({row_id: binding.row_id, row: slotRows[idx]}));
+        const anyMoved = ordered.some((pair, idx) => pair.row_id !== sortedBindings[idx].row_id);
+        if (!anyMoved) return null;
+
+        for (const pair of ordered) {
+            const oldBinding = sortedBindings.find(b => b.row_id === pair.row_id)!;
+            const oldRow = oldBinding.row;
+            const newRow = pair.row;
+            for (const col of cols) {
+                const snap = snapshots.get(`${pair.row_id}:${col}`)!;
+                const target = this.cell(sheetId, {row: newRow, column: col});
+                if (snap.formula !== null) {
+                    const nextFormula = oldRow === newRow ? snap.formula : this.rewriteFormulaRow(snap.formula, oldRow, newRow, currentSheetName);
+                    const nextCell = snap.cellData ? {...snap.cellData, f: nextFormula, v: null, si: null} : {f: nextFormula, v: null};
+                    target.setValue(nextCell as never);
+                } else if (snap.cellData !== null) {
+                    target.setValue(snap.cellData as never);
+                } else {
+                    target.setValue({v: null, f: null, si: null, p: null, s: null});
+                }
+            }
+        }
+
+        return {
+            ordered,
+            startRow: slotRows[0],
+            endRow: slotRows[slotRows.length - 1],
+            startColumn: cols[0],
+            endColumn: cols[cols.length - 1],
+        };
+    }
+
+    private assertSortSafeFormula(
+        source: string,
+        sourceRow: number,
+        tableRows: ReadonlySet<number>,
+        currentSheetName: string,
+        sheetId: string,
+        coord: CellCoord,
+    ): void {
+        for (const node of this.#formula.sequenceNodesBuilder(source)) {
+            if (typeof node === 'string' || node.nodeType !== sequenceNodeType.REFERENCE) continue;
+            const ref = deserializeRangeWithSheet(node.token);
+            if (ref.unitId && ref.unitId !== this.#book.getId()) continue;
+            if (ref.sheetName && ref.sheetName.toLocaleLowerCase() !== currentSheetName.toLocaleLowerCase()) continue;
+
+            const bangIdx = node.token.lastIndexOf('!');
+            const a1Part = (bangIdx >= 0 ? node.token.slice(bangIdx + 1) : node.token).trim();
+            const match = /^(\$?)([A-Za-z]+)(\$?)(\d+)(?::(\$?)([A-Za-z]+)(\$?)(\d+))?$/.exec(a1Part);
+            if (!match) {
+                throw new WireError('unsupported_content', `sort_table refuses complex formula reference in ${toA1(coord)}`, {
+                    reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
+                });
+            }
+            const r1Abs = match[3] === '$';
+            const r1 = Number(match[4]);
+            const r2Abs = match[7] === '$';
+            const r2 = match[8] !== undefined ? Number(match[8]) : r1;
+            const minR = Math.min(r1, r2);
+            const maxR = Math.max(r1, r2);
+
+            if (r1Abs && (match[8] === undefined || r2Abs)) {
+                // Absolute row reference is safe only if it does not target another sorted table row.
+                for (let r = minR; r <= maxR; r++) {
+                    if (tableRows.has(r) && r !== sourceRow) {
+                        throw new WireError('unsupported_content', `sort_table refuses formula referencing sorted row ${r}`, {
+                            reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
+                        });
+                    }
+                }
+                continue;
+            }
+            if (minR !== sourceRow || maxR !== sourceRow) {
+                throw new WireError('unsupported_content', `sort_table refuses cross-row relative formula in ${toA1(coord)}`, {
+                    reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
+                });
+            }
+        }
+    }
+
+    private rewriteFormulaRow(source: string, oldRow: number, newRow: number, currentSheetName: string): string {
+        const parts = this.#formula.sequenceNodesBuilder(source).map(node => {
+            if (typeof node === 'string') return node;
+            if (node.nodeType === sequenceNodeType.STRING) {
+                return '"' + node.token.slice(1, -1).replaceAll('"', '""') + '"';
+            }
+            if (node.nodeType === sequenceNodeType.REFERENCE) {
+                const ref = deserializeRangeWithSheet(node.token);
+                if (ref.unitId && ref.unitId !== this.#book.getId()) return node.token;
+                if (ref.sheetName && ref.sheetName.toLocaleLowerCase() !== currentSheetName.toLocaleLowerCase()) return node.token;
+                const bangIdx = node.token.lastIndexOf('!');
+                const prefix = bangIdx >= 0 ? node.token.slice(0, bangIdx + 1) : '';
+                const body = (bangIdx >= 0 ? node.token.slice(bangIdx + 1) : node.token).trim();
+                const rewritten = body.replace(/(\$?[A-Za-z]+)(\$?)(\d+)/g, (full, colPart: string, rowAbs: string, rowDigits: string) =>
+                    rowAbs === '' && Number(rowDigits) === oldRow ? `${colPart}${newRow}` : full,
+                );
+                return prefix + rewritten;
+            }
+            return node.token;
+        });
+        return (source.startsWith('=') ? '=' : '') + parts.join('');
+    }
+
     setNumberFormat(sheetId: string, coord: CellCoord, pattern: string): void {
         this.cell(sheetId, coord).setNumberFormat(pattern);
     }

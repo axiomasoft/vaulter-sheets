@@ -117,13 +117,16 @@ final class ExchangeWire
                 'format_disabled' => ['format_disabled', 422],
                 'unsafe_archive' => ['unsafe_archive', 422],
                 'unknown_target' => ['unknown_target', 422],
+                'reconciliation_blocked' => ['reconciliation_blocked', 422],
                 'invalid_message' => ['invalid_command', 422],
                 'unsupported_content', 'unsupported_version', 'profile_mismatch' => ['unsupported_content', 422],
                 'limit_exceeded' => ['limit_exceeded', 413],
                 'calculation_timeout' => ['calculation_pending', 503],
                 default => ['runtime_failed', 503],
             };
-            if ($operation === 'import' && $code === 'unsupported_content' && ($detail['reason'] ?? null) === 'strict_profile_loss' && isset($detail['report'])) {
+            if ($operation === 'import'
+                && ($code === 'reconciliation_blocked' || ($code === 'unsupported_content' && ($detail['reason'] ?? null) === 'strict_profile_loss'))
+                && isset($detail['report'])) {
                 if (!$detail['report'] instanceof stdClass) {
                     throw new WorkbookProblem('runtime_failed', 503);
                 }
@@ -185,7 +188,8 @@ final class ExchangeWire
             || !is_array($report->losses ?? null)
             || !is_array($report->diagnostics ?? null)
             || !is_array($report->unknown_parts ?? null)
-            || !is_bool($report->editable_published ?? null)) {
+            || !is_bool($report->editable_published ?? null)
+            || (property_exists($report, 'reconciliation') && $report->reconciliation !== null && !$report->reconciliation instanceof stdClass)) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
     }

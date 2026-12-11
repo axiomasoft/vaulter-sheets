@@ -331,6 +331,24 @@ for (const dir of ['xl/worksheets/', '', 'custom/sheets/']) {
     });
 }
 
+test('preserves OOXML table name/displayName as table_id and falls back on collision', async () => {
+    const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"' +
+        ` xmlns:r="${rels}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c></row></sheetData>` +
+        '<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts></worksheet>';
+    const input = makeMinimalXlsx({
+        'xl/worksheets/sheet1.xml': sheet,
+        'xl/worksheets/_rels/sheet1.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            `<Relationship Id="rId1" Type="${rels}/table" Target="../tables/table1.xml"/>` +
+            `<Relationship Id="rId2" Type="${rels}/table" Target="../tables/table2.xml"/></Relationships>`,
+        'xl/tables/table1.xml': '<table id="1" name="BudgetItems" displayName="BudgetItems" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Item"/></tableColumns></table>',
+        'xl/tables/table2.xml': '<table id="2" name="BudgetItems" ref="C1:C2"><tableColumns count="1"><tableColumn id="1" name="Other"/></tableColumns></table>',
+    }, sheet);
+    const {workbook} = await importXlsx(input, {strict_profile: true});
+    assert.equal(workbook.tables[0]?.table_id, 'BudgetItems');
+    assert.equal(workbook.tables[1]?.table_id, 'tbl_2');
+});
+
 test('keeps elapsed and time-only values separate from calendar dates in the 1904 system', async () => {
     const input = makeMinimalXlsx({
         'xl/styles.xml': '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
@@ -880,5 +898,90 @@ test('parses worksheet and string parts and accepts namespace URLs as cell text'
     assert.equal(checked.xmlTexts.get('xl/sharedStrings.xml'), strings);
     for (const name of ['xl/sharedStrings.xml', 'xl/worksheets/sheet1.xml']) {
         await assert.rejects(inspectAndReadXlsxZip(makeMinimalXlsx({[name]: '<unclosed>'})), /Malformed XML/);
+    }
+});
+
+test('reconciles CSV and XLSX imports by business key, preserving row_ids across swaps and blocking duplicate or missing keys on apply', async () => {
+    const initial = await importCsv(Buffer.from('REQ_ID,Title,Amount\nREQ-A,Alpha,100\nREQ-B,Beta,200\nREQ-OLD,Legacy,50\n'), {
+        delimiter: ',', line_ending: '\n', sheet_id: 'budget',
+    });
+    const existing = structuredClone(initial.workbook);
+    existing.tables = [{
+        table_id: 'items',
+        sheet_id: 'budget',
+        header_row: 1,
+        columns: [
+            {column_id: 'req_id', column: 1},
+            {column_id: 'title', column: 2},
+            {column_id: 'amount', column: 3},
+        ],
+        rows: [
+            {row_id: 'row_a', row: 2},
+            {row_id: 'row_b', row: 3},
+            {row_id: 'row_old', row: 4},
+        ],
+    }];
+
+    // Swapped rows (REQ-B now row 2, REQ-A now row 3) + newly added REQ-C + missing REQ-OLD.
+    const reimportCsv = Buffer.from('REQ_ID,Title,Amount\nREQ-B,Beta Updated,250\nREQ-A,Alpha,100\nREQ-C,Gamma,300\n');
+    const preview = await importCsv(reimportCsv, {
+        delimiter: ',',
+        line_ending: '\n',
+        reconcile: {table_id: 'items', key_column: 'req_id', mode: 'preview'},
+        existing_workbook: existing as unknown as JsonObject,
+    });
+    assert.equal(preview.report.editable_published, false);
+    assert.equal(preview.report.reconciliation?.can_apply, true);
+    assert.deepEqual(preview.report.reconciliation?.matched, [
+        {key: 'REQ-B', row_id: 'row_b', old_row: 3, new_row: 2},
+        {key: 'REQ-A', row_id: 'row_a', old_row: 2, new_row: 3},
+    ]);
+    assert.equal(preview.report.reconciliation?.added.length, 1);
+    assert.equal(preview.report.reconciliation?.added[0]?.key, 'REQ-C');
+    assert.deepEqual(preview.report.reconciliation?.missing, [{key: 'REQ-OLD', row_id: 'row_old', old_row: 4}]);
+
+    // Apply via XLSX with the same swapped keys.
+    const reimportXlsx = makeMinimalXlsx({}, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheet/2006/main"><sheetData>' +
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>REQ_ID</t></is></c><c r="B1" t="inlineStr"><is><t>Title</t></is></c><c r="C1" t="inlineStr"><is><t>Amount</t></is></c></row>' +
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>REQ-B</t></is></c><c r="B2" t="inlineStr"><is><t>Beta XLSX</t></is></c><c r="C2"><v>250</v></c></row>' +
+        '<row r="3"><c r="A3" t="inlineStr"><is><t>REQ-A</t></is></c><c r="B3" t="inlineStr"><is><t>Alpha XLSX</t></is></c><c r="C3"><v>100</v></c></row>' +
+        '</sheetData></worksheet>');
+    const appliedXlsx = await importXlsx(reimportXlsx, {
+        reconcile: {table_id: 'items', key_column: 'REQ_ID', mode: 'apply'},
+        existing_workbook: existing as unknown as JsonObject,
+    });
+    assert.equal(appliedXlsx.report.editable_published, true);
+    const updatedTable = appliedXlsx.workbook.tables.find(t => t.table_id === 'items');
+    assert.deepEqual(updatedTable?.rows, [{row_id: 'row_b', row: 2}, {row_id: 'row_a', row: 3}]);
+
+    // Duplicate & missing keys pass preview with can_apply=false and block apply with reconciliation_blocked.
+    const badCsv = Buffer.from('REQ_ID,Title,Amount\nREQ-A,Alpha,100\nREQ-A,Dup,101\n,MissingKey,99\n');
+    const badPreview = await importCsv(badCsv, {
+        reconcile: {table_id: 'items', key_column: 'req_id', mode: 'preview'},
+        existing_workbook: existing as unknown as JsonObject,
+    });
+    assert.equal(badPreview.report.reconciliation?.can_apply, false);
+    assert.deepEqual(badPreview.report.reconciliation?.duplicate_keys, ['REQ-A']);
+    assert.deepEqual(badPreview.report.reconciliation?.missing_keys, [4]);
+
+    const blockedRes = await processExchangeFrame(Buffer.from(JSON.stringify({
+        version: 1,
+        request_id: 'reconcile-block-1',
+        operation: 'import',
+        format: 'csv',
+        profile_id: existing.profile.id,
+        input_b64: badCsv.toString('base64'),
+        input_sha256: createHash('sha256').update(badCsv).digest('hex'),
+        options: {
+            reconcile: {table_id: 'items', key_column: 'req_id', mode: 'apply'},
+            existing_workbook: existing,
+        },
+    }) + '\n'), ['csv', 'xlsx']);
+    assert.equal(blockedRes.ok, false);
+    if (!blockedRes.ok) {
+        assert.equal(blockedRes.error.code, 'reconciliation_blocked');
+        const rep = (blockedRes.error.detail as {report?: {editable_published?: boolean; reconciliation?: {can_apply?: boolean}}})?.report;
+        assert.equal(rep?.editable_published, false);
+        assert.equal(rep?.reconciliation?.can_apply, false);
     }
 });

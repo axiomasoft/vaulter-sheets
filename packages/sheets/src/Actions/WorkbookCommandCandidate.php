@@ -24,23 +24,24 @@ final readonly class WorkbookCommandCandidate
     /** @return array{DocumentContent, WorkbookContent, stdClass} */
     public function apply(DriveContext $context, DocumentContent $base, stdClass $workbook, WorkbookMarker $marker, WorkbookCommand $command, string $id): array
     {
-        [$commands, $bindings, $expectedSheetOrder] = $this->prepareCandidateInputs($workbook, $command, $id);
+        [$commands, $bindings, $expectedSheetOrder, $sortedTables] = $this->prepareCandidateInputs($workbook, $command, $id);
         $response = $this->runtime->exchange((object) [
             'version' => 1, 'request_id' => (string) Str::uuid(), 'operation' => 'apply',
             'base' => (object) get_object_vars($marker), 'profile_id' => WorkbookCodec::PROFILE,
             'workbook' => $workbook, 'commands' => $commands,
         ]);
-        $candidate = $this->verifyCandidate($response, $workbook, $marker, $bindings, $expectedSheetOrder);
+        $candidate = $this->verifyCandidate($response, $workbook, $marker, $bindings, $expectedSheetOrder, $sortedTables);
         $changed = is_array($response->changed_ranges ?? null) && $response->changed_ranges !== [];
 
         return [$changed ? $this->codec->prepare($candidate, $context) : $base, $changed ? $candidate : new WorkbookContent($workbook), $response];
     }
 
     /**
-     * @param list<stdClass> $bindings
-     * @param list<string>   $expectedSheetOrder
+     * @param list<stdClass>      $bindings
+     * @param list<string>        $expectedSheetOrder
+     * @param array<string, bool> $sortedTables
      */
-    private function verifyCandidate(stdClass $response, stdClass $base, WorkbookMarker $marker, array $bindings, array $expectedSheetOrder): WorkbookContent
+    private function verifyCandidate(stdClass $response, stdClass $base, WorkbookMarker $marker, array $bindings, array $expectedSheetOrder, array $sortedTables): WorkbookContent
     {
         $candidate = $response->workbook ?? null;
         $baseNative = ($base->native ?? null) instanceof stdClass ? $base->native : new stdClass;
@@ -54,7 +55,7 @@ final readonly class WorkbookCommandCandidate
             || CanonicalJson::encode($candidate->profile ?? null) !== CanonicalJson::encode($base->profile ?? null)
             || ($candidate->native->id ?? null) !== ($baseNative->id ?? null)
             || ($candidate->native->sheetOrder ?? null) !== $expectedSheetOrder
-            || CanonicalJson::encode($candidate->tables ?? null) !== CanonicalJson::encode($bindings)) {
+            || !self::tablesMatch($candidate->tables ?? null, $bindings, $sortedTables)) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
         $currentResources = self::resourceNames($baseNative->resources);
@@ -82,11 +83,12 @@ final readonly class WorkbookCommandCandidate
     }
 
     /**
-     * @return array{0: list<stdClass>, 1: list<stdClass>, 2: list<string>}
+     * @return array{0: list<stdClass>, 1: list<stdClass>, 2: list<string>, 3: array<string, bool>}
      */
     private function prepareCandidateInputs(stdClass $workbook, WorkbookCommand $command, string $id): array
     {
         $commands = [];
+        $sortedTables = [];
         $tablesRaw = StrictJson::decode(CanonicalJson::encode($workbook->tables ?? []));
         /** @var list<stdClass> $tables */
         $tables = [];
@@ -220,6 +222,54 @@ final readonly class WorkbookCommandCandidate
             } elseif ($kind === 'delete_sheet' && is_string($item->sheet_id ?? null)) {
                 $sheetOrder = array_values(array_filter($sheetOrder, static fn (string $sid): bool => $sid !== $item->sheet_id));
                 $tables = array_values(array_filter($tables, static fn (stdClass $t): bool => ($t->sheet_id ?? null) !== $item->sheet_id));
+            } elseif ($kind === 'define_table' && is_string($item->table_id ?? null) && is_string($item->sheet_id ?? null)) {
+                $cols = [];
+                foreach (is_array($item->columns ?? null) ? $item->columns : [] as $c) {
+                    if ($c instanceof stdClass) {
+                        $cols[] = clone $c;
+                    }
+                }
+                $rows = [];
+                foreach (is_array($item->rows ?? null) ? $item->rows : [] as $r) {
+                    if ($r instanceof stdClass) {
+                        $rows[] = clone $r;
+                    }
+                }
+                $tables[] = (object) [
+                    'table_id' => $item->table_id,
+                    'sheet_id' => $item->sheet_id,
+                    'header_row' => $item->header_row,
+                    'columns' => $cols,
+                    'rows' => $rows,
+                ];
+            } elseif ($kind === 'append_table_row' && is_string($item->table_id ?? null) && is_string($item->sheet_id ?? null)) {
+                $count = is_array($item->values ?? null) ? count($item->values) : (is_int($item->count ?? null) ? $item->count : 1);
+                $newIds = [];
+                foreach ($tables as $table) {
+                    if (($table->sheet_id ?? null) !== $item->sheet_id || ($table->table_id ?? null) !== $item->table_id) {
+                        continue;
+                    }
+                    $headerRow = is_int($table->header_row ?? null) ? $table->header_row : 0;
+                    $tableRows = is_array($table->rows ?? null) ? $table->rows : [];
+                    $rowNums = [$headerRow];
+                    foreach ($tableRows as $binding) {
+                        if ($binding instanceof stdClass && is_int($binding->row ?? null)) {
+                            $rowNums[] = $binding->row;
+                        }
+                    }
+                    $startRow = max($rowNums) + 1;
+                    for ($offset = 0; $offset < $count; $offset++) {
+                        $rowId = 'row_'.hash('sha256', $id.':'.$index.':'.$item->table_id.':'.$offset);
+                        $newIds[] = $rowId;
+                        $tableRows[] = (object) ['row_id' => $rowId, 'row' => $startRow + $offset];
+                    }
+                    $table->rows = $tableRows;
+                }
+                if ($newIds !== []) {
+                    $item->new_row_ids = $newIds;
+                }
+            } elseif ($kind === 'sort_table' && is_string($item->table_id ?? null)) {
+                $sortedTables[$item->table_id] = true;
             }
             $commands[] = $item;
         }
@@ -237,7 +287,73 @@ final readonly class WorkbookCommandCandidate
             $table->rows = $rows;
         }
 
-        return [$commands, $tables, $sheetOrder];
+        return [$commands, $tables, $sheetOrder, $sortedTables];
+    }
+
+    /**
+     * @param list<stdClass>      $expected
+     * @param array<string, bool> $sortedTables
+     */
+    private static function tablesMatch(mixed $actualRaw, array $expected, array $sortedTables): bool
+    {
+        if ($sortedTables === []) {
+            return CanonicalJson::encode($actualRaw) === CanonicalJson::encode($expected);
+        }
+        if (!is_array($actualRaw) || count($actualRaw) !== count($expected)) {
+            return false;
+        }
+        foreach ($expected as $index => $expTable) {
+            $actTable = $actualRaw[$index] ?? null;
+            if (!$actTable instanceof stdClass) {
+                return false;
+            }
+            $tableId = self::str($expTable->table_id ?? '');
+            if (!isset($sortedTables[$tableId])) {
+                if (CanonicalJson::encode($actTable) !== CanonicalJson::encode($expTable)) {
+                    return false;
+                }
+
+                continue;
+            }
+            if (self::str($actTable->table_id ?? '') !== $tableId
+                || self::str($actTable->sheet_id ?? '') !== self::str($expTable->sheet_id ?? '')
+                || ($actTable->header_row ?? null) !== ($expTable->header_row ?? null)
+                || CanonicalJson::encode($actTable->columns ?? null) !== CanonicalJson::encode($expTable->columns ?? null)) {
+                return false;
+            }
+            $expRows = is_array($expTable->rows ?? null) ? $expTable->rows : [];
+            $actRows = is_array($actTable->rows ?? null) ? $actTable->rows : [];
+            if (count($expRows) !== count($actRows)) {
+                return false;
+            }
+            $expIds = [];
+            $expNums = [];
+            foreach ($expRows as $r) {
+                if (!$r instanceof stdClass || !is_string($r->row_id ?? null) || !is_int($r->row ?? null)) {
+                    return false;
+                }
+                $expIds[] = $r->row_id;
+                $expNums[] = $r->row;
+            }
+            $actIds = [];
+            $actNums = [];
+            foreach ($actRows as $r) {
+                if (!$r instanceof stdClass || !is_string($r->row_id ?? null) || !is_int($r->row ?? null)) {
+                    return false;
+                }
+                $actIds[] = $r->row_id;
+                $actNums[] = $r->row;
+            }
+            sort($expIds);
+            sort($actIds);
+            sort($expNums);
+            sort($actNums);
+            if ($expIds !== $actIds || $expNums !== $actNums) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

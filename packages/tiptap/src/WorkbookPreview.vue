@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
-import {settleRange, type WorkbookCell, type WorkbookRangeReader, type WorkbookRangeResult, type WorkbookReferenceTarget} from './contract'
+import {settleRange, type WorkbookCell, type WorkbookRangeReader, type WorkbookRangeResult, type WorkbookReferenceTarget, type WorkbookStaleReason} from './contract'
 
 const props = defineProps({
   target: {type: Object as () => WorkbookReferenceTarget | null, default: null},
@@ -15,12 +15,17 @@ const emit = defineEmits<{
   refresh: [detail: {target: WorkbookReferenceTarget | null; result: WorkbookRangeResult; trigger: 'mount' | 'props' | 'manual' | 'auto'}]
 }>()
 
-const state = ref<'loading' | 'ready' | 'unavailable'>('loading')
+const state = ref<'loading' | 'ready' | 'stale' | 'unavailable'>('loading')
 const title = ref('')
 const cells = ref<WorkbookCell[]>([])
+const staleReason = ref<WorkbookStaleReason>()
+const resultPinned = ref(false)
+const resultRevisionId = ref<string>()
 let requestVersion = 0
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
+const isPinned = computed(() => Boolean(props.target?.revisionId) || resultPinned.value)
+const revisionId = computed(() => props.target?.revisionId ?? resultRevisionId.value)
 const summaryValues = computed(() => cells.value.map(cell => cell.value === null ? '' : String(cell.value)).join('|'))
 
 function colToNumber(col: string): number {
@@ -48,10 +53,15 @@ const grid = computed(() => {
 })
 
 function formatCell(cell: WorkbookCell | undefined): string {
-  if (!cell || cell.value === null || cell.value === undefined) return ''
+  if (!cell) return ''
+  if (typeof cell.displayText === 'string' && (cell.displayText !== '' || cell.numberFormat === ';;;' || cell.format === ';;;')) {
+    return cell.displayText
+  }
+  if (cell.value === null || cell.value === undefined) return ''
   if (typeof cell.value === 'boolean') return cell.value ? 'TRUE' : 'FALSE'
   if (typeof cell.value === 'number') {
-    if (cell.format && cell.format.includes('%')) {
+    const fmt = cell.numberFormat ?? cell.format
+    if (fmt && fmt.includes('%')) {
       return `${(cell.value * 100).toFixed(0)}%`
     }
     return String(cell.value)
@@ -59,9 +69,12 @@ function formatCell(cell: WorkbookCell | undefined): string {
   return String(cell.value)
 }
 
-function clearPreview(nextState: 'loading' | 'unavailable') {
+function clearPreview(nextState: 'loading' | 'stale' | 'unavailable') {
   title.value = ''
   cells.value = []
+  if (nextState !== 'stale') staleReason.value = undefined
+  resultPinned.value = false
+  resultRevisionId.value = undefined
   state.value = nextState
 }
 
@@ -74,16 +87,27 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
   }
   if (reset) clearPreview('loading')
   try {
-    const read = await props.readRange({nodeId: target.nodeId, sheetId: target.sheetId, range: target.range, purpose: 'preview'})
+    const read = await props.readRange({...target, purpose: 'preview'})
     if (current !== requestVersion) return
     const result = settleRange(read)
+    if (result.status === 'stale') {
+      staleReason.value = result.staleReason
+      clearPreview('stale')
+      resultPinned.value = result.pinned ?? Boolean(target.revisionId)
+      resultRevisionId.value = result.revisionId ?? target.revisionId
+      emit('refresh', {target, result, trigger})
+      return
+    }
     if (result.status !== 'ready') {
       clearPreview('unavailable')
       emit('refresh', {target, result, trigger})
       return
     }
+    staleReason.value = undefined
     title.value = result.title ?? ''
     cells.value = result.cells
+    resultPinned.value = result.pinned ?? Boolean(target.revisionId)
+    resultRevisionId.value = result.revisionId ?? target.revisionId
     state.value = 'ready'
     emit('refresh', {target, result, trigger})
   } catch {
@@ -95,7 +119,7 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
 function setupPolling() {
   clearInterval(pollTimer)
   pollTimer = undefined
-  if (props.refreshIntervalMs > 0) {
+  if (props.refreshIntervalMs > 0 && !props.target?.revisionId) {
     pollTimer = setInterval(() => {
       void refresh('auto')
     }, props.refreshIntervalMs)
@@ -108,6 +132,7 @@ function affectsTarget(event: Event): boolean {
 }
 
 function onWorkbookChanged(event: Event) {
+  if (props.target?.revisionId) return
   if (affectsTarget(event)) void refresh('auto')
 }
 
@@ -126,10 +151,13 @@ onMounted(() => {
 
 watch(
   [
-    () => props.target, () => props.target?.nodeId, () => props.target?.sheetId, () => props.target?.range,
+    () => props.target, () => props.target?.nodeId, () => props.target?.revisionId,
     () => props.invalid, () => props.readRange, () => props.accessRevision,
   ],
-  () => { void refresh('props', true) },
+  () => {
+    setupPolling()
+    void refresh('props', true)
+  },
   {flush: 'sync'},
 )
 
@@ -151,7 +179,15 @@ defineExpose({refresh, state})
 </script>
 
 <template>
-  <span class="workbook-reference-preview" data-workbook-preview :data-state="state">
+  <span
+    class="workbook-reference-preview"
+    data-workbook-preview
+    :data-state="state"
+    :data-workbook-stale="state === 'stale' ? 'true' : undefined"
+    :data-stale-reason="staleReason ?? undefined"
+    :data-workbook-pinned="isPinned ? 'true' : undefined"
+    :data-revision-id="revisionId ?? undefined"
+  >
     <template v-if="state === 'ready'">
       <span class="workbook-reference-preview__header">
         <span v-if="title" class="workbook-reference-preview__title" data-workbook-title>{{ title }}</span>
@@ -172,12 +208,12 @@ defineExpose({refresh, state})
               v-for="col in grid.cols"
               :key="`${col}${row}`"
               :data-cell="`${col}${row}`"
-              :title="grid.byCoord.get(`${col}${row}`)?.formula ?? undefined"
             >{{ formatCell(grid.byCoord.get(`${col}${row}`)) }}</td>
           </tr>
         </tbody>
       </table>
     </template>
+    <span v-else-if="state === 'stale'" data-workbook-stale-notice>Reference stale ({{ staleReason ?? 'unknown' }})</span>
     <span v-else-if="state === 'unavailable'" data-workbook-unavailable>Unavailable</span>
   </span>
 </template>

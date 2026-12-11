@@ -11,6 +11,7 @@ use Vaulter\Database\VaulterDatabase;
 use Vaulter\Media\Contracts\Cas\BlobPins;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
+use Vaulter\Sheets\Exchange\LaravelWorkbookProvisioner;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Jobs\RunWorkbookCommand;
 use Vaulter\Sheets\Jobs\RunWorkbookExchange;
@@ -30,8 +31,9 @@ final class RecoverWorkbookJobs extends Command
         $recovery = app()->bound(WorkbookRecoveryContext::class);
         $commandsTable = $schema->table('sheets_commands');
         $exchangeTable = $schema->table('sheets_exchange_jobs');
+        $provisionsTable = $schema->table('sheets_workbook_provisions');
 
-        $database->transaction(function (Connection $db) use ($database, $commandsTable, $exchangeTable, $recovery, $pins): void {
+        $database->transaction(function (Connection $db) use ($database, $commandsTable, $exchangeTable, $provisionsTable, $recovery, $pins): void {
             $now = WorkbookClock::nowExpr($db);
 
             $ledger = $db->table($commandsTable);
@@ -78,6 +80,54 @@ final class RecoverWorkbookJobs extends Command
                 }
                 if ($deleteIds !== []) {
                     $db->table($exchangeTable)->whereIn('id', $deleteIds)->delete();
+                }
+            }
+
+            $expiredProvisions = $db->table($provisionsTable)
+                ->whereIn('state', ['succeeded', 'failed'])
+                ->where('keep_until', '<=', $now)
+                ->orderBy('keep_until')
+                ->limit(100)
+                ->lockForUpdate()
+                ->get(['id', 'source_blob_id']);
+
+            if ($expiredProvisions->isNotEmpty()) {
+                $deleteProvisionIds = [];
+                foreach ($expiredProvisions as $row) {
+                    $provisionId = self::str($row->id ?? null);
+                    if ($provisionId === '') {
+                        continue;
+                    }
+                    $sourceBlobId = self::str($row->source_blob_id ?? null);
+                    if ($sourceBlobId !== '') {
+                        $pins->unpin($sourceBlobId, LaravelWorkbookProvisioner::SOURCE_PIN_OWNER, $provisionId);
+                    }
+                    $deleteProvisionIds[] = $provisionId;
+                }
+                if ($deleteProvisionIds !== []) {
+                    $db->table($provisionsTable)->whereIn('id', $deleteProvisionIds)->delete();
+                }
+            }
+
+            $staleProvisions = $db->table($provisionsTable)
+                ->where('state', 'processing')
+                ->where(static function (Builder $q) use ($now): void {
+                    $q->whereNull('lease_until')->orWhere('lease_until', '<=', $now);
+                })
+                ->orderBy('created_at')
+                ->limit(100)
+                ->lockForUpdate()
+                ->get(['id']);
+
+            if ($staleProvisions->isNotEmpty()) {
+                $staleIds = array_values(array_filter($staleProvisions->pluck('id')->all(), is_string(...)));
+                if ($staleIds !== []) {
+                    $db->table($provisionsTable)->whereIn('id', $staleIds)->update([
+                        'state' => 'failed',
+                        'error_code' => 'lease_expired',
+                        'lease_until' => null,
+                        'finished_at' => $now,
+                    ]);
                 }
             }
 

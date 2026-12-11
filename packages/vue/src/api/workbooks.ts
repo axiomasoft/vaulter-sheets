@@ -93,6 +93,9 @@ export type Command =
       expected_destination: CellContent[]
       expected_inputs?: RowInputsExpectation[]
     }
+  | {kind: 'define_table'; sheet_id: string; table_id: string; header_row: number; columns: TableColumnBinding[]; rows?: TableRowBinding[]}
+  | {kind: 'append_table_row'; sheet_id: string; table_id: string; count?: number; values?: Record<string, Literal>[]}
+  | {kind: 'sort_table'; sheet_id: string; table_id: string; column_id: string; direction?: 'asc' | 'desc'}
 
 export interface ExchangeCapabilities {
   formats: ('csv' | 'xlsx')[]
@@ -113,6 +116,29 @@ export interface ExchangeDiagnostic {
   message: string
   target?: string
   detail?: Record<string, unknown>
+}
+
+export interface ReconcileImportOptions {
+  table_id: string
+  sheet_id?: string
+  header_row?: number
+  key_column: string
+  mode: 'preview' | 'apply'
+  column_mapping?: Record<string, string>
+  missing_row_policy?: 'keep_missing' | 'drop_missing'
+}
+
+export interface ReconciliationReport {
+  table_id: string
+  sheet_id: string
+  key_column: string
+  mode: 'preview' | 'apply'
+  matched: Array<{ key: string; row_id: string; old_row: number; new_row: number }>
+  added: Array<{ key: string; row_id: string; new_row: number }>
+  missing: Array<{ key: string; row_id: string; old_row: number }>
+  duplicate_keys: string[]
+  missing_keys: number[]
+  can_apply: boolean
 }
 
 export interface ExchangeReport {
@@ -138,12 +164,13 @@ export interface ExchangeReport {
   diagnostics: ExchangeDiagnostic[]
   unknown_parts: string[]
   editable_published: boolean
+  reconciliation?: ReconciliationReport
 }
 
 export interface ExchangeJob {
   exchange_id: string
   request_key: string
-  kind: 'import' | 'export'
+  kind: 'import' | 'import_preview' | 'export'
   format: 'csv' | 'xlsx'
   state: 'queued' | 'running' | 'succeeded' | 'failed'
   generation: number
@@ -158,7 +185,7 @@ export interface ExchangeJob {
 
 export interface RegisterExchangeRequest {
   request_key: string
-  kind: 'import' | 'export'
+  kind: 'import' | 'import_preview' | 'export'
   format: 'csv' | 'xlsx'
   source:
     | { node_id: string; revision_id?: string; expected_generation?: number }
@@ -202,10 +229,46 @@ export interface Receipt { state: 'committed'; command_id: string; receipt_id: s
 export interface CommandOutcome { state: 'running' | 'rejected'; command_id: string; error?: {code: string; status: number} }
 export interface WorkbookIntent { command_id: string; expected_generation: number; policy: 'rebase_cells' | 'exact_base' | 'revalidate_by_id'; commands: Command[] }
 
+export interface CreateWorkbookFromImportRequest {
+  request_key: string
+  name: string
+  parent_id?: string | null
+  format: 'csv' | 'xlsx'
+  source: { node_id: string; revision_id?: string | null }
+  options?: Record<string, unknown>
+}
+
+export interface CreateWorkbookFromTemplateRequest {
+  request_key: string
+  name: string
+  parent_id?: string | null
+  template_node_id: string
+  template_revision_id?: string | null
+}
+
+export interface ProvisionedWorkbookResult {
+  provision_id: string
+  request_key: string
+  kind: 'import' | 'template'
+  created: boolean
+  node: {
+    id: string
+    drive_id: string
+    parent_id: string | null
+    name: string
+    document_type: string
+  }
+  marker: WorkbookMarker
+  etag: string
+  report: ExchangeReport | null
+}
+
 export interface WorkbooksClient {
   open(node: string): Promise<OpenedWorkbook>
   submit(node: string, intent: WorkbookIntent, etag: string): Promise<Receipt | CommandOutcome>
   status(node: string, command: string): Promise<Receipt | CommandOutcome>
+  createFromImport?(drive: string, body: CreateWorkbookFromImportRequest): Promise<ProvisionedWorkbookResult>
+  createFromTemplate?(drive: string, body: CreateWorkbookFromTemplateRequest): Promise<ProvisionedWorkbookResult>
   registerExchange?(node: string, body: RegisterExchangeRequest): Promise<ExchangeJob>
   exchangeStatus?(node: string, exchange: string): Promise<ExchangeJob>
   exchangeDownloadUrl?(node: string, exchange: string): string
@@ -223,7 +286,7 @@ export class WorkbookApiError extends Error {
 export function createWorkbooksClient(options: {baseUrl?: string; fetch?: typeof fetch; headers?: () => HeadersInit} = {}): WorkbooksClient {
   const baseUrl = (options.baseUrl ?? '/api/vaulter-sheets/v1').replace(/\/$/, '')
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis)
-  const request = async <T>(node: string, suffix = '', body?: unknown, etag?: string, method = body ? 'POST' : 'GET'): Promise<T> => {
+  const requestPath = async <T>(path: string, body?: unknown, etag?: string, method = body ? 'POST' : 'GET'): Promise<T> => {
     const headers = new Headers(options.headers?.())
     headers.set('Accept', 'application/json')
     if (body !== undefined) {
@@ -232,19 +295,23 @@ export function createWorkbooksClient(options: {baseUrl?: string; fetch?: typeof
       const xsrf = typeof document === 'undefined' ? undefined : document.cookie.split('; ').find(cookie => cookie.startsWith('XSRF-TOKEN='))
       if (xsrf && !headers.has('X-XSRF-TOKEN')) headers.set('X-XSRF-TOKEN', decodeURIComponent(xsrf.slice(11)))
     }
-    const response = await fetchImpl(`${baseUrl}/workbooks/${encodeURIComponent(node)}${suffix}`, {
+    const response = await fetchImpl(`${baseUrl}${path}`, {
       method, credentials: 'same-origin', headers, body: body !== undefined ? JSON.stringify(body) : undefined,
     })
     const payload = await response.json() as {data?: T; code?: string}
     if (payload.data && (response.ok || 'state' in (payload.data as object))) return payload.data
     throw new WorkbookApiError(response.status, payload.code ?? 'request_failed')
   }
+  const request = <T>(node: string, suffix = '', body?: unknown, etag?: string, method = body ? 'POST' : 'GET'): Promise<T> =>
+    requestPath(`/workbooks/${encodeURIComponent(node)}${suffix}`, body, etag, method)
   const exchangeDownloadUrl = (node: string, exchange: string) =>
     `${baseUrl}/workbooks/${encodeURIComponent(node)}/exchanges/${encodeURIComponent(exchange)}/download`
   return {
     open: node => request(node),
     submit: (node, intent, etag) => request(node, '/commands', intent, etag),
     status: (node, command) => request(node, `/commands/${encodeURIComponent(command)}`),
+    createFromImport: (drive, body) => requestPath(`/drives/${encodeURIComponent(drive)}/workbooks/import`, body),
+    createFromTemplate: (drive, body) => requestPath(`/drives/${encodeURIComponent(drive)}/workbooks/from-template`, body),
     registerExchange: (node, body) => request(node, '/exchanges', body),
     exchangeStatus: (node, exchange) => request(node, `/exchanges/${encodeURIComponent(exchange)}`),
     exchangeDownloadUrl,

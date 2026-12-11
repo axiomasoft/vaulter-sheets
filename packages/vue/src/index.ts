@@ -1,5 +1,6 @@
 export { default as VaulterSpreadsheet } from './components/VaulterSpreadsheet.vue'
-export type { VaulterRealtimeOptions } from './components/VaulterSpreadsheet.vue'
+export type { VaulterRealtimeOptions, WorkbookSemanticReferenceSelection } from './components/VaulterSpreadsheet.vue'
+export type { WorkbookSaveStatus } from './composables/useWorkbook'
 
 export const SPREADSHEET_VIEWER_KEY = 'vaulter/univer' as const
 
@@ -10,6 +11,8 @@ export type {
   CellContent,
   Command,
   CommandOutcome,
+  CreateWorkbookFromImportRequest,
+  CreateWorkbookFromTemplateRequest,
   ExchangeCapabilities,
   ExchangeDiagnostic,
   ExchangeJob,
@@ -19,7 +22,10 @@ export type {
   FormulaExpression,
   Literal,
   OpenedWorkbook,
+  ProvisionedWorkbookResult,
   Receipt,
+  ReconcileImportOptions,
+  ReconciliationReport,
   RegisterExchangeRequest,
   TableBinding,
   TableColumnBinding,

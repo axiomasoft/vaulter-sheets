@@ -165,6 +165,7 @@ import type {
   Command,
   Workbook,
   WorkbookLocale,
+  WorkbookMarker,
   WorkbookPresence,
   WorkbookPresenceSelection,
   WorkbookRoomSession,
@@ -183,9 +184,10 @@ import {
 export interface MountedRealtimeOptions {
   session: () => Promise<WorkbookRoomSession>
   user?: WorkbookPresence['user']
-  onState?: (workbook: Workbook) => void
+  onState?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
   onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void
   onAwareness?: (peers: readonly WorkbookPresence[]) => void
+  onDraftConflict?: () => void
   onConflict?: (code: string) => void
 }
 
@@ -645,6 +647,7 @@ export function mountWorkbook(
               syncing = true
               try {
                 if (workbook.isCellEditing()) {
+                  rt.onDraftConflict?.()
                   rt.onConflict?.('draft_conflict')
                   await workbook.abortEditingAsync()
                   if (disposed) return
@@ -659,12 +662,20 @@ export function mountWorkbook(
                 syncing = false
               }
             }
-            rt.onState?.(nextWb)
           },
-          onDraftConflict: () => rt.onConflict?.('draft_conflict'),
+          onDraftConflict: () => {
+            rt.onDraftConflict?.()
+            rt.onConflict?.('draft_conflict')
+          },
           onUnsupportedMutation: () => unsupported(),
         }, {
           session: rt.session,
+          onState: (state, pending) => {
+            rt.onState?.(state.workbook as unknown as Workbook, {
+              marker: state.marker,
+              pendingCount: pending.length,
+            })
+          },
           onConnection: rt.onConnection,
           onAwareness: rt.onAwareness,
           onConflict: (_intent, code) => rt.onConflict?.(code),

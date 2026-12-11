@@ -38,7 +38,7 @@ Build the room image with `docker build -f packages/realtime/Dockerfile .`. Run 
 
 ## Toolchain
 
-- PHP `>=8.4 <8.6`
+- PHP `>=8.4 <8.7`
 - Node.js `>=26.13.1` (`package.json` `engines.node`)
 - PostgreSQL CI matrix: 18.7 and 19.0
 
@@ -52,8 +52,10 @@ conventions are in [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as
 
 ## CI
 
-`.github/workflows/ci.yml` validates `composer.json`, asserts Node.js 26.13.1, runs the stop-cranes in `scripts/ci/engineering-rails.py` (with a negative self-test that must fail on a forbidden package or a banned call), runs Pest on PHP 8.4 and 8.5 against PostgreSQL 18.7 and 19.0 after the unindexed-foreign-key gate, runs PHPStan, Pint, Rector and type coverage per PHP version, tests, type-checks and builds the npm workspaces with the end-to-end lanes, and builds the runtime and realtime images. `CI gate` is the one check a branch rule should require.
+`.github/workflows/ci.yml` validates `composer.json`, asserts Node.js 26.13.1, runs the stop-cranes in `scripts/ci/engineering-rails.py` (with a negative self-test that must fail on a forbidden package or a banned call), runs Pest on PHP 8.4, 8.5 and 8.6 against PostgreSQL 18.7 and 19.0 after the unindexed-foreign-key gate, runs PHPStan, Pint, Rector and type coverage per PHP version, tests, type-checks and builds the npm workspaces with the end-to-end lanes, and builds the runtime and realtime images. `CI gate` is the one check a branch rule should require.
 
 ## Node image
 
 Build the single-workbook HTTP image from the repository root with `docker build -f packages/runtime/Dockerfile .`. Mount the bearer token file and set `SHEETS_RUNTIME_TOKEN_FILE` inside the container.
+
+The [virtual office roadmap](OFFICE-ROADMAP.md) covers project budgets and references to approved figures.

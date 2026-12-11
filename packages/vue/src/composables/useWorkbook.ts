@@ -1,5 +1,14 @@
-import { ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { WorkbookApiError, type Command, type OpenedWorkbook, type Receipt, type Workbook, type WorkbookIntent, type WorkbooksClient } from '../api/workbooks'
+
+export type WorkbookSaveStatus =
+  | 'idle'
+  | 'draft_local'
+  | 'saving'
+  | 'saved'
+  | 'reconnecting_unsaved'
+  | 'conflict'
+  | 'error'
 
 interface CheckCell {
   sheet_id: string
@@ -42,6 +51,9 @@ const STRUCTURAL_KINDS = new Set<Command['kind']>([
   'add_sheet',
   'rename_sheet',
   'delete_sheet',
+  'define_table',
+  'append_table_row',
+  'sort_table',
 ])
 
 export function pendingCellKeys(commands: readonly Command[]): Set<string> {
@@ -226,5 +238,32 @@ export function useWorkbook(node: string, client: WorkbooksClient) {
     await load()
   }
 
-  return {head, localAcknowledgement, pending, loading, saving, error, conflict, load, save, submit, refresh, loadCurrent}
+  const lastSavedMarker = computed(() => head.value?.marker)
+  const pendingCount = computed(() => (pending.value ? 1 : 0))
+  const saveStatus = computed<WorkbookSaveStatus>(() => {
+    if (conflict.value) return 'conflict'
+    if (saving.value) return 'saving'
+    if (pendingCount.value > 0) return 'draft_local'
+    if (error.value) return 'error'
+    if (lastSavedMarker.value) return 'saved'
+    return 'idle'
+  })
+
+  return {
+    head,
+    localAcknowledgement,
+    pending,
+    pendingCount,
+    lastSavedMarker,
+    saveStatus,
+    loading,
+    saving,
+    error,
+    conflict,
+    load,
+    save,
+    submit,
+    refresh,
+    loadCurrent,
+  }
 }

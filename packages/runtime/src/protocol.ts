@@ -86,6 +86,29 @@ export type Command =
         expression: FormulaExpression;
         expected_destination: CellContent[];
         expected_inputs?: RowInputsExpectation[];
+    }
+    | {
+        kind: 'define_table';
+        sheet_id: string;
+        table_id: string;
+        header_row: number;
+        columns: TableColumnBinding[];
+        rows?: TableRowBinding[];
+    }
+    | {
+        kind: 'append_table_row';
+        sheet_id: string;
+        table_id: string;
+        count?: number;
+        values?: {[columnId: string]: Literal}[];
+        new_row_ids?: string[];
+    }
+    | {
+        kind: 'sort_table';
+        sheet_id: string;
+        table_id: string;
+        column_id: string;
+        direction?: 'asc' | 'desc';
     };
 
 export interface RangeSelector {sheet_id: string; range: string}

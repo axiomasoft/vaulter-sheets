@@ -2,6 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type WorkbookV2} from '../protocol.ts';
+import {reconcileImportedWorkbook} from './reconcile.ts';
 import {
     ExchangeError,
     type CsvDialectReport,
@@ -251,7 +252,7 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
     };
     const outputSha = sha256Canonical(workbook);
 
-    return {
+    const result: ImportResult = {
         workbook,
         report: {
             format: 'csv',
@@ -280,6 +281,7 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
             editable_published: true,
         },
     };
+    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options) : result;
 }
 
 function escapeCsvText(value: string, delimiter: string, quote: string, forceQuote = false): string {

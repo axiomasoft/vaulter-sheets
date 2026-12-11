@@ -128,7 +128,7 @@ final readonly class WorkbookExchange
         $optionsRaw = property_exists($body, 'options') ? $body->options : new stdClass;
 
         if (!is_string($requestKey) || preg_match('/^[A-Za-z0-9._:@\/-]{1,255}$/', $requestKey) !== 1
-            || ($kind !== 'import' && $kind !== 'export')
+            || !in_array($kind, ['import', 'import_preview', 'export'], true)
             || ($format !== 'csv' && $format !== 'xlsx')
             || !$source instanceof stdClass
             || !$optionsRaw instanceof stdClass) {
@@ -136,9 +136,13 @@ final readonly class WorkbookExchange
         }
 
         foreach (array_keys(get_object_vars($optionsRaw)) as $optKey) {
-            if (str_starts_with((string) $optKey, '_')) {
+            if (str_starts_with((string) $optKey, '_') || $optKey === 'existing_workbook') {
                 throw new WorkbookProblem('invalid_command', 422);
             }
+        }
+        $reconcileRaw = property_exists($optionsRaw, 'reconcile') ? $optionsRaw->reconcile : null;
+        if ($kind === 'import' && $reconcileRaw instanceof stdClass && ($reconcileRaw->mode ?? null) === 'preview') {
+            throw new WorkbookProblem('invalid_command', 422);
         }
 
         if (!in_array($format, $limits->formats, true)) {
@@ -150,7 +154,7 @@ final readonly class WorkbookExchange
         $scope = $actor->columns() + ['document_id' => $wbState->documentId, 'request_key' => $requestKey];
 
         $maxActive = $this->intConfig('vaulter-sheets.exchange.max_active_per_actor', self::DEFAULT_ACTIVE_LIMIT);
-        if ($kind === 'import') {
+        if ($kind === 'import' || $kind === 'import_preview') {
             if (!$this->access->canEdit($context, $node)) {
                 throw new WorkbookProblem('permission_denied', 403);
             }
@@ -165,7 +169,7 @@ final readonly class WorkbookExchange
                     throw new WorkbookProblem('limit_exceeded', 413);
                 }
                 $fingerprint = CanonicalJson::sha256((object) [
-                    'kind' => 'import', 'format' => $format,
+                    'kind' => $kind, 'format' => $format,
                     'source' => (object) [
                         'node_id' => self::str($source->node_id),
                         'revision_id' => isset($source->revision_id) ? self::str($source->revision_id) : $file->revision->id,
@@ -434,7 +438,7 @@ final readonly class WorkbookExchange
                 throw new WorkbookProblem('resource_unavailable', 404);
             }
 
-            if ($claimed->kind === 'import') {
+            if ($claimed->kind === 'import' || $claimed->kind === 'import_preview') {
                 if (!$this->access->canEdit($context, $node)) {
                     throw new WorkbookProblem('permission_denied', 403);
                 }
@@ -677,6 +681,20 @@ final readonly class WorkbookExchange
             $this->zipGuard->assertSafe($sourceBytes);
         }
 
+        $runtimeOptions = clone $userOptions;
+        if (property_exists($userOptions, 'reconcile')) {
+            if (!$userOptions->reconcile instanceof stdClass) {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            $currentState = $this->loadWorkbook($context, $node);
+            $runtimeOptions->existing_workbook = $this->codec->snapshot($currentState->content);
+            $runtimeReconcile = clone $userOptions->reconcile;
+            if ($job->kind === 'import_preview') {
+                $runtimeReconcile->mode = 'preview';
+            }
+            $runtimeOptions->reconcile = $runtimeReconcile;
+        }
+
         $response = $this->runtime->exchange((object) [
             'version' => 1,
             'request_id' => (string) Str::uuid(),
@@ -685,7 +703,7 @@ final readonly class WorkbookExchange
             'profile_id' => WorkbookCodec::PROFILE,
             'input_b64' => base64_encode($sourceBytes),
             'input_sha256' => hash('sha256', $sourceBytes),
-            'options' => $userOptions,
+            'options' => $runtimeOptions,
         ]);
 
         $workbookJson = ExchangeWire::decodeOutput($response);
@@ -701,6 +719,40 @@ final readonly class WorkbookExchange
         if ($content->sizeInBytes() > $this->codec->maxSizeBytes()) {
             throw new WorkbookProblem('limit_exceeded', 413);
         }
+
+        if ($job->kind === 'import_preview') {
+            if (($response->report ?? null) instanceof stdClass) {
+                $response->report->editable_published = false;
+            }
+            $this->database->transaction(function (Connection $db) use ($jobId, $token, $response): void {
+                $currentJob = $this->records($db)->where('id', $jobId)->lockForUpdate()->first();
+                if (!$currentJob instanceof stdClass
+                    || $currentJob->state !== 'running'
+                    || $currentJob->worker_token !== $token
+                    || !WorkbookClock::future($db, is_string($currentJob->lease_until ?? null) ? $currentJob->lease_until : null)) {
+                    throw new WorkbookProblem('lease_lost', 503);
+                }
+                $now = WorkbookClock::nowExpr($db);
+                $updated = $this->records($db)
+                    ->where('id', $jobId)
+                    ->where('state', 'running')
+                    ->where('worker_token', $token)
+                    ->where('lease_until', '>', $now)
+                    ->update([
+                        'state' => 'succeeded',
+                        'report' => json_encode($response->report, JSON_THROW_ON_ERROR),
+                        'worker_token' => null,
+                        'lease_until' => null,
+                        'finished_at' => $now,
+                    ]);
+                if ($updated !== 1) {
+                    throw new WorkbookProblem('lease_lost', 503);
+                }
+            });
+
+            return;
+        }
+
         $prepared = $this->codec->prepare($content, $context);
 
         $receiptId = (string) Str::uuid7();

@@ -89,3 +89,25 @@ test('deleteSheet removes bound tables on that sheet and toJSON sorts canonicall
     assert.throws(() => bindings.table('s1', 'items'), {code: 'unknown_target'});
     assert.deepEqual(bindings.toJSON().map(t => t.table_id), ['other']);
 });
+
+test('defineTable, appendRows, and reorderRows manage table lifecycle invariants', () => {
+    const bindings = new TableBindings(sampleTables());
+    assert.throws(() => bindings.defineTable({
+        table_id: 'items', sheet_id: 's1', header_row: 1, columns: [{column_id: 'a', column: 1}], rows: [],
+    }), {code: 'precondition_failed'});
+
+    bindings.defineTable({
+        table_id: 'budgets',
+        sheet_id: 's2',
+        header_row: 1,
+        columns: [{column_id: 'dept', column: 3}, {column_id: 'amount', column: 4}],
+        rows: [],
+    });
+    const assigned = bindings.appendRows('s2', 'budgets', ['b1', 'b2']);
+    assert.deepEqual(assigned, [2, 3]);
+    assert.deepEqual(bindings.members(bindings.table('s2', 'budgets')), ['b1', 'b2']);
+
+    bindings.reorderRows('s2', 'budgets', [{row_id: 'b2', row: 2}, {row_id: 'b1', row: 3}]);
+    assert.deepEqual(bindings.members(bindings.table('s2', 'budgets')), ['b2', 'b1']);
+    assert.equal(bindings.rowOf(bindings.table('s2', 'budgets'), 'b2'), 2);
+});

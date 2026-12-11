@@ -90,10 +90,10 @@ cat > "${PHP_CONSUMER}/composer.json" <<JSON
             "options": {
                 "symlink": true,
                 "versions": {
-                    "axiomasoft/vaulter-core": "1.0.x-dev",
-                    "axiomasoft/vaulter-drive": "1.0.x-dev",
-                    "axiomasoft/vaulter-documents": "1.0.x-dev",
-                    "axiomasoft/vaulter-media": "1.0.x-dev"
+                    "axiomasoft/vaulter-core": "1.0.0",
+                    "axiomasoft/vaulter-drive": "1.0.0",
+                    "axiomasoft/vaulter-documents": "1.0.0",
+                    "axiomasoft/vaulter-media": "1.0.0"
                 }
             }
         },
@@ -135,7 +135,50 @@ cat > "${PHP_CONSUMER}/composer.json" <<JSON
 JSON
 
 (cd "${PHP_CONSUMER}" && composer install --no-interaction --no-progress --prefer-dist)
-(cd "${PHP_CONSUMER}" && vendor/bin/pest --test-directory=vendor/axiomasoft/vaulter-sheets/tests vendor/axiomasoft/vaulter-sheets/tests/Feature/SpreadsheetContentTest.php)
+mkdir -p "${PHP_CONSUMER}/tests"
+cat > "${PHP_CONSUMER}/tests/FormulaSmokeTest.php" <<PHP
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Vaulter\Drive\Facades\Vaulter;
+use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
+use Vaulter\Drive\Testing\Http\V1;
+use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Tests\TestCase;
+use Vaulter\Testing\Fixtures\TestUser;
+
+uses(TestCase::class, RefreshDatabase::class);
+
+it('commits set_formula through the built CLI runtime in a clean consumer', function (): void {
+    config(['vaulter-sheets.runtime_command' => ['node', '${SHEETS_BUILD}/packages/runtime/dist/cli.js']]);
+    \$this->actingAs((new TestUser)->forceFill(['id' => 1]));
+    \$drive = Vaulter::drive(DriveTestHelpers::host())->model()->getKey();
+    \$workbook = WorkbookCodec::blank()->toArray();
+    \$sheetId = \$workbook['native']['sheetOrder'][0];
+    \$nodeId = (string) \$this->postJson(V1::url('drives/'.\$drive.'/documents'), [
+        'name' => 'Smoke.xlsx',
+        'type' => 'vaulter/spreadsheet',
+        'content' => \$workbook,
+    ])->assertCreated()->json('data.id');
+
+    \$head = \$this->getJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId)->assertOk();
+    \$this->postJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId.'/commands', [
+        'command_id' => 'consumer-formula-smoke',
+        'expected_generation' => \$head->json('data.marker.generation'),
+        'policy' => 'exact_base',
+        'commands' => [
+            ['kind' => 'set_number', 'sheet_id' => \$sheetId, 'row' => 1, 'column' => 1, 'expected' => null, 'value' => 21],
+            ['kind' => 'set_formula', 'sheet_id' => \$sheetId, 'row' => 1, 'column' => 2, 'expected' => null, 'formula' => '=A1*2'],
+        ],
+    ], ['If-Match' => \$head->headers->get('ETag')])->assertOk();
+
+    \$range = \$this->getJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId.'/ranges?sheet_id='.\$sheetId.'&range=B1:B1')->assertOk();
+    expect((float) \$range->json('data.0.cells.0.value'))->toBe(42.0);
+});
+PHP
+(cd "${PHP_CONSUMER}" && vendor/bin/pest --test-directory=vendor/axiomasoft/vaulter-sheets/tests vendor/axiomasoft/vaulter-sheets/tests/Feature/SpreadsheetContentTest.php && vendor/bin/pest tests/FormulaSmokeTest.php)
 
 echo "==> [4/4] Verifying npm archive in clean consumer"
 VUE_CONSUMER="${WORK_DIR}/vue-consumer"

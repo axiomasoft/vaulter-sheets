@@ -130,8 +130,9 @@ final readonly class AppendWorkbookMutation
         $update = new UpdateEnvelope($command->generation, $id, $payload, hash('sha256', $payload));
         $axisChanges = self::axisChanges($effective->commands);
         $insertions = array_values(array_filter($effective->commands, static fn (stdClass $item): bool => $item->kind === 'insert_row_before'));
+        $structuralSheets = self::structuralSheets($effective->commands);
 
-        $result = $this->database->transaction(function (Connection $db) use ($context, $node, $owner, $fence, $base, $command, $call, $id, $receiptId, $marker, $runtime, $native, $projection, $checkpoint, $update, $insertions, $axisChanges): array {
+        $result = $this->database->transaction(function (Connection $db) use ($context, $node, $owner, $fence, $base, $command, $call, $id, $receiptId, $marker, $runtime, $native, $projection, $checkpoint, $update, $insertions, $axisChanges, $structuralSheets): array {
             $document = $this->lockWritable($context, $node, $call);
             $this->assertGeneration($document, $command);
             $head = $this->journal->assertOwner($document, $owner, $fence);
@@ -153,7 +154,7 @@ final readonly class AppendWorkbookMutation
                 'state' => 'committed', 'command_id' => $command->id, 'receipt_id' => $receiptId,
                 'marker' => $next, 'etag' => $next->etag($node), 'seq' => $seq, 'insertions' => $insertions,
                 'axis_changes' => $axisChanges,
-                'structural_sheets' => array_values(array_unique(array_map(static fn (stdClass $item): mixed => $item->sheet_id, $insertions), SORT_REGULAR)),
+                'structural_sheets' => $structuralSheets,
                 'changed_ranges' => $runtime->changed_ranges ?? [], 'checks' => $runtime->checks ?? new stdClass,
             ];
             // Use the DB clock for the receipt windows, including after a lock wait.
@@ -233,6 +234,29 @@ final readonly class AppendWorkbookMutation
         }
 
         return new WorkbookCommand($command->id, $command->policy, $command->generation, $marker->etag($document->nodeId), $items);
+    }
+
+    /**
+     * Collect sheet ids touched by any structural mutation (axis shifts, sheet ops, table sorts).
+     *
+     * @param  array<mixed> $commands
+     * @return list<string>
+     */
+    private static function structuralSheets(array $commands): array
+    {
+        $sheets = [];
+        foreach ($commands as $command) {
+            if ($command instanceof stdClass
+                && in_array($command->kind ?? null, [
+                    'insert_row_before', 'delete_row', 'insert_column_before', 'delete_column',
+                    'add_sheet', 'rename_sheet', 'delete_sheet', 'sort_table',
+                ], true)
+                && is_string($command->sheet_id ?? null)) {
+                $sheets[] = $command->sheet_id;
+            }
+        }
+
+        return array_values(array_unique($sheets));
     }
 
     /** @param array<mixed> $commands

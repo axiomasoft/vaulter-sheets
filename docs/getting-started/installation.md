@@ -8,7 +8,7 @@ The Vue package renders and edits the workbook in the browser.
 ## Requirements
 
 - A Laravel application with Vaulter core, Drive, Documents and Media installed and migrated.
-- PHP `>=8.4 <8.6`, Node.js `>=26.13.1` wherever the runtime runs.
+- PHP `>=8.4 <8.7`, Node.js `>=26.13.1` wherever the runtime runs.
 - PostgreSQL 18 or newer (the schema uses `uuidv7()`), or SQLite for development and tests.
   Other drivers are refused when the migrations run ("Sheets requires PostgreSQL or SQLite").
 - A queue worker and the Laravel scheduler.

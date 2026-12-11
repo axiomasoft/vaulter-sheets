@@ -224,7 +224,12 @@ async function preview(view: WorkbookView, command: Command): Promise<void> {
 }
 
 /** Bind the public Univer command hook and keep optimistic mutations separate from the confirmed workbook. */
-export function connectNativeWorkbook(view: WorkbookView, options: Omit<ConstructorParameters<typeof WorkbookRoomClient>[0], 'onState'>) {
+export function connectNativeWorkbook(
+    view: WorkbookView,
+    options: Omit<ConstructorParameters<typeof WorkbookRoomClient>[0], 'onState'> & {
+        onState?: (state: WorkbookRoomState, pending: readonly PendingIntent[], delta?: WorkbookRoomDelta) => void;
+    },
+) {
     let disposed = false;
     let last: WorkbookRoomState | undefined;
     let pendingView: readonly PendingIntent[] = [];
@@ -381,6 +386,16 @@ export function connectNativeWorkbook(view: WorkbookView, options: Omit<Construc
             renderedPending = items;
         }).catch(cause => view.onRenderError?.(cause));
     }
+
+    // onState keeps its pre-unification meaning: it fires once per rendered room state, after that state was
+    // applied through view.replace (in place or by remount). A pointwise incremental apply does not notify,
+    // as before; notifying on every client state made the e2e render counter see one extra render.
+    const replace = view.replace.bind(view);
+    view.replace = async (workbook, flags) => {
+        await replace(workbook, flags);
+        const state = client.state;
+        if (!disposed && state) options.onState?.(state, pendingView, undefined);
+    };
 
     const client = new WorkbookRoomClient({...options, onState: render});
     const observes = (type: CommandType | undefined, flags?: IExecutionOptions) =>

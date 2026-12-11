@@ -10,6 +10,7 @@ CREATE TABLE v_sheets_projection_cells (
     calc_error text,
     number_format text,
     display_text text,
+    spill_value jsonb,
     PRIMARY KEY (build_id, sheet_id, row_no, column_no),
     FOREIGN KEY (build_id, sheet_id) REFERENCES v_sheets_projection_sheets(build_id, sheet_id) ON DELETE CASCADE,
     CHECK (

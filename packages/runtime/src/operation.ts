@@ -415,6 +415,79 @@ function command(value: Json, index: number): Command {
         case 'set_format':
             only(raw, ['kind', 'sheet_id', 'start_row', 'start_column', 'end_row', 'end_column', 'format'], path);
             return {kind, sheet_id, ...rect(), format: formatSpec(raw.format, `${path}.format`)};
+        case 'define_table': {
+            only(raw, ['kind', 'sheet_id', 'table_id', 'header_row', 'columns', 'rows'], path);
+            const table_id = string(raw.table_id, `${path}.table_id`);
+            const header_row = assertOneBased(raw.header_row, `${path}.header_row`);
+            const cols = array(raw.columns, `${path}.columns`).map((c, i) => {
+                const colObj = object(c, `${path}.columns[${i}]`);
+                only(colObj, ['column_id', 'column'], `${path}.columns[${i}]`);
+                return {
+                    column_id: string(colObj.column_id, `${path}.columns[${i}].column_id`),
+                    column: assertOneBased(colObj.column, `${path}.columns[${i}].column`),
+                };
+            });
+            if (cols.length === 0) throw new WireError('invalid_message', `${path}.columns must be non-empty`);
+            const cmd: Extract<Command, {kind: 'define_table'}> = {kind, sheet_id, table_id, header_row, columns: cols};
+            if (raw.rows !== undefined) {
+                cmd.rows = array(raw.rows, `${path}.rows`).map((r, i) => {
+                    const rowObj = object(r, `${path}.rows[${i}]`);
+                    only(rowObj, ['row_id', 'row'], `${path}.rows[${i}]`);
+                    return {
+                        row_id: string(rowObj.row_id, `${path}.rows[${i}].row_id`),
+                        row: assertOneBased(rowObj.row, `${path}.rows[${i}].row`),
+                    };
+                });
+            }
+            return cmd;
+        }
+        case 'append_table_row': {
+            only(raw, ['kind', 'sheet_id', 'table_id', 'count', 'values', 'new_row_ids'], path);
+            const table_id = string(raw.table_id, `${path}.table_id`);
+            const cmd: Extract<Command, {kind: 'append_table_row'}> = {kind, sheet_id, table_id};
+            if (raw.count !== undefined) {
+                const count = counter(raw.count, `${path}.count`, 1);
+                if (count > DEFAULT_LIMITS.max_cells_per_command) {
+                    throw new WireError('limit_exceeded', `row append exceeds ${DEFAULT_LIMITS.max_cells_per_command} rows`);
+                }
+                cmd.count = count;
+            }
+            if (raw.values !== undefined) {
+                const rowMaps = array(raw.values, `${path}.values`).map((item, i) => {
+                    const rowObj = object(item, `${path}.values[${i}]`);
+                    const out: {[columnId: string]: Literal} = {};
+                    for (const [colId, val] of Object.entries(rowObj)) {
+                        if (colId === '') throw new WireError('invalid_message', `${path}.values[${i}] empty column_id`);
+                        out[colId] = literal(val, `${path}.values[${i}].${colId}`);
+                    }
+                    return out;
+                });
+                if (rowMaps.length === 0) throw new WireError('invalid_message', `${path}.values must be non-empty`);
+                if (cmd.count !== undefined && cmd.count !== rowMaps.length) {
+                    throw new WireError('invalid_message', `${path}.count must match values length`);
+                }
+                cmd.values = rowMaps;
+            }
+            if (raw.new_row_ids !== undefined) {
+                cmd.new_row_ids = array(raw.new_row_ids, `${path}.new_row_ids`).map((id, i) => string(id, `${path}.new_row_ids[${i}]`));
+            }
+            return cmd;
+        }
+        case 'sort_table': {
+            only(raw, ['kind', 'sheet_id', 'table_id', 'column_id', 'direction'], path);
+            const cmd: Extract<Command, {kind: 'sort_table'}> = {
+                kind, sheet_id,
+                table_id: string(raw.table_id, `${path}.table_id`),
+                column_id: string(raw.column_id, `${path}.column_id`),
+            };
+            if (raw.direction !== undefined) {
+                if (raw.direction !== 'asc' && raw.direction !== 'desc') {
+                    throw new WireError('invalid_message', `${path}.direction must be asc or desc`);
+                }
+                cmd.direction = raw.direction;
+            }
+            return cmd;
+        }
         default: {
             only(raw, ['kind', 'sheet_id', 'table_id', 'scope', 'row_ids', 'destination_column_id', 'expression', 'expected_destination', 'expected_inputs'], path);
             if (raw.scope !== 'fixed_members' && raw.scope !== 'current_rows') throw new WireError('invalid_message', `${path}.scope`);
@@ -760,6 +833,93 @@ async function applyCommand(session: UniverWorkbookSession, bindings: TableBindi
             }
             return;
         }
+        case 'define_table': {
+            const sheet = session.sheet(cmd.sheet_id);
+            const maxRows = sheet.getMaxRows();
+            const maxCols = sheet.getMaxColumns();
+            if (cmd.header_row > maxRows) {
+                throw new WireError('unknown_target', `header_row ${cmd.header_row} is outside sheet ${cmd.sheet_id}`);
+            }
+            for (const col of cmd.columns) {
+                if (col.column > maxCols) {
+                    throw new WireError('unknown_target', `column ${col.column} is outside sheet ${cmd.sheet_id}`);
+                }
+            }
+            const rows = cmd.rows ?? [];
+            for (const row of rows) {
+                if (row.row > maxRows) {
+                    throw new WireError('unknown_target', `row ${row.row} is outside sheet ${cmd.sheet_id}`);
+                }
+            }
+            bindings.defineTable({
+                table_id: cmd.table_id,
+                sheet_id: cmd.sheet_id,
+                header_row: cmd.header_row,
+                columns: cmd.columns,
+                rows,
+            });
+            const colNums = cmd.columns.map(c => c.column);
+            changed.push({
+                sheet_id: cmd.sheet_id,
+                range: `${toA1({row: cmd.header_row, column: Math.min(...colNums)})}:${toA1({row: cmd.header_row, column: Math.max(...colNums)})}`,
+            });
+            return;
+        }
+        case 'append_table_row': {
+            const table = bindings.table(cmd.sheet_id, cmd.table_id);
+            const expectedCount = cmd.values?.length ?? cmd.count ?? 1;
+            const newIds = cmd.new_row_ids;
+            if (!newIds || newIds.length !== expectedCount) {
+                throw new WireError('identity_required', `append_table_row on ${cmd.table_id} requires ${expectedCount} new_row_ids`, {table_id: cmd.table_id});
+            }
+            if (cmd.values !== undefined) {
+                for (const rowMap of cmd.values) {
+                    for (const colId of Object.keys(rowMap)) {
+                        bindings.columnOf(table, colId);
+                    }
+                }
+            }
+            const maxRows = session.sheet(cmd.sheet_id).getMaxRows();
+            const assignedRows = bindings.appendRows(cmd.sheet_id, cmd.table_id, newIds, maxRows);
+            for (const [idx, rowNum] of assignedRows.entries()) {
+                const rowMap = cmd.values?.[idx];
+                if (rowMap) {
+                    for (const [colId, val] of Object.entries(rowMap)) {
+                        const colNum = bindings.columnOf(table, colId);
+                        const coord = {row: rowNum, column: colNum};
+                        session.writeLiteral(cmd.sheet_id, coord, val);
+                        checked.push({sheet_id: cmd.sheet_id, coord});
+                    }
+                }
+            }
+            const colNums = table.columns.map(c => c.column);
+            const minC = colNums.length > 0 ? Math.min(...colNums) : 1;
+            const maxC = colNums.length > 0 ? Math.max(...colNums) : 1;
+            changed.push({
+                sheet_id: cmd.sheet_id,
+                range: `${toA1({row: assignedRows[0], column: minC})}:${toA1({row: assignedRows[assignedRows.length - 1], column: maxC})}`,
+            });
+            return;
+        }
+        case 'sort_table': {
+            const table = bindings.table(cmd.sheet_id, cmd.table_id);
+            const keyColumn = bindings.columnOf(table, cmd.column_id);
+            const result = await session.sortTableRows(cmd.sheet_id, table, keyColumn, cmd.direction ?? 'asc', limits.calculation_timeout_ms);
+            if (result !== null) {
+                bindings.reorderRows(cmd.sheet_id, cmd.table_id, result.ordered);
+                for (let i = checked.length - 1; i >= 0; i--) {
+                    const item = checked[i];
+                    if (item.sheet_id === cmd.sheet_id && item.coord.row >= result.startRow && item.coord.row <= result.endRow) {
+                        checked.splice(i, 1);
+                    }
+                }
+                changed.push({
+                    sheet_id: cmd.sheet_id,
+                    range: `${toA1({row: result.startRow, column: result.startColumn})}:${toA1({row: result.endRow, column: result.endColumn})}`,
+                });
+            }
+            return;
+        }
     }
 }
 
@@ -974,7 +1134,7 @@ export async function runOperation(
     const names = resourceNames(request.workbook.native);
     const unknown = names.filter(name => !resources.includes(name));
     const structural = request.operation === 'apply' && request.commands.some(command =>
-        command.kind === 'insert_row_before' || command.kind === 'delete_row' || command.kind === 'insert_column_before' || command.kind === 'delete_column');
+        command.kind === 'insert_row_before' || command.kind === 'delete_row' || command.kind === 'insert_column_before' || command.kind === 'delete_column' || command.kind === 'sort_table');
     const requiredUnknown = resourcesIn(request.workbook.native).some(resource =>
         typeof resource.name === 'string' && unknown.includes(resource.name) && resource.required === true);
     if ((structural || requiredUnknown) && unknown.length > 0) {

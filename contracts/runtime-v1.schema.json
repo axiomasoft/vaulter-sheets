@@ -325,6 +325,53 @@
             "end_column": {"$ref": "#/$defs/oneBased"},
             "format": {"$ref": "#/$defs/cellFormat"}
           }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "sheet_id", "table_id", "header_row", "columns"],
+          "properties": {
+            "kind": {"const": "define_table"},
+            "sheet_id": {"$ref": "#/$defs/id"},
+            "table_id": {"$ref": "#/$defs/id"},
+            "header_row": {"$ref": "#/$defs/oneBased"},
+            "columns": {
+              "type": "array", "minItems": 1,
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["column_id", "column"],
+                "properties": {"column_id": {"$ref": "#/$defs/id"}, "column": {"$ref": "#/$defs/oneBased"}}
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object", "additionalProperties": false, "required": ["row_id", "row"],
+                "properties": {"row_id": {"$ref": "#/$defs/id"}, "row": {"$ref": "#/$defs/oneBased"}}
+              }
+            }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "sheet_id", "table_id"],
+          "properties": {
+            "kind": {"const": "append_table_row"},
+            "sheet_id": {"$ref": "#/$defs/id"},
+            "table_id": {"$ref": "#/$defs/id"},
+            "count": {"$ref": "#/$defs/oneBased"},
+            "values": {
+              "type": "array", "minItems": 1,
+              "items": {"type": "object", "additionalProperties": {"$ref": "#/$defs/literal"}}
+            },
+            "new_row_ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/id"}}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "sheet_id", "table_id", "column_id"],
+          "properties": {
+            "kind": {"const": "sort_table"},
+            "sheet_id": {"$ref": "#/$defs/id"},
+            "table_id": {"$ref": "#/$defs/id"},
+            "column_id": {"$ref": "#/$defs/id"},
+            "direction": {"enum": ["asc", "desc"]}
+          }
         }
       ]
     },

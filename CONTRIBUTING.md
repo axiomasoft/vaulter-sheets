@@ -24,7 +24,7 @@ writes it to a URL or git config.
 
 ## Prerequisites
 
-- PHP `>=8.4 <8.6` with Composer and the `mbstring`, `xml`, `xmlreader`, `zip` and
+- PHP `>=8.4 <8.7` with Composer and the `mbstring`, `xml`, `xmlreader`, `zip` and
   `pdo_pgsql` extensions
 - Node.js `>=26.13.1` with npm (`package.json` `engines.node`; older Node.js cannot run the
   TypeScript sources the PHP suite executes)

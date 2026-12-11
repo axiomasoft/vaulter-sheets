@@ -55,6 +55,39 @@ final readonly class ReadCellProjection
         ];
     }
 
+    /**
+     * Find any ready projection build matching an immutable workbook snapshot (used for pinned revision reads).
+     *
+     * @return ProjectionHead|null
+     */
+    public function findBySnapshot(string $document, int $generation, int $position, string $sha256): ?array
+    {
+        $db = $this->database->connection();
+        $build = $db->table($this->schema->table('sheets_projection_builds').' as build')->useWritePdo()
+            ->where('build.document_id', $document)
+            ->where('build.generation', $generation)
+            ->where('build.source_position', $position)
+            ->where('build.source_sha256', $sha256)
+            ->where('build.state', 'ready')
+            ->where('build.projector_version', self::VERSION)
+            ->where('build.profile_id', WorkbookCodec::PROFILE)
+            ->whereColumn('build.calculated_position', 'build.source_position')
+            ->whereNotNull('build.snapshot')
+            ->orderByDesc('build.created_at')
+            ->first(['build.id', 'build.generation', 'build.source_position', 'build.source_sha256']);
+
+        if ($build === null || !is_string($build->id) || !is_numeric($build->generation)
+            || !is_numeric($build->source_position) || !is_string($build->source_sha256)) {
+            return null;
+        }
+
+        return [
+            'id' => $build->id,
+            'marker' => new WorkbookMarker((int) $build->generation, (int) $build->source_position, $build->source_sha256),
+            'protocol' => null,
+        ];
+    }
+
     public function snapshot(string $build): ?stdClass
     {
         $bytes = $this->query('builds')->where('id', $build)->value('snapshot');

@@ -5,6 +5,65 @@ info:
 servers:
   - url: /api/vaulter-sheets/v1
 paths:
+  /drives/{drive}/workbooks/import:
+    parameters:
+      - $ref: '#/components/parameters/drive'
+    post:
+      operationId: createWorkbookFromImport
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_key, name, format, source]
+              properties:
+                request_key: {type: string, minLength: 1, maxLength: 255}
+                name: {type: string, minLength: 1, maxLength: 255}
+                parent_id: {type: [string, 'null']}
+                format: {enum: [csv, xlsx]}
+                source:
+                  type: object
+                  required: [node_id]
+                  properties:
+                    node_id: {type: string}
+                    revision_id: {type: [string, 'null']}
+                options: {type: object}
+      responses:
+        '201': {description: Created workbook node and exchange report}
+        '200': {description: Idempotent replay of previously provisioned workbook}
+        '403': {description: Caller lacks destination create or source access}
+        '404': {$ref: '#/components/responses/unavailable'}
+        '409': {description: Idempotency conflict or duplicate node name}
+        '413': {description: Import or workbook size limit exceeded}
+        '422': {description: Invalid provision request or format disabled}
+        '503': {description: Runtime unavailable}
+  /drives/{drive}/workbooks/from-template:
+    parameters:
+      - $ref: '#/components/parameters/drive'
+    post:
+      operationId: createWorkbookFromTemplate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_key, name, template_node_id]
+              properties:
+                request_key: {type: string, minLength: 1, maxLength: 255}
+                name: {type: string, minLength: 1, maxLength: 255}
+                parent_id: {type: [string, 'null']}
+                template_node_id: {type: string}
+                template_revision_id: {type: [string, 'null']}
+      responses:
+        '201': {description: Created workbook node cloned from template}
+        '200': {description: Idempotent replay of previously provisioned workbook}
+        '403': {description: Caller lacks destination create or template view access}
+        '404': {$ref: '#/components/responses/unavailable'}
+        '409': {description: Idempotency conflict or duplicate node name}
+        '413': {description: Workbook size limit exceeded}
+        '422': {description: Invalid provision request or unsupported template}
   /workbooks/{node}:
     parameters:
       - $ref: '#/components/parameters/node'
@@ -50,6 +109,9 @@ paths:
                             - unmerge_cells
                             - set_freeze
                             - fill_formula
+                            - define_table
+                            - append_table_row
+                            - sort_table
                       exchange: {$ref: '#/components/schemas/exchangeCapabilities'}
         '404': {$ref: '#/components/responses/unavailable'}
   /workbooks/{node}/commands:
@@ -124,6 +186,11 @@ paths:
           name: limit
           schema: {type: integer, minimum: 1, maximum: 10000, default: 10000}
         - in: query
+          name: revision_id
+          required: false
+          description: Optional Documents revision ID for immutable pinned-revision range reads.
+          schema: {type: string, minLength: 1, maxLength: 255}
+        - in: query
           name: fields
           style: form
           explode: false
@@ -159,6 +226,54 @@ paths:
           headers:
             Cache-Control: *rangeCache
         '503': {description: Calculation pending or unavailable}
+  /workbooks/{node}/references:
+    parameters:
+      - $ref: '#/components/parameters/node'
+    get:
+      operationId: resolveWorkbookReference
+      parameters:
+        - in: query
+          name: table_id
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 255}
+        - in: query
+          name: rows
+          required: true
+          schema: {type: string}
+        - in: query
+          name: columns
+          required: true
+          schema: {type: string}
+        - in: query
+          name: revision_id
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 255}
+        - in: query
+          name: fields
+          style: form
+          explode: false
+          schema: {type: array, items: {enum: [value, formula, literal, display_text, number_format, calc_error, calculated_position]}}
+        - in: query
+          name: purpose
+          schema: {type: string, enum: [preview, export], default: preview}
+      responses:
+        '200':
+          description: Resolved or stale semantic table reference
+          headers:
+            Cache-Control: *rangeCache
+            Vaulter-Workbook-Purpose:
+              required: true
+              schema: {type: string, enum: [preview, export]}
+        '404':
+          description: Workbook, revision, or required access is unavailable (resource_unavailable).
+          headers:
+            Cache-Control: *rangeCache
+        '413': {description: Requested reference exceeds cell limit}
+        '422':
+          description: Invalid semantic reference parameters (invalid_command).
+          headers:
+            Cache-Control: *rangeCache
+        '503': {description: Calculation pending or unavailable}
   /workbooks/{node}/exchanges:
     parameters:
       - $ref: '#/components/parameters/node'
@@ -173,18 +288,18 @@ paths:
               required: [request_key, kind, format, source]
               properties:
                 request_key: {type: string, minLength: 1, maxLength: 255}
-                kind: {enum: [import, export]}
+                kind: {enum: [import, import_preview, export]}
                 format: {enum: [csv, xlsx]}
                 source: {type: object}
                 options: {type: object}
       responses:
-        '200': {description: Replayed terminal exchange job}
+        '200': {description: Replayed terminal exchange job (including import_preview reconciliation report)}
         '202': {description: Exchange job accepted or running}
         '403': {description: Caller lacks required edit or download ability}
         '404': {$ref: '#/components/responses/unavailable'}
         '409': {description: Idempotency conflict or version mismatch}
         '413': {description: File or workbook limit exceeded}
-        '422': {description: Invalid exchange payload or format disabled}
+        '422': {description: 'Invalid exchange payload, format disabled, or reconciliation_blocked'}
         '429': {description: Active exchange quota reached for this actor and project (too_many_exchanges)}
         '503': {description: Concurrent registrations exhausted the transaction retry budget (contention)}
   /workbooks/{node}/exchanges/{exchange}:
@@ -317,6 +432,11 @@ paths:
         '503': {description: Room checkpoint is unavailable}
 components:
   parameters:
+    drive:
+      in: path
+      name: drive
+      required: true
+      schema: {type: string}
     node:
       in: path
       name: node
@@ -340,6 +460,45 @@ components:
         formats: {type: array, items: {enum: [csv, xlsx]}}
         import: {type: array, items: {enum: [csv, xlsx]}}
         export: {type: array, items: {enum: [csv, xlsx]}}
+    reconciliationReport:
+      type: object
+      required: [table_id, sheet_id, key_column, mode, matched, added, missing, duplicate_keys, missing_keys, can_apply]
+      properties:
+        table_id: {type: string}
+        sheet_id: {type: string}
+        key_column: {type: string}
+        mode: {enum: [preview, apply]}
+        matched:
+          type: array
+          items:
+            type: object
+            required: [key, row_id, old_row, new_row]
+            properties:
+              key: {type: string}
+              row_id: {type: string}
+              old_row: {type: integer}
+              new_row: {type: integer}
+        added:
+          type: array
+          items:
+            type: object
+            required: [key, row_id, new_row]
+            properties:
+              key: {type: string}
+              row_id: {type: string}
+              new_row: {type: integer}
+        missing:
+          type: array
+          items:
+            type: object
+            required: [key, row_id, old_row]
+            properties:
+              key: {type: string}
+              row_id: {type: string}
+              old_row: {type: integer}
+        duplicate_keys: {type: array, items: {type: string}}
+        missing_keys: {type: array, items: {type: integer}}
+        can_apply: {type: boolean}
     marker:
       type: object
       required: [generation, position, sha256]
