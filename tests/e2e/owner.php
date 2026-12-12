@@ -167,6 +167,11 @@ Route::post('/api/test/workbooks', static function (Request $request) use ($real
         $fixture['native']['sheets']['detail']['mergeData'] = [[
             'startRow' => 1, 'endRow' => 1, 'startColumn' => 5, 'endColumn' => 6,
         ]];
+        if ($request->boolean('hidden_fixture')) {
+            $fixture['native']['sheets']['detail']['columnData'][1] = ['hd' => 1];
+            $fixture['native']['sheets']['detail']['rowData'][5] = ['hd' => 1];
+            $fixture['native']['sheets']['detail']['cellData'][5][0] = ['t' => 1, 'v' => 'Hidden source'];
+        }
     }
     if ($realtime) {
         $fixture['tables'] = [[

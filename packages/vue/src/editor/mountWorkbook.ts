@@ -549,10 +549,11 @@ export function mountWorkbook(
     function writable(row: number, column: number, height: number, width: number) {
       if (!editable() || workbook.isCellEditing()) throw new Error('Finish the current edit before changing a range.')
       const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
       const permission = sheet.getWorksheetPermission()
       const spills = injector.get(FormulaDataModel).getArrayFormulaCellData()[workbook.getId()]?.[sheet.getSheetId()]
       checkRectangle(row, column, height, width, sheet.getMaxRows(), sheet.getMaxColumns(), (r, c) =>
-        permission.canEditCell(r, c) && sheet.getSheet().getRowVisible(r)
+        model.getRowVisible(r) && model.getColVisible(c) && permission.canEditCell(r, c)
         && (spills?.[r]?.[c] == null || !!sheet.getRange(r, c).getFormula()))
       if (sheet.getMergeData().some(merge => {
         const bounds = merge.getRange()
@@ -565,6 +566,10 @@ export function mountWorkbook(
       const range = selectedRange()
       if (options.realtime) throw new Error('Fill down requires snapshot editing.')
       const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      if (!model.getRowVisible(range.start_row - 1) || !model.getColVisible(range.start_column - 1)) {
+        throw new Error('Select a visible source cell to fill down.')
+      }
       writable(range.start_row, range.start_column - 1, range.end_row - range.start_row, 1)
       return fillDownCommands(range, (r, c) => cellContent(sheet.getRange(r - 1, c - 1).getCellData()),
         (formula, offset) => api.getFormula().moveFormulaRefOffset(formula, 0, offset))
@@ -575,6 +580,8 @@ export function mountWorkbook(
       const range = selectedRange()
       const table = selectionTable(currentSnapshot.tables, range)
       const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      if (!model.getColVisible(range.start_column - 1)) throw new Error('Select a visible column to filter.')
       if (table ? table.rows.length > 10_000 : range.end_row - range.start_row >= 10_000) {
         throw new Error('Select up to 10,000 rows to filter.')
       }
@@ -585,7 +592,7 @@ export function mountWorkbook(
       const letters = range.a1.match(/^[A-Z]+/)?.[0]
       if (!letters) throw new Error('Select a column to filter.')
       for (const row of rows) {
-        if (!sheet.getSheet().getRowVisible(row - 1)) continue
+        if (!model.getRowVisible(row - 1)) continue
         const display = sheet.getRange(row - 1, range.start_column - 1).getDisplayValue()
         if (display.toLocaleLowerCase().includes(needle)) {
           matches.push({sheetId: range.sheet_id, address: letters + row, display})
@@ -600,11 +607,12 @@ export function mountWorkbook(
       const column = table?.columns.find(c => c.column === range.start_column)
       if (!editable() || options.realtime || !table || !column) throw new Error('Select a column of an editable table.')
       const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
       const permission = sheet.getWorksheetPermission()
-      for (const {row} of table.rows) {
-        if (!sheet.getSheet().getRowVisible(row - 1) || table.columns.some(c => !permission.canEditCell(row - 1, c.column - 1))) {
-          throw new Error('The table contains hidden or protected cells. The row order was left unchanged.')
-        }
+      if (table.columns.some(c => !model.getColVisible(c.column - 1))
+        || table.rows.some(({row}) => !model.getRowVisible(row - 1)
+          || table.columns.some(c => !permission.canEditCell(row - 1, c.column - 1)))) {
+        throw new Error('The table contains hidden or protected cells. The row order was left unchanged.')
       }
       return {kind: 'sort_table', sheet_id: table.sheet_id, table_id: table.table_id, column_id: column.column_id, direction}
     }
