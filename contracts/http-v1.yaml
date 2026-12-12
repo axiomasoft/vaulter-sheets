@@ -302,7 +302,7 @@ paths:
                   type: object
                   description: XLSX strict_profile refuses known losses. Preview never publishes. Reconciliation apply requires a fresh request_key, preview_id and an explicit missing_row_policy if any keys disappeared.
                   properties:
-                    preview_id: {type: string, format: uuid, description: Successful reconciliation preview for this actor, file, comparison options and destination version}
+                    preview_id: {type: string, format: uuid, description: "Successful reconciliation preview for this actor, file, comparison options and destination version"}
                     reconcile:
                       type: object
                       required: [table_id, key_column]
