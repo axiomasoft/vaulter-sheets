@@ -5,7 +5,7 @@
 | Getting started | [Installation and first workbook](getting-started/installation.md) |
 | Concepts | [Architecture](concepts/architecture.md) |
 | Reference | [Configuration](reference/configuration.md) · [Errors](reference/errors.md) · [Contracts](../contracts/README.md) |
-| Guides | [Testing and CI](guides/testing-and-ci.md) |
+| Guides | [Testing and CI](guides/testing-and-ci.md) · [Equipment register](guides/equipment-register.md) |
 | Project | [Contributing](../CONTRIBUTING.md) · [Security policy](../SECURITY.md) · [Changelog](../CHANGELOG.md) |
 
 [Follow a workbook edit](workbook-flow.md) through authorization, calculation, commit and replay.
