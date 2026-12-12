@@ -434,7 +434,6 @@ export class UniverWorkbookSession {
 
         const sortedBindings = [...table.rows].sort((a, b) => a.row - b.row);
         const slotRows = sortedBindings.map(r => r.row);
-        const tableRowSet = new Set(slotRows);
         const cols = [...table.columns].sort((a, b) => a.column - b.column).map(c => c.column);
         if (cols.length === 0) return null;
 
@@ -468,7 +467,7 @@ export class UniverWorkbookSession {
                 const range = this.cell(sheetId, coord);
                 const formula = range.getFormula();
                 if (formula !== '') {
-                    this.assertSortSafeFormula(formula, binding.row, tableRowSet, currentSheetName, sheetId, coord);
+                    this.assertSortSafeFormula(formula, binding.row, slotRows, currentSheetName, sheetId, coord);
                 }
                 const rawCell = sheet.getSheet().getCellRaw(engineIndex(binding.row), engineIndex(col));
                 snapshots.set(`${binding.row_id}:${col}`, {
@@ -509,9 +508,8 @@ export class UniverWorkbookSession {
         const anyMoved = ordered.some((pair, idx) => pair.row_id !== sortedBindings[idx].row_id);
         if (!anyMoved) return null;
 
-        for (const pair of ordered) {
-            const oldBinding = sortedBindings.find(b => b.row_id === pair.row_id)!;
-            const oldRow = oldBinding.row;
+        for (const [index, pair] of ordered.entries()) {
+            const oldRow = ranked[index].row;
             const newRow = pair.row;
             for (const col of cols) {
                 const snap = snapshots.get(`${pair.row_id}:${col}`)!;
@@ -540,7 +538,7 @@ export class UniverWorkbookSession {
     private assertSortSafeFormula(
         source: string,
         sourceRow: number,
-        tableRows: ReadonlySet<number>,
+        tableRows: readonly number[],
         currentSheetName: string,
         sheetId: string,
         coord: CellCoord,
@@ -567,13 +565,19 @@ export class UniverWorkbookSession {
             const maxR = Math.max(r1, r2);
 
             if (r1Abs && (match[8] === undefined || r2Abs)) {
-                // Absolute row reference is safe only if it does not target another sorted table row.
-                for (let r = minR; r <= maxR; r++) {
-                    if (tableRows.has(r) && r !== sourceRow) {
-                        throw new WireError('unsupported_content', `sort_table refuses formula referencing sorted row ${r}`, {
-                            reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
-                        });
-                    }
+                // Find the first other bound row in the interval, even for sparse ranges.
+                let low = 0;
+                let high = tableRows.length;
+                while (low < high) {
+                    const mid = Math.floor((low + high) / 2);
+                    if (tableRows[mid] < minR) low = mid + 1;
+                    else high = mid;
+                }
+                if (tableRows[low] === sourceRow) low++;
+                if (low < tableRows.length && tableRows[low] <= maxR) {
+                    throw new WireError('unsupported_content', `sort_table refuses formula referencing sorted row ${tableRows[low]}`, {
+                        reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
+                    });
                 }
                 continue;
             }

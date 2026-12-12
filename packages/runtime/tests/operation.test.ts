@@ -1032,6 +1032,33 @@ test('supports define_table, append_table_row, and sort_table while refusing uns
     }
 });
 
+test('absolute sort references can span empty rows but cannot include another bound record', async () => {
+    for (const end of [8, 9]) {
+        const input = request('apply');
+        const workbook = input.workbook as JsonObject;
+        const detail = ((workbook.native as JsonObject).sheets as JsonObject).detail as JsonObject;
+        detail.cellData = {
+            '1': {'0': {t: 2, v: 2}, '1': {f: '=SUM($A$2:$A$' + end + ')'}},
+            '8': {'0': {t: 2, v: 1}},
+        };
+        workbook.tables = [{
+            sheet_id: 'detail', table_id: 'items', header_row: 1,
+            columns: [{column_id: 'qty', column: 1}, {column_id: 'total', column: 2}],
+            rows: [{row_id: 'first', row: 2}, {row_id: 'second', row: 9}],
+        }];
+        (input.base as JsonObject).sha256 = sha256Canonical(workbook);
+        input.commands = [{kind: 'sort_table', sheet_id: 'detail', table_id: 'items', column_id: 'qty'}];
+        const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+        if (end === 8) {
+            if (!result.ok || result.operation !== 'apply') assert.fail(JSON.stringify(result));
+            assert.deepEqual(result.workbook.tables[0].rows, [{row_id: 'second', row: 2}, {row_id: 'first', row: 9}]);
+        } else {
+            if (result.ok) assert.fail('an absolute range covering another member is unsafe');
+            assert.equal((result.error.detail as {reason?: string})?.reason, 'unsafe_cross_row_formula');
+        }
+    }
+});
+
 test('sorting refuses shared table members and headers but permits side-by-side records', async () => {
     for (const [column, header, row, shared] of [[2, 1, 3, true], [2, 3, 4, true], [3, 1, 3, false]] as const) {
         const input = request('apply');
