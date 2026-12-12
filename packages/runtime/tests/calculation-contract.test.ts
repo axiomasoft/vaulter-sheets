@@ -58,6 +58,9 @@ test('CLI and HTTP calculate the same workbook and reject every mismatched typed
         assert.equal(before.ok, true);
         assert.deepEqual(before.calculation, {state: 'ready', source_sha256: fixture.base_sha256});
         assert.equal(before.data.ranges[0].cells[0].value, example.steps[0].expect['Summary!B2']);
+        for (const range of before.data.ranges) {
+            for (const cell of range.cells) assert.equal(cell.calculated_position, input.base.position);
+        }
         const typed = before.data.ranges[1].cells;
         assert.deepEqual(typed.map((cell: {value: unknown}) => cell.value), fixture.calculated);
         assert.equal(typed[2].formula, fixture.typed_edit.expected[0][2].formula);

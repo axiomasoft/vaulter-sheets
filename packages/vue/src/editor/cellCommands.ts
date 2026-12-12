@@ -58,36 +58,6 @@ export function cellCommands(sheet_id: string, startRow: number, startColumn: nu
   return [{kind: 'set_values', sheet_id, row, column, expected: previous, values: next as Literal[][]}]
 }
 
-// When replacing a formula, Univer can report its cached literal before the final
-// write. Both events expect the same formula in the accepted snapshot.
-export function coalesceFormulaEdits(commands: Command[]): Command[] {
-  if (commands.length < 2) return commands
-  const pending = new Map<string, {index: number; formula: string}>()
-  const superseded = new Set<number>()
-  commands.forEach((command, index) => {
-    if (command.kind === 'set_format') return
-    if (!('expected' in command)) {
-      pending.clear()
-      return
-    }
-    const visit = (expected: CellContent, row: number, column: number) => {
-      const key = `${command.sheet_id}:${row}:${column}`
-      const previous = pending.get(key)
-      pending.delete(key)
-      if (!expected || !('formula' in expected)) return
-      if (previous?.formula === expected.formula) superseded.add(previous.index)
-      if ('value' in command) pending.set(key, {index, formula: expected.formula})
-    }
-    if (command.kind === 'set_values') {
-      if (pending.size === 0) return
-      command.expected.forEach((row, r) => row.forEach((cell, c) => visit(cell, command.row + r, command.column + c)))
-    } else {
-      visit(command.expected, command.row, command.column)
-    }
-  })
-  return superseded.size ? commands.filter((_, index) => !superseded.has(index)) : commands
-}
-
 function parseClipboardLiteral(value: string): Literal {
   if (value === '') return null
   const number = Number(value)

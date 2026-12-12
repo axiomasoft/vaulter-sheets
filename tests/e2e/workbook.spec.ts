@@ -399,3 +399,46 @@ for (const replacement of [5, 8]) {
     expect(cell).toMatchObject({ value: replacement, formula: null })
   })
 }
+
+test('pasting over adjacent formulas sends one write with both source preconditions', async ({ page }) => {
+  const id = await createWorkbook(page)
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+  const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+  await canvas.click({ position: { x: 354, y: 56 } })
+  const writes: unknown[] = []
+  page.on('request', request => {
+    if (request.url().endsWith('/commands') && request.method() === 'POST') writes.push(request.postDataJSON().commands)
+  })
+  const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+  await dispatchPaste(page, { plain: '8\n9' })
+  const response = await save
+  expect(response.status()).toBe(200)
+  await expect(page.getByText('Workbook saved')).toBeVisible()
+  expect((await readRange(page, id, 'detail', 'D2:D3')).map(cell => cell.value)).toEqual([8, 9])
+  expect((await readRange(page, id, 'summary', 'B2'))[0]?.value).toBe(17)
+  expect(writes).toEqual([[{
+    kind: 'set_values', sheet_id: 'detail', row: 2, column: 4,
+    expected: [[{ formula: '=B2*C2' }], [{ formula: '=B3*C3' }]],
+    values: [[{ number: 8 }], [{ number: 9 }]],
+  }]])
+})
+
+for (const [row, expected] of [[2, { formula: '=B2*C2' }], [5, null]] as const) {
+  test(`typing a formula on D${row} sends its source once`, async ({ page }) => {
+    const id = await createWorkbook(page)
+    await page.goto(`/?node=${id}`)
+    await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+    const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+    await canvas.click({ position: { x: 354, y: 56 + 24 * (row - 2) } })
+    const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+    await page.keyboard.type('=3+8')
+    await page.keyboard.press('Enter')
+    const response = await save
+    expect(response.status()).toBe(200)
+    const writes = response.request().postDataJSON().commands.filter((command: { kind: string }) => command.kind !== 'set_format')
+    expect(writes).toEqual([{ kind: 'set_formula', sheet_id: 'detail', row, column: 4, expected, formula: '=3+8' }])
+    const [cell] = await readRange(page, id, 'detail', 'D' + row)
+    expect(cell).toMatchObject({ value: 11, formula: '=3+8' })
+  })
+}

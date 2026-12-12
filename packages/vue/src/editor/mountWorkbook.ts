@@ -10,6 +10,7 @@ import {
   CellValueType,
   CommandType,
   ICommandService,
+  IUniverInstanceService,
   LocaleType,
   mergeLocales,
   RedoCommandId,
@@ -34,6 +35,8 @@ import {
   ClearSelectionAllCommand,
   ClearSelectionContentCommand,
   ClearSelectionFormatCommand,
+  COMMAND_LISTENER_VALUE_CHANGE,
+  getValueChangedEffectedRange,
   InsertColAfterCommand,
   InsertColBeforeCommand,
   InsertColByRangeCommand,
@@ -175,7 +178,6 @@ import {
   cellCommands,
   cellContent,
   clipboardValues,
-  coalesceFormulaEdits,
   numfmtMutationToCommands,
   resolveTableSelection,
   setFormatCommandsFromCellValues,
@@ -409,7 +411,7 @@ export function mountWorkbook(
             pendingBatch = []
             return
           }
-          const batch = coalesceFormulaEdits(pendingBatch)
+          const batch = pendingBatch
           pendingBatch = []
           const allowed = options.allowedCommands?.()
           if (allowed && batch.some(cmd => !allowed.includes(cmd.kind))) {
@@ -452,11 +454,17 @@ export function mountWorkbook(
       enqueueCommands(structuralMutationToCommands(command.id, params))
     }) : undefined
 
-    const changes = !options.realtime ? api.addEvent(api.Event.SheetValueChanged, ({effectedRanges}) => {
-      if (syncing || !editable()) return
+    // SheetValueChanged drops execution flags. Use its range resolver directly
+    // so the engine's local formula updates cannot become a second user write.
+    const instances = injector.get(IUniverInstanceService)
+    const changes = !options.realtime ? commandService.onCommandExecuted((command, flags) => {
+      if (syncing || !editable() || (flags?.onlyLocal && flags.fromFormula)
+        || !COMMAND_LISTENER_VALUE_CHANGE.includes(command.id)) return
       try {
-        const commands = effectedRanges.flatMap(range => {
-          const sheet = range.getSheetId()
+        const commands = getValueChangedEffectedRange(instances, command).flatMap(({unitId, subUnitId: sheet, range: bounds}) => {
+          if (unitId !== workbook.getId()) return []
+          const range = workbook.getSheetBySheetId(sheet)?.getRange(bounds)
+          if (!range) return []
           const row = range.getRow()
           const column = range.getColumn()
           const after = range.getCellDataGrid().map(items => items.map(cell => cellContent(cell || null)))

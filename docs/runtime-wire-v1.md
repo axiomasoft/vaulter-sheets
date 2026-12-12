@@ -56,13 +56,15 @@ The owner compares the echoed base digest with the input marker, recomputes the 
 
 For a read, the calculation source is the base digest. A dense result must contain every requested rectangle, in order, and all its cells in row-major order. The owner checks each sheet, address, coordinate and `calculated_position` against the request, including for nonadjacent table columns and semantic references. A missing `formula` or `value` field differs from an explicit null. Incomplete or stale results return HTTP 503 `runtime_failed` without partial data. Sparse projection builds use a separate selector.
 
+Custom v1 adapters must emit `calculated_position` equal to `base.position` on every returned `read` cell, including sparse results. Older adapters that omitted it could serve table and semantic-reference reads on earlier owners. Those responses now produce HTTP 503 `runtime_failed`. Upgrade the adapter first, check both selectors with a known position, then deploy the owner. The built-in runtime already emits this field. `apply` and `recalculate` return checks on an unpublished candidate, so position stays optional for those checks.
+
 ### Reproducing the calculation contract
 
 The [input frame](../packages/runtime/tests/fixtures/apply-request.json) follows the [budget example](../examples/workbook.json). The [shared calculation case](../packages/runtime/tests/fixtures/calculation-contract.json) supplies a table binding, a stale cached total of 999 in Summary!B2 and six typed cells in Detail!A5:F5. A read returns 35. Changing Detail!C3 from 5 to 7 produces 21 in Detail!D3 and 41 in Summary!B2, both formatted with `0.00`. The fixture pins the base digest and separate candidate digests for a price edit alone and for the editor's additional font-color command. Equal totals can belong to different workbook envelopes.
 
 A batch first changes the price and then checks number `5`, text `"5"`, formula `=2+3`, an empty cell, empty text and Boolean false. A single mistyped precondition anywhere in the second command rejects the entire batch. The CLI and HTTP runtime return `precondition_failed` without a candidate. The owner returns HTTP 409 `version_conflict` with the original workbook intact.
 
-During a keyboard edit or paste, Univer may expose the old calculated value as a temporary literal while removing a formula. The snapshot editor discards that intermediate write only when the final edit targets the same cell with the same formula precondition in the same batch. It keeps formatting commands and checks the host's supported commands against the final batch. Replacing `=2+3` with the number `5` still changes the stored type.
+During a keyboard edit or paste, Univer may emit local formula updates alongside the user's edit. The snapshot editor ignores updates marked with both `onlyLocal` and `fromFormula` and takes the preconditions for the user's write from the accepted snapshot. It keeps formatting commands and checks the host's supported commands against the final batch. Replacing `=2+3` with the number `5` still changes the stored type.
 
 Run these from a checkout with the [test prerequisites](guides/testing-and-ci.md) installed. The two shell scripts create disposable PostgreSQL instances through Docker.
 

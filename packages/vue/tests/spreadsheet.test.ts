@@ -5,7 +5,6 @@ import type { Node, NodeAbilities } from '@vaulter/vue'
 import { SPREADSHEET_VIEWER_KEY, VaulterSpreadsheet, type ExchangeJob, type OpenedWorkbook, type WorkbooksClient } from '../src/index'
 import {
   cellCommands,
-  coalesceFormulaEdits,
   clipboardValues,
   htmlClipboardValues,
   numfmtMutationToCommands,
@@ -205,23 +204,6 @@ describe('VaulterSpreadsheet', () => {
     expect(() => cellCommands('detail', 2, 2, [[null, null]], [[{formula: '=1+1'}, {number: 7}]])).toThrow('batch of literals')
     expect(clipboardValues('7\t=1+1\r\n\tlabel\r\n')).toEqual([[{number: 7}, {text: '=1+1'}], [null, {text: 'label'}]])
     expect(() => clipboardValues('7\t8\n9')).toThrow('must be a rectangle')
-  })
-
-  it('keeps only the final replacement when Univer briefly reports the cached formula value', () => {
-    const formula = {formula: '=2+3'}
-    const [cached] = cellCommands('detail', 4, 2, [[formula]], [[{number: 5}]])
-    const [typed] = cellCommands('detail', 4, 2, [[formula]], [[{number: 8}]])
-    const [pasted] = cellCommands('detail', 4, 1, [[null, formula]], [[{text: 'new'}, {number: 8}]])
-    const style = {kind: 'set_format' as const, sheet_id: 'detail', start_row: 5, end_row: 5, start_column: 3, end_column: 3, format: {font: {bold: true}}}
-    expect(coalesceFormulaEdits([cached, style, typed])).toEqual([style, typed])
-    expect(coalesceFormulaEdits([cached, pasted])).toEqual([pasted])
-    expect(coalesceFormulaEdits([cached])).toEqual([cached])
-
-    const [other] = cellCommands('summary', 4, 2, [[formula]], [[{number: 8}]])
-    const [next] = cellCommands('detail', 4, 2, [[{number: 5}]], [[{number: 9}]])
-    const insert = {kind: 'insert_row_before' as const, sheet_id: 'detail', row: 5, count: 1}
-    expect(coalesceFormulaEdits([cached, other, next])).toEqual([cached, other, next])
-    expect(coalesceFormulaEdits([cached, insert, typed])).toEqual([cached, insert, typed])
   })
 
   it('forwards UI configuration props (showToolbar, showContextMenu, showHeader, locale) to mountWorkbook', async () => {

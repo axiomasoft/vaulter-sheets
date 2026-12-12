@@ -39,6 +39,7 @@ it('refuses incomplete or stale results before returning table cells and semanti
             'position' => $ranges[0]->cells[0]->calculated_position++,
             'range' => array_pop($response->data->ranges),
             'cell' => array_pop($ranges[1]->cells),
+            'missing position' => data_forget($ranges[1]->cells[0], 'calculated_position'),
             'missing value' => data_forget($ranges[0]->cells[0], 'value'),
             'invalid value' => $ranges[0]->cells[0]->value = [],
             'missing formula' => data_forget($ranges[1]->cells[0], 'formula'),
@@ -55,7 +56,7 @@ it('refuses incomplete or stale results before returning table cells and semanti
     }
     $this->getJson($this->url.'/references?table_id=items&rows=pears&columns=quantity,total')
         ->assertStatus(503)->assertJsonPath('code', 'runtime_failed')->assertJsonMissingPath('data');
-})->with(['position', 'range', 'cell', 'missing value', 'invalid value', 'missing formula']);
+})->with(['position', 'range', 'cell', 'missing position', 'missing value', 'invalid value', 'missing formula']);
 
 it('calculates typed inputs and distinguishes the receipt from the current head', function (): void {
     $fixture = $this->fixture;

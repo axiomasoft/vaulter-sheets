@@ -24,7 +24,7 @@ import '@univerjs/sheets/facade';
 import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import {engineIndex, toA1, type CellCoord} from '../coordinates.ts';
-import {WireError, type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type FormatSpec, type JsonObject, type Literal, sha256Canonical} from '../protocol.ts';
+import {WireError, type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type FormatSpec, type JsonObject, type Literal, type PositionedReadback, sha256Canonical} from '../protocol.ts';
 
 const PLUGINS = [
     UniverRenderEnginePlugin,
@@ -640,6 +640,8 @@ export class UniverWorkbookSession {
         return [...coords.values()];
     }
 
+    readback(sheetId: string, coord: CellCoord, calculatedPosition: number): PositionedReadback;
+    readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback;
     readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback {
         const range = this.cell(sheetId, coord);
         const formula = range.getFormula();
