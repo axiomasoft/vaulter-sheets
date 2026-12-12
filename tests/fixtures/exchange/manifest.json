@@ -1,88 +1,320 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "fixtures": [
     {
       "name": "budget-1900.xlsx",
-      "format": "xlsx",
       "sha256": "7394c8a89d30cf7c9de8a4204c47778b92305e66f19844c8f178e542390c9d1b",
+      "format": "xlsx",
       "date_system": "1900",
-      "expected": {
-        "sheets": [
-          "Budget"
-        ],
-        "defined_names_preserved": 1,
-        "conditional_formatting": 1,
-        "validations": 1,
-        "merges": 1,
-        "unknown_parts": [
-          "xl/drawings/drawing1.xml"
-        ],
-        "recalculated_cells": {
-          "C2": 180,
-          "C3": 160,
-          "E2": "#REF!"
-        },
-        "expected_diagnostics": [
-          "serial_60_leap_bug",
-          "xlfn_stripped",
-          "external_ref_stripped"
-        ]
-      }
+      "sheets": [
+        "Budget"
+      ],
+      "defined_names": 1,
+      "edit": {
+        "address": "B2",
+        "before": 150,
+        "after": 250
+      },
+      "values": {
+        "A2": 60,
+        "C2": 180,
+        "E2": "#REF!",
+        "A3": 45659,
+        "C3": 160
+      },
+      "formulas": {
+        "C2": "=IFS(B2>100,B2*(1+TaxRate))",
+        "C3": "=B3*2"
+      },
+      "recalculated": {
+        "C2": 300
+      },
+      "import_diagnostics": [
+        "serial_60_leap_bug@Budget!A2",
+        "xlfn_stripped@Budget!C2",
+        "external_ref_stripped@Budget!E2",
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [
+        "serial_60_leap_bug@Budget!A2",
+        "xlfn_stripped@Budget!C2",
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "losses": [
+        "external_ref_stripped@Budget!E2"
+      ],
+      "unknown_parts": [
+        "xl/drawings/drawing1.xml"
+      ],
+      "strict": "refused"
     },
     {
       "name": "budget-1904.xlsx",
-      "format": "xlsx",
       "sha256": "c3f0105fd583d4a9ac8433264ded5134d03a2d51cc8acf2847de64ab7a4be86e",
+      "format": "xlsx",
       "date_system": "1904",
-      "expected": {
-        "sheets": [
-          "Budget"
-        ],
-        "defined_names_preserved": 1,
-        "date1904_shifted_serial": {
-          "source": 44197,
-          "expected_1900_serial": 45659
-        },
-        "recalculated_cells": {
-          "C2": 220
-        }
-      }
+      "sheets": [
+        "Budget"
+      ],
+      "defined_names": 1,
+      "edit": {
+        "address": "B2",
+        "before": 200,
+        "after": 250
+      },
+      "values": {
+        "A2": 45659,
+        "C2": 220
+      },
+      "formulas": {
+        "C2": "=B2*(1+TaxRate)"
+      },
+      "recalculated": {
+        "C2": 275
+      },
+      "import_diagnostics": [
+        "date1904_shifted@Budget!A2",
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "export_diagnostics": [
+        "date1904_exported"
+      ],
+      "reopen_diagnostics": [
+        "date1904_shifted@Budget!A2",
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "losses": [],
+      "unknown_parts": [],
+      "strict": "accepted"
     },
     {
       "name": "budget-editable.xlsx",
-      "format": "xlsx",
       "sha256": "4cf502ecade1892404d21a39f62774400e7bf4625f73f0520e1da8f291110edc",
+      "format": "xlsx",
       "date_system": "1900",
-      "expected": {
-        "supports_insert_row_before": true,
-        "recalculated_cells": {
-          "C2": 110
-        }
-      }
+      "sheets": [
+        "Budget"
+      ],
+      "defined_names": 1,
+      "edit": {
+        "address": "B2",
+        "before": 100,
+        "after": 250
+      },
+      "values": {
+        "A2": 45659,
+        "C2": 110
+      },
+      "formulas": {
+        "C2": "=B2*(1+TaxRate)"
+      },
+      "recalculated": {
+        "C2": 275
+      },
+      "import_diagnostics": [
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [
+        "validation_metadata_only@Budget!D2:D3"
+      ],
+      "losses": [],
+      "unknown_parts": [],
+      "strict": "accepted"
     },
     {
       "name": "ledger.csv",
-      "format": "csv",
       "sha256": "a4bac2301f1dc5df7194f631f65f8afea6e732180f2ae6f01ddb8bdbaf684091",
+      "format": "csv",
+      "sheets": [
+        "Sheet1"
+      ],
       "dialect": {
-        "encoding": "utf-8",
         "delimiter": ";",
-        "quote": "\"",
         "line_ending": "\r\n",
-        "formula_injection_defense": true
+        "bom": true
       },
-      "expected": {
-        "preserved_text_cells": {
-          "A2": "00123",
-          "B2": "line1\nline2",
-          "D2": "=1+1",
-          "A3": "9007199254740993"
-        },
-        "numeric_cells": {
-          "C2": -42,
-          "C3": 100
-        }
-      }
+      "rows": 3,
+      "edit": {
+        "address": "C2",
+        "before": -42,
+        "after": 25.5
+      },
+      "values": {
+        "A2": "00123",
+        "B2": "line1\nline2",
+        "D2": "=1+1",
+        "A3": "9007199254740993",
+        "B3": "plain;text",
+        "C3": 100,
+        "D3": "@tag"
+      },
+      "transformed": {
+        "D2": "\t=1+1",
+        "D3": "\t@tag"
+      },
+      "import_diagnostics": [
+        "utf8_bom_stripped",
+        "csv_formula_literal_preserved@R2C4"
+      ],
+      "export_diagnostics": [
+        "formula_injection_escaped@R2C4",
+        "formula_injection_escaped@R3C4"
+      ],
+      "reopen_diagnostics": [
+        "utf8_bom_stripped"
+      ]
+    },
+    {
+      "name": "ledger-en.csv",
+      "sha256": "05ca76401776b91f1e25c714d4ed5f4cee86c4d59ebda9cd2bf5ca0a4407593d",
+      "format": "csv",
+      "sheets": [
+        "Sheet1"
+      ],
+      "dialect": {
+        "delimiter": ",",
+        "line_ending": "\n",
+        "bom": false
+      },
+      "rows": 5,
+      "edit": {
+        "address": "C2",
+        "before": -12.5,
+        "after": 42.75
+      },
+      "values": {
+        "A2": "0012",
+        "B2": "Кофе, \"Лето\"",
+        "D2": "12,50",
+        "A3": "12",
+        "B3": "line one\nline two",
+        "C3": 0,
+        "A4": "1234567890123456",
+        "B4": true,
+        "C4": 12.25,
+        "A5": "12345678901234567890",
+        "B5": "TRUE",
+        "C5": 0.125
+      },
+      "import_diagnostics": [],
+      "export_diagnostics": [],
+      "reopen_diagnostics": []
+    },
+    {
+      "name": "libreoffice/budget-calc.xlsx",
+      "sha256": "43088572ff260d5cfa3288d5606436c5802f8a4a0cea0e55cd0404012d91febd",
+      "format": "xlsx",
+      "sheets": [
+        "Budget"
+      ],
+      "date_system": "1900",
+      "defined_names": 1,
+      "edit": {
+        "address": "B2",
+        "before": -12.5,
+        "after": 250
+      },
+      "values": {
+        "A2": "0012",
+        "A3": "1234567890123456",
+        "A4": "12345678901234567890",
+        "B3": 0,
+        "C2": 0.25,
+        "D2": 45659.5,
+        "D3": 45659.875,
+        "E2": -15.625
+      },
+      "formulas": {
+        "E2": "=B2*(1+C2)"
+      },
+      "recalculated": {
+        "E2": 312.5
+      },
+      "import_diagnostics": [
+        "validation_metadata_only@Budget!B2:B4"
+      ],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [
+        "validation_metadata_only@Budget!B2:B4"
+      ],
+      "losses": [
+        "unsupported_ooxml_sheet_object@Budget:drawing",
+        "unsupported_ooxml_sheet_object@Budget:headerFooter"
+      ],
+      "unknown_parts": [
+        "xl/charts/chart1.xml",
+        "xl/drawings/_rels/drawing1.xml.rels",
+        "xl/drawings/drawing1.xml"
+      ],
+      "strict": "refused"
+    },
+    {
+      "name": "excel/CellsWithDateTimeWithLocalePrefix.xlsx",
+      "sha256": "c452f5de751b0bfb3e59cb695fa3ed3a1f9cd166f73405b527f4d60a731a9b9c",
+      "format": "xlsx",
+      "date_system": "1900",
+      "defined_names": 0,
+      "import_diagnostics": [],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [],
+      "losses": [],
+      "sheets": [
+        "Sheet1"
+      ],
+      "edit": {
+        "address": "A2",
+        "before": 43486,
+        "after": 43487
+      },
+      "values": {
+        "A1": 43486,
+        "A3": 43486,
+        "A4": 43486
+      },
+      "unknown_parts": [],
+      "strict": "accepted"
+    },
+    {
+      "name": "excel/LoadPivotTables.xlsx",
+      "sha256": "f0f762154189a6ecf425ca9c409ba5a8ea0dfc912a682965d2ad6543576eb33c",
+      "format": "xlsx",
+      "date_system": "1900",
+      "defined_names": 0,
+      "import_diagnostics": [],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [],
+      "losses": [],
+      "sheets": [
+        "OrderedPivotTable",
+        "PivotTableSubtotals",
+        "PivotTable1",
+        "PastrySalesData"
+      ],
+      "sheet": "sheet_4",
+      "edit": {
+        "address": "C2",
+        "before": 150,
+        "after": 250
+      },
+      "values": {
+        "A2": "Sweet",
+        "B2": "Croissant",
+        "D2": 60.2
+      },
+      "unknown_parts": [
+        "xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels",
+        "xl/pivotCache/pivotCacheDefinition1.xml",
+        "xl/pivotCache/pivotCacheRecords1.xml",
+        "xl/pivotTables/_rels/pivotTable1.xml.rels",
+        "xl/pivotTables/_rels/pivotTable2.xml.rels",
+        "xl/pivotTables/_rels/pivotTable3.xml.rels",
+        "xl/pivotTables/pivotTable1.xml",
+        "xl/pivotTables/pivotTable2.xml",
+        "xl/pivotTables/pivotTable3.xml"
+      ],
+      "strict": "refused"
     }
   ]
 }
