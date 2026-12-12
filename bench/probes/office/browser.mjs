@@ -117,9 +117,13 @@ export async function open({node, spec, price, digest}) {
         book.setActiveSheet(book.getSheetByName('Detail'));
         await frame();
         check(book.getActiveSheet().getSheetName() === 'Detail', 'Cannot switch back to Detail');
+        const heapSampleBytes = performance.memory.usedJSHeapSize;
+        // The editor mounts a clone. Verify its saved state independently of the downloaded snapshot.
+        validate(workbook, spec, price);
+        const mountedTotal = validate({native: book.save()}, spec, price);
         return {...metrics, mountMs: started - before, calculationBarrierMs: calculated - started,
             firstRangeMs: firstPaint - before, openThroughPaintMs: firstPaint - start,
-            heapSampleBytes: performance.memory.usedJSHeapSize, total: validate(workbook, spec, price)};
+            heapSampleBytes, total: mountedTotal};
     } finally {
         FUniver.newAPI = original;
         CanvasRenderingContext2D.prototype.fillText = draw;

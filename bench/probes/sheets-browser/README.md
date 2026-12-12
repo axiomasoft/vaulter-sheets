@@ -68,8 +68,11 @@ A failed run keeps the partial report and diagnostic directory.
   are separate. Response bytes count the decoded body. First-range time
   starts just before mount and ends with the first formatted Detail amount
   on the canvas. Open-through-paint starts at fetch. These measurements
-  overlap calculation. On Linux the renderer peak is the largest renderer
-  RSS high-water mark in the fresh browser, including startup.
+  overlap calculation. After switching back to Detail, the probe samples the
+  heap, then validates every filled cell, formula cache and formatted amount in
+  both the HTTP response and the mounted editor's `FWorkbook.save()` snapshot.
+  On Linux the renderer peak includes startup and verification. It is the
+  largest renderer RSS high-water mark in the fresh browser.
 - Each 100,000-cell case then mounts and disposes 20 times in one page,
   switching to Summary and back each time. It records post-GC heap and live
   weak references. A missing dispose, remaining main canvas, more than one
