@@ -115,8 +115,27 @@ const exchangeJob = ref<ExchangeJob | null>(null)
 const exchangeBusy = ref(false)
 const exchangeError = ref<string>()
 const importSourceNodeId = ref('')
+const tableId = ref('')
+const keyColumn = ref('')
+const missingPolicy = ref<'' | 'keep_missing' | 'drop_missing'>('')
+const csvDelimiter = ref(',')
+const selectedTable = computed(() => head.value?.workbook.tables.find(t => t.table_id === tableId.value))
+const reviewed = ref<{ id: string; source: string; format: 'xlsx' | 'csv' }>()
+watch(tableId, () => { keyColumn.value = '' })
+watch([tableId, keyColumn, importSourceNodeId, csvDelimiter], () => {
+  reviewed.value = undefined
+  missingPolicy.value = ''
+  if (exchangeJob.value?.kind === 'import_preview') exchangeJob.value = null
+}, { flush: 'sync' })
 const exchangeLosses = computed<ExchangeLossEntry[]>(() => exchangeJob.value?.report?.losses ?? [])
 const exchangeReconciliation = computed(() => exchangeJob.value?.report?.reconciliation ?? null)
+const canConfirm = computed(() => {
+  const report = exchangeReconciliation.value
+  return !exchangeBusy.value && !saving.value && !pendingCount.value && !conflict.value
+    && !isReadonly.value && reviewed.value?.id === exchangeJob.value?.exchange_id
+    && !!report && report.disputed?.length === 0 && report.ambiguous_columns?.length === 0
+    && (report.can_apply || (report.requires_missing_policy && !!missingPolicy.value))
+})
 const exportFormats = computed(() => head.value?.exchange?.export ?? (props.node.abilities.download ? (['xlsx', 'csv'] as const) : []))
 const importFormats = computed(() => head.value?.exchange?.import ?? (!isReadonly.value ? (['xlsx', 'csv'] as const) : []))
 const downloadHref = computed(() => {
@@ -397,6 +416,47 @@ async function previewImportWorkbook(params: { format: 'xlsx' | 'csv'; sourceNod
   return runExchangeImport('import_preview', params)
 }
 
+async function reviewTable(format: 'xlsx' | 'csv') {
+  if (!tableId.value || !keyColumn.value || !importSourceNodeId.value.trim()) return
+  const source = importSourceNodeId.value.trim()
+  reviewed.value = undefined
+  missingPolicy.value = ''
+  const job = await previewImportWorkbook({
+    format, sourceNodeId: source,
+    options: {
+      ...(format === 'csv' ? { delimiter: csvDelimiter.value } : {}),
+      reconcile: { table_id: tableId.value, key_column: keyColumn.value, mode: 'preview' },
+    },
+  })
+  if (job?.state === 'succeeded' && job.kind === 'import_preview') {
+    reviewed.value = { id: job.exchange_id, source, format }
+  }
+}
+
+async function confirmTable() {
+  const review = reviewed.value
+  if (!canConfirm.value || !review) return
+  reviewed.value = undefined
+  const result = await importWorkbook({
+    format: review.format, sourceNodeId: review.source,
+    options: {
+      ...(review.format === 'csv' ? { delimiter: csvDelimiter.value } : {}),
+      preview_id: review.id,
+      reconcile: {
+        table_id: tableId.value, key_column: keyColumn.value, mode: 'apply',
+        ...(missingPolicy.value ? { missing_row_policy: missingPolicy.value } : {}),
+      },
+    },
+  })
+  if (['version_conflict', 'generation_changed'].includes(result?.error_code ?? exchangeError.value ?? '')) {
+    if (!pendingCount.value && !saving.value && !conflict.value) {
+      await loadCurrent()
+      await reviewTable(review.format)
+      exchangeError.value = 'The source or workbook changed. Review the new comparison before confirming.'
+    }
+  }
+}
+
 async function onImportFileSelected(event: Event) {
   const input = event.target as HTMLInputElement | null
   const file = input?.files?.[0]
@@ -531,20 +591,40 @@ defineExpose({
               v-model="importSourceNodeId"
               type="text"
               placeholder="Source file node ID"
+              aria-label="Source file node ID"
+              :disabled="exchangeBusy"
               data-exchange-source-node
             />
+            <label v-if="head.workbook.tables.length">
+              Import target
+              <select v-model="tableId" :disabled="exchangeBusy" data-reconcile-table>
+                <option value="">Replace workbook</option>
+                <option v-for="table in head.workbook.tables" :key="table.table_id" :value="table.table_id">{{ table.table_id }}</option>
+              </select>
+            </label>
+            <template v-if="selectedTable">
+              <label>Business key
+                <select v-model="keyColumn" :disabled="exchangeBusy" data-reconcile-key>
+                  <option value="">Choose a column</option>
+                  <option v-for="column in selectedTable.columns" :key="column.column_id" :value="column.column_id">{{ column.column_id }}</option>
+                </select>
+              </label>
+              <label v-if="importFormats.includes('csv')">CSV separator
+                <select v-model="csvDelimiter" :disabled="exchangeBusy"><option value=",">Comma</option><option value=";">Semicolon</option></select>
+              </label>
+            </template>
             <button
               v-for="fmt in importFormats"
               :key="`imp-${fmt}`"
               type="button"
               :data-exchange-import="fmt"
-              :disabled="exchangeBusy || !importSourceNodeId.trim()"
-              @click="importWorkbook({ format: fmt })"
+              :disabled="exchangeBusy || !importSourceNodeId.trim() || (!!tableId && (!selectedTable || !keyColumn))"
+              @click="tableId ? reviewTable(fmt) : importWorkbook({ format: fmt })"
             >
-              Import {{ fmt.toUpperCase() }}
+              {{ tableId ? 'Preview' : 'Import' }} {{ fmt.toUpperCase() }}
             </button>
             <input
-              v-if="uploadImportFile"
+              v-if="uploadImportFile && !tableId"
               type="file"
               accept=".xlsx,.csv"
               data-exchange-file
@@ -566,9 +646,30 @@ defineExpose({
           :job="exchangeJob"
         >
           <div class="vaulter-spreadsheet__reconciliation" data-exchange-reconciliation :data-can-apply="String(exchangeReconciliation.can_apply)">
-            <span>Matched: {{ exchangeReconciliation.matched.length }}</span>
-            <span>Added: {{ exchangeReconciliation.added.length }}</span>
-            <span>Missing: {{ exchangeReconciliation.missing.length }}</span>
+            <p v-if="reviewed">Confirmation replaces the whole workbook. Only the reviewed table keeps its existing row identities.</p>
+            <p role="status">Matched {{ exchangeReconciliation.matched.length }} · Added {{ exchangeReconciliation.added.length }} · Missing {{ exchangeReconciliation.missing.length }}</p>
+            <details v-if="exchangeReconciliation.changed">
+              <summary>Changed {{ exchangeReconciliation.changed.length }}</summary>
+              <p v-for="row in exchangeReconciliation.changed" :key="row.key">{{ row.key }} — {{ row.columns.join(', ') }}</p>
+            </details>
+            <details v-if="exchangeReconciliation.unchanged">
+              <summary>Unchanged {{ exchangeReconciliation.unchanged.length }}</summary>
+              {{ exchangeReconciliation.unchanged.join(', ') }}
+            </details>
+            <p v-if="exchangeReconciliation.added.length">Added {{ exchangeReconciliation.added.map(r => r.key).join(', ') }}</p>
+            <p v-if="exchangeReconciliation.missing.length">Missing {{ exchangeReconciliation.missing.map(r => r.key).join(', ') }}</p>
+            <p v-for="issue in exchangeReconciliation.disputed" :key="issue.source + issue.row">{{ issue.source }} row {{ issue.row }} — {{ issue.reason }} {{ issue.key }}</p>
+            <p v-if="exchangeReconciliation.ambiguous_columns?.length">Check columns {{ exchangeReconciliation.ambiguous_columns.join(', ') }}</p>
+            <template v-if="reviewed && reviewed.id === exchangeJob?.exchange_id">
+              <label v-if="exchangeReconciliation.requires_missing_policy">Missing records
+                <select v-model="missingPolicy" data-reconcile-missing>
+                  <option value="">Choose an action</option>
+                  <option value="keep_missing">Keep after imported records</option>
+                  <option value="drop_missing">Remove from this workbook</option>
+                </select>
+              </label>
+              <button type="button" :disabled="!canConfirm" data-reconcile-confirm @click="confirmTable">Confirm replacement</button>
+            </template>
             <span v-if="exchangeReconciliation.duplicate_keys.length > 0" data-reconciliation-duplicates>
               Duplicates: {{ exchangeReconciliation.duplicate_keys.join(', ') }}
             </span>

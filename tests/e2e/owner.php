@@ -145,6 +145,13 @@ Route::post('/api/test/workbooks', static function (Request $request) use ($real
             'v' => str_repeat('large-cell ', 50_000),
         ];
     }
+    if ($request->boolean('reconcile_fixture')) {
+        $fixture['tables'] = [[
+            'table_id' => 'items', 'sheet_id' => 'detail', 'header_row' => 1,
+            'columns' => [['column_id' => 'item', 'column' => 1], ['column_id' => 'price', 'column' => 3]],
+            'rows' => [['row_id' => 'apples', 'row' => 2], ['row_id' => 'pears', 'row' => 3]],
+        ]];
+    }
     if ($realtime) {
         $fixture['tables'] = [[
             'table_id' => 'items', 'sheet_id' => 'detail', 'header_row' => 1,

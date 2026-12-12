@@ -99,3 +99,34 @@ cells, formulas, dates, styles, rules and loss list above. Save a separate copy 
 in Sheets. Until that run is recorded, keep the desktop result open. If a host needs fidelity
 beyond this matrix, retain the original revision, enable strict XLSX import and decline previews
 with unsupported features. No storage migration is needed.
+
+## Replacing a workbook by business key
+
+The exchange panel can match one existing table. Select the Drive source node,
+table, key column and separator, then preview the replacement. The comparison
+shows new, changed, unchanged, missing and disputed records. Matching trims
+outer whitespace, keeps case and inner spaces, and distinguishes `0012` from
+`12`. Integer keys of up to 15 digits can match their text representation.
+Store long identifiers as text, quoting them in CSV. Empty, duplicate,
+formula, boolean and ambiguous numeric keys require correction. A changed
+record lists differences in value, type and formula. Formatting is outside
+this comparison.
+
+For API users, submit `kind: "import_preview"` with
+`options.reconcile = {table_id: "items", key_column: "id", mode: "preview"}`.
+After success, keep the same Drive file and parsing options. Send a new
+request key, `kind: "import"`, `options.preview_id` set to the preview's
+`exchange_id`, and `options.reconcile.mode = "apply"`. If rows disappeared,
+also set `options.reconcile.missing_row_policy` to `keep_missing` to append
+their mapped cells or `drop_missing` to remove them. A formula in a row to
+be appended blocks the move to avoid changing its references. Review and
+resolve such rows in a separate copy.
+
+Confirmation replaces the workbook. Preserve the previous revision and the
+source file. Only the reviewed table gets an identity mapping. Links to other
+tables can become stale. A replaced source revision, changed destination,
+different comparison options or expired preview requires a fresh comparison
+(409). A missing confirmation, unresolved key or missing decision returns
+422. Update clients that used a one-step reconciled import before enabling
+this workflow. Existing plain imports remain available for replacement
+without identity mapping.

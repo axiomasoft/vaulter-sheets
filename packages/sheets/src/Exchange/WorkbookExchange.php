@@ -141,9 +141,16 @@ final readonly class WorkbookExchange
             }
         }
         $reconcileRaw = property_exists($optionsRaw, 'reconcile') ? $optionsRaw->reconcile : null;
-        if ($kind === 'import' && $reconcileRaw instanceof stdClass && ($reconcileRaw->mode ?? null) === 'preview') {
+        if (property_exists($optionsRaw, 'reconcile')
+            && (!$reconcileRaw instanceof stdClass || $kind === 'export'
+                || ($kind === 'import' && ($reconcileRaw->mode ?? null) !== 'apply'))) {
             throw new WorkbookProblem('invalid_command', 422);
         }
+        if (property_exists($optionsRaw, 'preview_id') && ($kind !== 'import' || !$reconcileRaw instanceof stdClass)) {
+            throw new WorkbookProblem('invalid_command', 422);
+        }
+        $storedOptions = clone $optionsRaw;
+        $storedOptions->_node_id = $node;
 
         if (!in_array($format, $limits->formats, true)) {
             throw new WorkbookProblem('format_disabled', 422, ['format' => $format]);
@@ -182,6 +189,28 @@ final readonly class WorkbookExchange
                 if ($existing instanceof stdClass) {
                     return $this->replay($db, $existing, $fingerprint);
                 }
+                $storedOptions->_file = (object) [
+                    'drive' => $sourceContext->operation->scope->id ?? $context->operation->scope->id,
+                    'node' => self::str($source->node_id),
+                    'revision' => $file->revision->id,
+                    'sha256' => $file->sha256,
+                    'head' => $reconcileRaw instanceof stdClass || !isset($source->revision_id),
+                ];
+                $storedOptions->_destination_sha256 = $wbState->content->contentHash();
+                if ($reconcileRaw instanceof stdClass) {
+                    $storedOptions->_review_basis = ReconciliationPreview::basis($wbState, $storedOptions->_file, $format, $optionsRaw);
+                    if ($kind === 'import') {
+                        $previewId = $optionsRaw->preview_id ?? null;
+                        if (!is_string($previewId) || !$this->isUuid($previewId)) {
+                            throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_required']);
+                        }
+                        $preview = $this->records($db)->where($actor->columns() + [
+                            'document_id' => $wbState->documentId, 'id' => $previewId,
+                            'kind' => 'import_preview', 'state' => 'succeeded',
+                        ])->where('keep_until', '>', WorkbookClock::nowExpr($db))->first();
+                        $storedOptions->_review_digest = ReconciliationPreview::confirm($preview, $storedOptions->_review_basis, $optionsRaw);
+                    }
+                }
                 $bytes = stream_get_contents($file->stream, $maxBytes + 1);
                 if ($bytes === false) {
                     throw new WorkbookProblem('runtime_failed', 503);
@@ -219,8 +248,6 @@ final readonly class WorkbookExchange
             }
         }
 
-        $storedOptions = clone $optionsRaw;
-        $storedOptions->_node_id = $node;
         if ($kind === 'export') {
             $storedOptions->_source_sha256 = $prepared->sha256;
         }
@@ -445,7 +472,7 @@ final readonly class WorkbookExchange
                 if (!$wbState->editable || $wbState->collabProtocol !== null) {
                     throw new WorkbookProblem('unsupported_content', 422);
                 }
-                $this->executeImport($context, $node, $claimed, $userOptions, $token);
+                $this->executeImport($context, $node, $claimed, $userOptions, $rawOptions, $token);
             } else {
                 $abilities = $this->driveHandle($context, $context->operation->scope->id)->nodes()->abilities($node)->flags;
                 if (($abilities[Ability::Download->value] ?? false) !== true) {
@@ -586,6 +613,24 @@ final readonly class WorkbookExchange
         }
     }
 
+    private function assertImportFileCurrent(DriveContext $context, stdClass $source): void
+    {
+        try {
+            $file = $this->driveHandle($context, self::str($source->drive))->files()->read(
+                self::str($source->node), $source->head ? null : self::str($source->revision),
+            );
+        } catch (NodeNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        try {
+            if ($source->revision !== $file->revision->id || !hash_equals($file->sha256, self::str($source->sha256))) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+            }
+        } finally {
+            fclose($file->stream);
+        }
+    }
+
     private function exportSourceIdentity(stdClass $source): stdClass
     {
         $revRaw = $source->revision_id ?? null;
@@ -670,6 +715,7 @@ final readonly class WorkbookExchange
         string $node,
         stdClass $job,
         stdClass $userOptions,
+        stdClass $storedOptions,
         string $token,
     ): void {
         $jobId = self::str($job->id ?? null);
@@ -682,11 +728,17 @@ final readonly class WorkbookExchange
         }
 
         $runtimeOptions = clone $userOptions;
+        unset($runtimeOptions->preview_id);
         if (property_exists($userOptions, 'reconcile')) {
             if (!$userOptions->reconcile instanceof stdClass) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
             $currentState = $this->loadWorkbook($context, $node);
+            if (!($storedOptions->_file ?? null) instanceof stdClass
+                || ($storedOptions->_review_basis ?? null) !== ReconciliationPreview::basis($currentState, $storedOptions->_file, $format, $userOptions)
+                || ($job->kind === 'import' && !is_string($storedOptions->_review_digest ?? null))) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'preview_stale']);
+            }
             $runtimeOptions->existing_workbook = $this->codec->snapshot($currentState->content);
             $runtimeReconcile = clone $userOptions->reconcile;
             if ($job->kind === 'import_preview') {
@@ -706,6 +758,19 @@ final readonly class WorkbookExchange
             'options' => $runtimeOptions,
         ]);
 
+        if (isset($userOptions->reconcile)) {
+            $review = $response->report ?? null;
+            if (!$review instanceof stdClass || ($review->source_sha256 ?? null) !== $storedOptions->_file->sha256) {
+                throw new WorkbookProblem('version_conflict', 409);
+            }
+            $digest = ReconciliationPreview::digest($review);
+            if ($job->kind === 'import' && (($review->reconciliation->can_apply ?? null) !== true
+                || ($review->reconciliation->mode ?? null) !== 'apply' || ($review->editable_published ?? null) !== true
+                || $storedOptions->_review_digest !== $digest)) {
+                throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_changed']);
+            }
+            $this->assertImportFileCurrent($context, $storedOptions->_file);
+        }
         $workbookJson = ExchangeWire::decodeOutput($response);
         $decodedObj = StrictJson::decode($workbookJson);
         if (!$decodedObj instanceof stdClass) {
@@ -763,6 +828,7 @@ final readonly class WorkbookExchange
             $job,
             $jobId,
             $token,
+            $storedOptions,
             $content,
             $prepared,
             $response,
@@ -791,7 +857,8 @@ final readonly class WorkbookExchange
                 throw new WorkbookProblem('generation_changed', 409);
             }
             $expectedPosition = self::intVal($job->source_position ?? null);
-            if ($lockedState->position !== $expectedPosition) {
+            if ($lockedState->position !== $expectedPosition
+                || (isset($storedOptions->_destination_sha256) && $lockedState->content->contentHash() !== $storedOptions->_destination_sha256)) {
                 throw new WorkbookProblem('version_conflict', 409);
             }
 

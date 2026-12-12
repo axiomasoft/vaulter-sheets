@@ -123,7 +123,9 @@ it('supports import_preview without mutating the workbook, preserves row_ids on 
         ->and($previewStatus->json('data.state'))->toBe('succeeded')
         ->and($previewStatus->json('data.result_receipt_id'))->toBeNull()
         ->and($previewStatus->json('data.report.editable_published'))->toBeFalse()
-        ->and($previewStatus->json('data.report.reconciliation.can_apply'))->toBeTrue()
+        ->and($previewStatus->json('data.report.reconciliation.can_apply'))->toBeFalse()
+        ->and($previewStatus->json('data.report.reconciliation.requires_missing_policy'))->toBeTrue()
+        ->and($previewStatus->json('data.report.reconciliation.changed'))->toHaveCount(2)
         ->and($previewStatus->json('data.report.reconciliation.matched'))->toEqual([
             ['key' => 'REQ-B', 'row_id' => 'r_req_b', 'old_row' => 3, 'new_row' => 2],
             ['key' => 'REQ-A', 'row_id' => 'r_req_a', 'old_row' => 2, 'new_row' => 3],
@@ -138,13 +140,19 @@ it('supports import_preview without mutating the workbook, preserves row_ids on 
         ->and($headAfterPreview->json('data.marker.sha256'))->toBe($shaBefore);
 
     // 2. import with mode=apply commits and preserves semantic row_ids across swapped rows.
-    $applyReg = $this->postJson($url.'/exchanges', [
+    $apply = [
         'request_key' => 'reconcile-apply-1',
         'kind' => 'import',
         'format' => 'csv',
         'source' => ['node_id' => $fileGood->id],
-        'options' => ['reconcile' => ['table_id' => 'items', 'key_column' => 'req_id', 'mode' => 'apply']],
-    ])->assertStatus(202);
+        'options' => ['preview_id' => $previewJobId, 'reconcile' => ['table_id' => 'items', 'key_column' => 'req_id', 'mode' => 'apply']],
+    ];
+    $this->postJson($url.'/exchanges', $apply)->assertStatus(422)->assertJsonPath('code', 'reconciliation_blocked');
+    $apply['options']['reconcile']['missing_row_policy'] = 'drop_missing';
+    $other = $this->driveHandle->files()->upload(UploadSource::fromString($csvGood, 'other.csv'));
+    $this->postJson($url.'/exchanges', ['source' => ['node_id' => $other->id]] + $apply)
+        ->assertStatus(409)->assertJsonPath('code', 'version_conflict');
+    $applyReg = $this->postJson($url.'/exchanges', $apply)->assertStatus(202);
     $applyJobId = (string) $applyReg->json('data.exchange_id');
 
     $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
@@ -168,26 +176,43 @@ it('supports import_preview without mutating the workbook, preserves row_ids on 
     $shaAfterApply = $headAfterApply->json('data.marker.sha256');
     expect($posAfterApply)->toBeGreaterThan($posBefore);
 
+    $this->postJson($url.'/exchanges', ['request_key' => 'old-destination'] + $apply)
+        ->assertStatus(409)->assertJsonPath('code', 'version_conflict');
+    $new = $this->postJson($url.'/exchanges', [
+        'request_key' => 'fresh-preview', 'kind' => 'import_preview',
+        'options' => ['reconcile' => ['table_id' => 'items', 'key_column' => 'req_id', 'mode' => 'preview']],
+    ] + $apply)->assertStatus(202)->json('data.exchange_id');
+    $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    expect($this->getJson($url.'/exchanges/'.$new)->assertOk()->json('data.report.reconciliation.unchanged'))->toHaveCount(3);
+    $this->driveHandle->files()->addRevision($fileGood, UploadSource::fromString($csvGood."REQ-X,444\n", 'reconcile-good.csv'));
+    $apply['options']['preview_id'] = $new;
+    $this->postJson($url.'/exchanges', ['request_key' => 'old-file'] + $apply)
+        ->assertStatus(409)->assertJsonPath('code', 'version_conflict');
+
     // 3. Duplicate or missing keys fail closed with error_code=reconciliation_blocked and 0 mutations.
     $csvBad = "req_id,amount\nREQ-A,10\nREQ-A,20\n,30\n";
     $fileBad = $this->driveHandle->files()->upload(UploadSource::fromString($csvBad, 'reconcile-bad.csv'));
     $blockedReg = $this->postJson($url.'/exchanges', [
         'request_key' => 'reconcile-blocked-1',
-        'kind' => 'import',
+        'kind' => 'import_preview',
         'format' => 'csv',
         'source' => ['node_id' => $fileBad->id],
-        'options' => ['reconcile' => ['table_id' => 'items', 'key_column' => 'req_id', 'mode' => 'apply']],
+        'options' => ['reconcile' => ['table_id' => 'items', 'key_column' => 'req_id', 'mode' => 'preview']],
     ])->assertStatus(202);
     $blockedJobId = (string) $blockedReg->json('data.exchange_id');
 
     $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
 
     $blockedStatus = $this->getJson($url.'/exchanges/'.$blockedJobId)->assertOk();
-    expect($blockedStatus->json('data.state'))->toBe('failed')
-        ->and($blockedStatus->json('data.error_code'))->toBe('reconciliation_blocked')
+    expect($blockedStatus->json('data.state'))->toBe('succeeded')
+        ->and($blockedStatus->json('data.report.reconciliation.disputed'))->toHaveCount(3)
         ->and($blockedStatus->json('data.report.reconciliation.can_apply'))->toBeFalse()
         ->and($blockedStatus->json('data.report.reconciliation.duplicate_keys'))->toBe(['REQ-A'])
         ->and($blockedStatus->json('data.report.reconciliation.missing_keys'))->toBe([4]);
+
+    $apply['options']['preview_id'] = $blockedJobId;
+    $this->postJson($url.'/exchanges', ['request_key' => 'bad-keys', 'source' => ['node_id' => $fileBad->id]] + $apply)
+        ->assertStatus(422)->assertJsonPath('code', 'reconciliation_blocked');
 
     $headAfterBlocked = $this->getJson($url)->assertOk();
     expect($headAfterBlocked->json('data.marker.position'))->toBe($posAfterApply)

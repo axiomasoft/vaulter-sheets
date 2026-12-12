@@ -136,6 +136,11 @@ export interface ReconciliationReport {
   matched: Array<{ key: string; row_id: string; old_row: number; new_row: number }>
   added: Array<{ key: string; row_id: string; new_row: number }>
   missing: Array<{ key: string; row_id: string; old_row: number }>
+  changed?: Array<{ key: string; columns: string[] }>
+  unchanged?: string[]
+  disputed?: Array<{ source: 'existing' | 'import'; row: number; reason: string; key?: string }>
+  ambiguous_columns?: string[]
+  requires_missing_policy?: boolean
   duplicate_keys: string[]
   missing_keys: number[]
   can_apply: boolean

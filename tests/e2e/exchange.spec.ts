@@ -137,3 +137,32 @@ test('imports XLSX, edits in browser UI, exports XLSX and CSV with security head
     await expect(freshPage.locator('canvas[id^=univer-sheet-main-canvas_]').first()).toBeVisible();
     await freshPage.close();
 });
+
+test('reviews a replacement by key and requires a decision for missing rows', async ({page, request}) => {
+    const {id} = await (await request.post('/api/test/workbooks', {data: {reconcile_fixture: true}})).json();
+    const url = `/api/vaulter-sheets/v1/workbooks/${id}`;
+    const content = Buffer.from('item,price\nГруши,7\n0012,12\n12,13\n');
+    const file = await request.post('/api/test/exchange-files', {
+        data: {name: 'keys.csv', content_b64: content.toString('base64')},
+    });
+    await page.goto(`/?node=${id}&exchange=1`);
+    await page.locator('[data-exchange-source-node]').fill(String((await file.json()).id));
+    await page.locator('[data-reconcile-table]').selectOption('items');
+    await page.locator('[data-reconcile-key]').selectOption('item');
+    async function runJob(control: string) {
+        const queued = page.waitForResponse(r => r.url().endsWith('/exchanges') && r.request().method() === 'POST');
+        await page.locator(control).click();
+        const job = (await (await queued).json()).data;
+        expect((await waitForExchange(request, `${url}/exchanges/${job.exchange_id}`)).state).toBe('succeeded');
+    }
+    await runJob('[data-exchange-import="csv"]');
+    const summary = page.locator('[data-exchange-reconciliation]');
+    await expect(summary).toContainText('Matched 1 · Added 2 · Missing 1');
+    await expect(summary).toContainText('Changed 1');
+    await expect(summary).toContainText('Яблоки');
+    await expect(page.locator('[data-reconcile-confirm]')).toBeDisabled();
+    await page.locator('[data-reconcile-missing]').selectOption('keep_missing');
+    await runJob('[data-reconcile-confirm]');
+    const resolved = await request.get(`${url}/references?table_id=items&rows=pears,apples&columns=price`);
+    expect((await resolved.json()).data.cells.map((c: {value: number}) => c.value)).toEqual([7, 10]);
+});

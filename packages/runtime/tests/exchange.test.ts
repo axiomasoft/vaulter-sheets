@@ -941,7 +941,10 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         existing_workbook: existing as unknown as JsonObject,
     });
     assert.equal(preview.report.editable_published, false);
-    assert.equal(preview.report.reconciliation?.can_apply, true);
+    assert.equal(preview.report.reconciliation?.can_apply, false);
+    assert.equal(preview.report.reconciliation?.requires_missing_policy, true);
+    assert.deepEqual(preview.report.reconciliation?.changed, [{key: 'REQ-B', columns: ['title', 'amount']}]);
+    assert.deepEqual(preview.report.reconciliation?.unchanged, ['REQ-A']);
     assert.deepEqual(preview.report.reconciliation?.matched, [
         {key: 'REQ-B', row_id: 'row_b', old_row: 3, new_row: 2},
         {key: 'REQ-A', row_id: 'row_a', old_row: 2, new_row: 3},
@@ -957,7 +960,7 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         '<row r="3"><c r="A3" t="inlineStr"><is><t>REQ-A</t></is></c><c r="B3" t="inlineStr"><is><t>Alpha XLSX</t></is></c><c r="C3"><v>100</v></c></row>' +
         '</sheetData></worksheet>');
     const appliedXlsx = await importXlsx(reimportXlsx, {
-        reconcile: {table_id: 'items', key_column: 'REQ_ID', mode: 'apply'},
+        reconcile: {table_id: 'items', key_column: 'REQ_ID', mode: 'apply', missing_row_policy: 'drop_missing'},
         existing_workbook: existing as unknown as JsonObject,
     });
     assert.equal(appliedXlsx.report.editable_published, true);
@@ -1042,4 +1045,27 @@ test('accepts empty header/footer markup in strict XLSX and reports actual print
     assert.deepEqual((await load('<headerFooter/>')).report.losses, []);
     assert.deepEqual((await load('<headerFooter>\n<oddHeader/></headerFooter>')).report.losses, []);
     await assert.rejects(() => load('<headerFooter><oddFooter>Page &amp;P</oddFooter></headerFooter>'), {code: 'unsupported_content'});
+});
+
+test('key identity trims edges only, keeps text codes and never duplicates IDs on replay', async () => {
+    const {workbook} = await importCsv(Buffer.from('id,label\n0012,A\n12,B\na,C\n"123456789012345678901",D\nOLD,E\n'), {});
+    workbook.tables = [{
+        table_id: 'items', sheet_id: (workbook.native.sheetOrder as string[])[0], header_row: 1,
+        columns: [{column_id: 'id', column: 1}, {column_id: 'label', column: 2}],
+        rows: ['zeros', 'number', 'lower', 'long', 'old'].map((row_id, i) => ({row_id, row: i + 2})),
+    }];
+    const file = Buffer.from('id,label\n12,B\n 0012 ,A\nA,X\n"123456789012345678901",D\na,C\n');
+    const reconcile = {table_id: 'items', key_column: 'id', mode: 'apply', missing_row_policy: 'keep_missing'};
+    const first = await importCsv(file, {reconcile, existing_workbook: workbook as unknown as JsonObject});
+    assert.deepEqual(first.report.reconciliation?.matched.map(r => r.row_id), ['number', 'zeros', 'long', 'lower']);
+    assert.deepEqual(first.report.reconciliation?.added.map(r => r.key), ['A']);
+    assert.equal(first.workbook.tables[0].rows.at(-1)?.row_id, 'old');
+    const replay = await importCsv(file, {reconcile, existing_workbook: first.workbook as unknown as JsonObject});
+    assert.deepEqual(replay.workbook.tables, first.workbook.tables);
+    assert.deepEqual(replay.report.reconciliation?.added, []);
+    const bad = await importCsv(Buffer.from('id,label\n0012,A\n 0012 ,B\n ,C\n1234567890123456,D\n'), {
+        reconcile: {...reconcile, mode: 'preview'}, existing_workbook: workbook as unknown as JsonObject,
+    });
+    assert.equal(bad.report.reconciliation?.can_apply, false);
+    assert.deepEqual(bad.report.reconciliation?.disputed.map(r => r.row).sort(), [2, 3, 4, 5]);
 });

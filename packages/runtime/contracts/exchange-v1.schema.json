@@ -144,6 +144,28 @@
             }
           }
         },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["key", "columns"],
+            "properties": {"key": {"type": "string"}, "columns": {"type": "array", "items": {"type": "string"}}}
+          }
+        },
+        "unchanged": {"type": "array", "items": {"type": "string"}},
+        "disputed": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["source", "row", "reason"],
+            "properties": {
+              "source": {"enum": ["existing", "import"]},
+              "row": {"type": "integer", "minimum": 1},
+              "reason": {"type": "string"},
+              "key": {"type": "string"}
+            }
+          }
+        },
+        "ambiguous_columns": {"type": "array", "items": {"type": "string"}},
+        "requires_missing_policy": {"type": "boolean"},
         "added": {
           "type": "array",
           "items": {

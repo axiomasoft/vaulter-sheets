@@ -38,6 +38,11 @@ export interface ReconciliationReport {
     key_column: string;
     mode: 'preview' | 'apply';
     matched: ReconciliationMatchedRow[];
+    changed: {key: string; columns: string[]}[];
+    unchanged: string[];
+    disputed: {source: 'existing' | 'import'; row: number; reason: string; key?: string}[];
+    ambiguous_columns: string[];
+    requires_missing_policy: boolean;
     added: ReconciliationAddedRow[];
     missing: ReconciliationMissingRow[];
     duplicate_keys: string[];

@@ -295,7 +295,17 @@ paths:
                   description: For imports pin node_id and revision_id to review and publish the same file.
                 options:
                   type: object
-                  description: For XLSX import and import_preview, strict_profile accepts a boolean. True fails the job on reported losses. Preview never publishes. Use another request_key to confirm with import.
+                  description: XLSX strict_profile refuses known losses. Preview never publishes. Reconciliation apply requires a fresh request_key, preview_id and an explicit missing_row_policy if any keys disappeared.
+                  properties:
+                    preview_id: {type: string, format: uuid, description: Successful reconciliation preview for this actor, file, comparison options and destination version}
+                    reconcile:
+                      type: object
+                      required: [table_id, key_column]
+                      properties:
+                        table_id: {type: string}
+                        key_column: {type: string}
+                        mode: {enum: [preview, apply]}
+                        missing_row_policy: {enum: [keep_missing, drop_missing]}
       responses:
         '200': {description: Replayed terminal exchange job (including import_preview reconciliation report)}
         '202': {description: Exchange job accepted or running}
