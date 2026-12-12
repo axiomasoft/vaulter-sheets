@@ -255,7 +255,7 @@ it('refuses incomplete or conflicting recovery keys before invoking the host', f
     $host = Mockery::mock(WorkbookRecoveryContext::class);
     $host->shouldNotReceive('run');
     $row = ['tenant_id' => '0', 'project_scope' => 'drive:1', 'subject_type' => 'user', 'subject_id' => 42];
-    $unexpected = static fn () => throw new LogicException('Unexpected operation');
+    $unexpected = static fn (): never => throw new LogicException('Unexpected operation');
     foreach (array_keys($row) as $key) {
         WorkbookRecoveryScope::run((object) ([$key => ''] + $row), 'node', $host, $unexpected);
     }
