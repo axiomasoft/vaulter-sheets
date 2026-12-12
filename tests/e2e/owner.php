@@ -50,6 +50,10 @@ $configure = static function (Laravel $app) use ($realtime, $suiteDatabaseEnv): 
         $app['config']->set('vaulter-sheets.exchange.formats', $formats);
     }
     if ($realtime) {
+        if ($bench = getenv('SHEETS_BENCH_DIR')) {
+            $app['config']->set('vaulter-media.disk', 'local');
+            $app['config']->set('filesystems.disks.local.root', $bench.'/media');
+        }
         $app['config']->set('vaulter.modules.collaboration', true);
         $app['config']->set('vaulter.modules.sheets-realtime', true);
         $app['config']->set('vaulter-collaboration.hub.issuer', 'http://localhost');
@@ -125,6 +129,9 @@ $fixtureActor = (new TestUser)->forceFill(['id' => $actorId]);
 $app['config']->set('auth.guards.sanctum', ['driver' => 'session', 'provider' => 'users']);
 Auth::setUser($fixtureActor);
 Auth::guard('sanctum')->setUser($fixtureActor);
+if ($realtime && getenv('SHEETS_BENCH_DIR')) {
+    require dirname(__DIR__, 2).'/bench/probes/office/owner.php';
+}
 Route::get('/api/test/ready', static fn () => response()->json(['ready' => true]));
 Route::post('/api/test/workbooks', static function (Request $request) use ($realtime) {
     $handle = DriveTestHelpers::drive();
@@ -167,6 +174,9 @@ Route::post('/api/test/workbooks', static function (Request $request) use ($real
             'columns' => [['column_id' => 'price', 'column' => 3], ['column_id' => 'sum', 'column' => 4]],
             'rows' => [['row_id' => 'apples', 'row' => 2], ['row_id' => 'pears', 'row' => 3]],
         ]];
+    }
+    if ($realtime && getenv('SHEETS_BENCH_DIR') && $request->has('bench_cells')) {
+        $fixture = officeBenchmarkBook($fixture, $request);
     }
     $actor = DriveTestHelpers::actor($handle, 1);
     $name = 'Browser workbook '.Str::uuid();

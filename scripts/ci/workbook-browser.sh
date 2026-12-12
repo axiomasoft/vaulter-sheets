@@ -2,6 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+if [[ "${1:-}" == --benchmark ]]; then
+    [[ $# == 2 && -n "$2" && ! -e "$2" ]] || {
+        printf 'Usage: %s --benchmark NEW_REPORT.json\n' "$0" >&2
+        exit 2
+    }
+    export SHEETS_BENCH_REPORT="$2"
+    exec bash scripts/ci/realtime.sh
+fi
+
 runtime_supervisor=
 owner_pid=
 vite_pid=
