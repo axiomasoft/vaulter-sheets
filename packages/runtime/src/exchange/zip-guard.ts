@@ -1,5 +1,6 @@
 import {SaxesParser} from 'saxes';
 import yauzl from 'yauzl';
+import {MAX_CELLS, MAX_SHEETS} from './shape.ts';
 import {ExchangeError} from './types.ts';
 
 export const ZIP_MAX_ENTRIES = 2_000;
@@ -116,12 +117,21 @@ export function assertSafeXmlBytes(bytes: Buffer, entryName: string): string {
     return text;
 }
 
-function inspectXml(xmlText: string, entryName: string, relationships: boolean): void {
+function inspectXml(xmlText: string, entryName: string, relationships: boolean, counts: {sheets: number; cells: number}): void {
+    const lower = entryName.toLowerCase();
+    const workbook = lower === 'xl/workbook.xml';
+    const worksheet = lower.startsWith('xl/worksheets/') && lower.endsWith('.xml');
     const parser = new SaxesParser({xmlns: true, position: false});
     parser.on('doctype', () => {
         fail(`XML DOCTYPE is forbidden: ${entryName}`, 'xxe_doctype', {entry: entryName});
     });
     parser.on('opentag', tag => {
+        if (workbook && tag.local === 'sheet' && ++counts.sheets > MAX_SHEETS) {
+            throw new ExchangeError('limit_exceeded', 'Workbook sheet limit exceeded', {reason: 'sheet_count'});
+        }
+        if (worksheet && tag.local === 'c' && ++counts.cells > MAX_CELLS) {
+            throw new ExchangeError('limit_exceeded', 'Workbook cell limit exceeded', {reason: 'cell_count'});
+        }
         if (tag.uri === XINCLUDE_NS || Object.values(tag.ns).includes(XINCLUDE_NS)) {
             fail(`XML XInclude is forbidden: ${entryName}`, 'xxe_xinclude', {entry: entryName});
         }
@@ -281,6 +291,7 @@ export async function inspectAndReadXlsxZip(buffer: Buffer): Promise<VerifiedZip
 
         assertNonOverlappingSpans(spans);
 
+        const counts = {sheets: 0, cells: 0};
         const files = new Map<string, Buffer>();
         const xmlTexts = new Map<string, string>();
         let actualTotal = 0;
@@ -297,7 +308,7 @@ export async function inspectAndReadXlsxZip(buffer: Buffer): Promise<VerifiedZip
             const relationships = lower.endsWith('.rels');
             if (relationships || lower.endsWith('.xml')) {
                 const xmlText = assertSafeXmlBytes(bytes, name);
-                inspectXml(xmlText, name, relationships);
+                inspectXml(xmlText, name, relationships, counts);
                 xmlTexts.set(name, xmlText);
             }
         }

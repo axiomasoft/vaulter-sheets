@@ -130,3 +130,33 @@ different comparison options or expired preview requires a fresh comparison
 422. Update clients that used a one-step reconciled import before enabling
 this workflow. Existing plain imports remain available for replacement
 without identity mapping.
+
+## Processing limits and access to results
+
+PHP and Node use the configured import, export, snapshot and message byte limits.
+Keep the same profile on both hosts. Both archive readers count up to 100 sheets
+and 250,000 physical worksheet cells per XLSX during the XML scan, including
+styled blanks. They also check the workbook shape across all sheets at the
+runtime boundary. CSV has one parser in Node. It counts up to 100,000 rows,
+1,000 columns and 250,000 fields, including empty and trailing fields.
+CSV export applies the limits to its full rectangular output.
+
+CLI and HTTP use an isolated conversion worker with a 20 second deadline and
+640 MiB V8 old space. HTTP allows two active conversions and eight waiting.
+Set a separate process or container memory budget for native buffers, the
+parent process and PHP. Allow room in the PHP transport timeout (25 seconds
+by default) for serialization. A transport outage may retry until expiry.
+
+A disabled format returns `format_disabled` (`exchange_disabled` for the whole
+HTTP endpoint). A size or shape refusal returns `limit_exceeded`. A partial
+conversion lists lost features in `report.losses`. Use strict import to reject
+loss before publication. Keep the Drive original for all three outcomes.
+
+The conversion uses the registered snapshot. New edits within the same
+generation leave a retained export readable. A named revision must still exist.
+Publication, replay, status and download check the actor's current access.
+An import also needs continued access to the original Drive revision. A job
+without a verifiable source must be registered again with a fresh request key.
+Drain pre-upgrade jobs before rollout. Schedule `vaulter-sheets:recover` to
+remove expired jobs and release source and output pins in batches of 100.
+Expired jobs become unreadable immediately, including before cleanup.

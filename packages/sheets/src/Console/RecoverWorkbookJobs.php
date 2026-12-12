@@ -56,7 +56,10 @@ final class RecoverWorkbookJobs extends Command
             }
 
             $expiredExchangeRows = $db->table($exchangeTable)
-                ->whereIn('state', ['succeeded', 'failed'])
+                ->where(static function (Builder $q) use ($now): void {
+                    $q->whereIn('state', ['succeeded', 'failed', 'queued'])
+                        ->orWhereNull('lease_until')->orWhere('lease_until', '<=', $now);
+                })
                 ->where('keep_until', '<=', $now)
                 ->orderBy('keep_until')
                 ->limit(100)
@@ -139,6 +142,7 @@ final class RecoverWorkbookJobs extends Command
                     ->orderBy('created_at')->limit(100)->pluck('id');
 
                 $exchangeIds = $db->table($exchangeTable)
+                    ->where('keep_until', '>', $now)
                     ->where(static function (Builder $q) use ($now): void {
                         $q->where('state', 'queued')
                             ->orWhere(static function (Builder $running) use ($now): void {

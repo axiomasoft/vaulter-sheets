@@ -172,6 +172,7 @@ final readonly class LaravelWorkbookProvisioner implements WorkbookProvisioner
         if (!$decodedObj instanceof stdClass) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
+        ExchangeShape::assertWorkbook($decodedObj);
         $content = $this->decodeObject($decodedObj);
         $report = ($response->report ?? null) instanceof stdClass ? $response->report : null;
 

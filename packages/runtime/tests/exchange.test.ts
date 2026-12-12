@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {test} from 'node:test';
@@ -1043,6 +1045,7 @@ test('counts the final CSV row ending in a delimiter against the row quota', asy
 test('accepts empty header/footer markup in strict XLSX and reports actual print content', async () => {
     const load = (markup: string) => importXlsx(makeMinimalXlsx({}, `<worksheet><sheetData/>${markup}</worksheet>`), {strict_profile: true});
     assert.deepEqual((await load('<headerFooter/>')).report.losses, []);
+    assert.deepEqual((await load('<headerFooter xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:p="urn:print"/>')).report.losses, []);
     assert.deepEqual((await load('<headerFooter>\n<oddHeader/></headerFooter>')).report.losses, []);
     await assert.rejects(() => load('<headerFooter><oddFooter>Page &amp;P</oddFooter></headerFooter>'), {code: 'unsupported_content'});
 });
@@ -1068,4 +1071,40 @@ test('key identity trims edges only, keeps text codes and never duplicates IDs o
     });
     assert.equal(bad.report.reconciliation?.can_apply, false);
     assert.deepEqual(bad.report.reconciliation?.disputed.map(r => r.row).sort(), [2, 3, 4, 5, 6, 7]);
+});
+
+test('sheet and cell limits include empty elements and accumulate across worksheets', async () => {
+    const archive = (sheets: number, extra: number): Buffer => Buffer.from(zipSync({
+        'xl/workbook.xml': enc.encode('<workbook>' + '<sheet/>'.repeat(sheets) + '</workbook>'),
+        'xl/worksheets/sheet1.xml': enc.encode('<worksheet>' + '<c/>'.repeat(249_999) + '</worksheet>'),
+        'xl/worksheets/sheet2.xml': enc.encode('<worksheet>' + '<c/>'.repeat(extra) + '</worksheet>'),
+    }, {level: 0}));
+    await inspectAndReadXlsxZip(archive(100, 1));
+    await assert.rejects(() => inspectAndReadXlsxZip(archive(101, 1)), {code: 'limit_exceeded'});
+    await assert.rejects(() => inspectAndReadXlsxZip(archive(100, 2)), {code: 'limit_exceeded'});
+});
+
+test('CLI and HTTP count empty CSV fields against the same physical cell budget', async () => {
+    const handler = createExchangeHttpHandler(['csv']);
+    try {
+        for (const over of [false, true]) {
+            const bytes = Buffer.from((','.repeat(999) + '\n').repeat(250) + (over ? 'x' : ''));
+            const request = {
+                version: 1, request_id: 'field-limit', operation: 'import', format: 'csv', profile_id: WIRE_PROFILE.id,
+                input_b64: bytes.toString('base64'), input_sha256: sha256Hex(bytes), options: {},
+            };
+            const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../src/exchange/cli.ts', import.meta.url))], {
+                input: JSON.stringify(request) + '\n', encoding: 'utf8',
+                env: {...process.env, SHEETS_EXCHANGE_FORMATS: 'csv'},
+            });
+            assert.equal(cli.status, 0, cli.stderr);
+            const http = await invokeHandler(handler, request);
+            for (const result of [JSON.parse(cli.stdout), http.json]) {
+                assert.equal(result.ok, !over);
+                if (over) assert.equal(result.error.code, 'limit_exceeded');
+            }
+        }
+    } finally {
+        handler.close();
+    }
 });

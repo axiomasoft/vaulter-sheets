@@ -10,6 +10,7 @@ import {
 } from '../limits.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {canonicalize, parseStrict, type Json, type JsonObject, type WorkbookV2} from '../protocol.ts';
+import {assertExchangeShape} from './shape.ts';
 import {exportCsv, importCsv} from './csv.ts';
 import {
     ExchangeError,
@@ -143,7 +144,9 @@ function validateWorkbookForExport(input: Buffer): WorkbookV2 {
     if (canonicalize(book.profile) !== canonicalize(WIRE_PROFILE)) {
         throw new ExchangeError('profile_mismatch', `runtime serves ${WIRE_PROFILE.id}`);
     }
-    return book as unknown as WorkbookV2;
+    const workbook = book as unknown as WorkbookV2;
+    assertExchangeShape(workbook);
+    return workbook;
 }
 
 export async function runExchange(
@@ -174,6 +177,7 @@ export async function runExchange(
         const imported = request.format === 'csv'
             ? await importCsv(inputBytes, request.options)
             : await importXlsx(inputBytes, request.options);
+        assertExchangeShape(imported.workbook);
         const canonical = Buffer.from(canonicalize(imported.workbook), 'utf8');
         if (canonical.length > limits.snapshotBytes) {
             throw new ExchangeError('limit_exceeded', `imported workbook exceeds ${limits.snapshotBytes} bytes`);

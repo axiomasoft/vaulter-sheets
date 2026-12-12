@@ -6,6 +6,7 @@ import {columnLetters} from '../coordinates.ts';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type TableBinding, type WorkbookV2} from '../protocol.ts';
+import {MAX_CELLS as MAX_XLSX_CELLS, MAX_SHEETS as MAX_XLSX_SHEETS} from './shape.ts';
 import {reconcileImportedWorkbook} from './reconcile.ts';
 import {
     ExchangeError,
@@ -18,8 +19,6 @@ import {
 } from './types.ts';
 import {inspectAndReadXlsxZip} from './zip-guard.ts';
 
-const MAX_XLSX_SHEETS = 100;
-const MAX_XLSX_CELLS = 250_000;
 const EXCEL_1904_OFFSET_DAYS = 1462;
 const SERIAL_60_LEAP_BUG = 60;
 
@@ -1295,7 +1294,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                 if (rId) tablePartRIds.push(rId);
             } else if (name === 'headerFooter') {
                 inHeaderFooter = true;
-                hasHeaderFooter = Object.keys(tag.attributes).length > 0;
+                hasHeaderFooter = Object.keys(tag.attributes).some(key => key !== 'xmlns' && !key.startsWith('xmlns:'));
             } else if (name === 'drawing' || name === 'legacyDrawing' || name === 'oleObjects' || name === 'controls' || name === 'sparklineGroups') {
                 losses.push({
                     scope: 'object',

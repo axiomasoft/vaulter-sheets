@@ -4,7 +4,7 @@ import {assertInstalledProfile} from '../profile.ts';
 import {
     encodeExchangeStreamFrame,
     EXCHANGE_STREAM_MAGIC,
-    processExchangeFrame,
+    ExchangePool,
 } from './worker.ts';
 
 function compactExchangeError(requestId: string | null, message: string, vx01: boolean, maxBytes: number): Buffer {
@@ -48,7 +48,9 @@ async function main(): Promise<void> {
     }
     const input = Buffer.concat(chunks);
     const isVx01 = input.length >= 4 && input.subarray(0, 4).equals(EXCHANGE_STREAM_MAGIC);
-    const response = await processExchangeFrame(input, limits.formats, limits);
+    // Match HTTP's isolated 640 MiB old-space worker and 20 second deadline.
+    const pool = new ExchangePool();
+    const response = await pool.run(input, limits.formats, limits).finally(() => pool.close());
     if (isVx01) {
         let payload = Buffer.alloc(0);
         let outMeta = response;
