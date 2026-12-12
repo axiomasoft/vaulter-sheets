@@ -59,6 +59,30 @@ it('adds selected budget rows and persists the applied bindings in the owner rec
         ->toBe([450, 600, 390, 550, 77, 88]);
 });
 
+it('preserves boolean destination preconditions when filling over native 0 and 1 values', function (): void {
+    $owner = app(WorkbookOperations::class);
+    $catalog = $owner->catalog($this->context, $this->node);
+    $result = $owner->commit($this->context, $this->node, new WorkbookCommand(
+        'boolean-destinations', 'rebase_cells', $catalog['marker']->generation, $catalog['etag'],
+        [
+            (object) ['kind' => 'set_boolean', 'sheet_id' => 'budget', 'row' => 2, 'column' => 5, 'expected' => null, 'value' => false],
+            (object) ['kind' => 'set_boolean', 'sheet_id' => 'budget', 'row' => 3, 'column' => 5, 'expected' => null, 'value' => true],
+        ],
+    ));
+    expect($result['state'])->toBe('committed');
+
+    $prepared = $owner->prepareFormula($this->context, $this->node, 'monthly', 'expenses', 'rent', 'utilities', 'fixed_members');
+    $command = $prepared['command'];
+    expect(array_slice($command->expected_destination, 0, 2))->toEqual([(object) ['boolean' => false], (object) ['boolean' => true]]);
+    $command->row_ids = array_slice($command->row_ids, 0, 2);
+    $command->expected_destination = array_slice($command->expected_destination, 0, 2);
+    $receipt = $owner->commit($this->context, $this->node, new WorkbookCommand(
+        'fill-over-boolean', 'revalidate_by_id', $prepared['marker']->generation, null, [$command],
+    ));
+    expect($receipt['state'])->toBe('committed')
+        ->and(array_column($receipt['checks']->cells, 'value'))->toBe([350, 310]);
+});
+
 it('rejects a permuted runtime receipt atomically and can retry the same ID', function (): void {
     $runtime = app(WorkbookRuntime::class);
     $state = (object) ['permute' => true];
