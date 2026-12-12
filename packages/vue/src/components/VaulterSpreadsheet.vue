@@ -148,6 +148,7 @@ function previousView(): {sheetId: string; address: string; focused: boolean} | 
   } catch {
     // Storage may be disabled in an embedded viewer.
   }
+  return undefined
 }
 
 function rememberView(focused: boolean) {
