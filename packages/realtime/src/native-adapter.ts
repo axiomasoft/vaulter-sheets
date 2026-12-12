@@ -22,7 +22,7 @@ interface WorkbookView {
     /** Replace the working model in place so the active editor and selection can be updated. */
     replace(workbook: WorkbookV2, flags: IExecutionOptions): void | Promise<void>;
     onUnsupportedMutation?: (id: string) => void;
-    onDraftConflict?: () => void;
+    onDraftConflict?: (text?: string) => void;
     onRenderError?: (cause: unknown) => void;
 }
 
@@ -341,17 +341,22 @@ export function connectNativeWorkbook(
             if (disposed) return;
             const changed = last && (last.seq !== state.seq || last.generation !== state.generation);
             // A full state has no ordered command history relative to this editor's last render.
-            const effects = !changed ? [] : last?.generation === state.generation && delta
-                ? delta.updates.flatMap(update => update.commands.filter(isAxisChange)) : null;
+            const ordered = last?.generation === state.generation && delta && delta.from_seq === last.seq
+                ? delta.updates.flatMap(update => update.commands) : null;
+            const effects = !changed ? [] : ordered && !ordered.some(c =>
+                c.kind === 'sort_table' || c.kind === 'delete_sheet' || c.kind === 'add_sheet')
+                ? ordered.filter(isAxisChange) : null;
             const editor = view.editor;
             const location = editor?.isVisible?.().visible === false ? null : editor?.getEditLocation();
             const activeLocation = location?.unitId === view.unitId ? location : undefined;
-            const draft = activeLocation && effects && !previewedStructure
+            const text = activeLocation?.documentLayoutObject?.documentModel?.getBody()?.dataStream?.replace(/\r\n$/, '');
+            const formulaMoved = effects?.length && text?.startsWith('=');
+            const draft = activeLocation && effects && !previewedStructure && !formulaMoved
                 ? shiftDraftCell(activeLocation.sheetId, activeLocation.row, activeLocation.column, effects) : null;
             if (activeLocation && !draft) {
                 const cancelled = await view.commands.executeCommand(SetCellEditVisibleOperation.id,
                     {...cancelEdit, unitId: view.unitId}, {fromCollab: true, onlyLocal: true});
-                view.onDraftConflict?.();
+                view.onDraftConflict?.(text);
                 if (cancelled !== true) throw new Error('Could not discard the conflicting workbook draft');
             }
             const canApplyPointwise = Boolean(last && changed && effects?.every(change => change.kind === 'insert_row_before') && !previewedStructure);

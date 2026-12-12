@@ -16,12 +16,24 @@ The Vue package renders and edits the workbook in the browser.
 ## 1. Install the packages
 
 ```bash
-composer require axiomasoft/vaulter-sheets
+composer require "axiomasoft/vaulter-sheets:^1.0"
 npm install @vaulter/sheets-vue          # browser editor
 npm install @vaulter/sheets-runtime      # only when the runtime runs as a CLI next to PHP
 ```
 
-The packages are distributed through the private channel listed in `release/packages.json`.
+Configure the private channel listed in `release/packages.json` before installing.
+Sheets requires `^1.0` of each of `axiomasoft/vaulter-core`, `axiomasoft/vaulter-drive`,
+`axiomasoft/vaulter-documents` and `axiomasoft/vaulter-media`. Install those four together
+at one version. A different Sheets patch is supported. For example, Sheets 1.0.0 can use
+the four base packages at 1.0.1. Composer rejects base 2.x and a mixed set such as
+Drive 1.0.1 with Core 1.0.0 before any migration. When upgrading an earlier ZIP that
+pinned all four packages to its own version, update Sheets with the base packages in one
+Composer operation. Keep the last working lock and archives for rollback.
+
+With the package installed, set `vaulter.modules.sheets` to `false` before boot to disable
+the type. A spreadsheet create then returns HTTP 422 with `unknown_document_type`.
+Saving rich text still works. Leave the override unset to register `vaulter/spreadsheet`
+automatically. A snapshot workbook needs neither Collaboration nor Sheets Realtime.
 
 The service provider and the `sheets` module register themselves (`Activation::Auto`); they
 require the `documents` and `media` modules. Run the migrations as usual:

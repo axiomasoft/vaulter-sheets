@@ -141,6 +141,7 @@ final class ZipArchiveGuard
             $entries[$i] = [$rawName, $size, $isRels, $isXml];
         }
 
+        $sheets = $cells = 0;
         $actualTotal = 0;
         foreach ($entries as $i => [$rawName, $size, $isRels, $isXml]) {
             $remaining = self::MAX_TOTAL_BYTES - $actualTotal;
@@ -148,7 +149,7 @@ final class ZipArchiveGuard
             $actualTotal += strlen($content);
 
             if ($isXml || $isRels) {
-                $this->inspectXml($content, $rawName, $isRels);
+                $this->inspectXml($content, $rawName, $isRels, $sheets, $cells);
             }
         }
     }
@@ -222,8 +223,11 @@ final class ZipArchiveGuard
         return $buf;
     }
 
-    private function inspectXml(string $xml, string $entry, bool $relationships): void
+    private function inspectXml(string $xml, string $entry, bool $relationships, int &$sheets, int &$cells): void
     {
+        $lower = strtolower($entry);
+        $workbook = $lower === 'xl/workbook.xml';
+        $worksheet = str_starts_with($lower, 'xl/worksheets/') && str_ends_with($lower, '.xml');
         if (str_contains($xml, "\0") || !mb_check_encoding($xml, 'UTF-8')) {
             throw new WorkbookProblem('unsafe_archive', 422, ['reason' => 'invalid_xml_encoding', 'entry' => $entry]);
         }
@@ -242,6 +246,12 @@ final class ZipArchiveGuard
                 }
                 if ($reader->nodeType !== XMLReader::ELEMENT) {
                     continue;
+                }
+                if ($workbook && $reader->localName === 'sheet' && ++$sheets > ExchangeShape::MAX_SHEETS) {
+                    throw new WorkbookProblem('limit_exceeded', 413, ['reason' => 'sheet_count']);
+                }
+                if ($worksheet && $reader->localName === 'c' && ++$cells > ExchangeShape::MAX_CELLS) {
+                    throw new WorkbookProblem('limit_exceeded', 413, ['reason' => 'cell_count']);
                 }
                 if ($reader->namespaceURI === self::XINCLUDE_NS) {
                     throw new WorkbookProblem('unsafe_archive', 422, ['reason' => 'xxe_or_xinclude', 'entry' => $entry]);

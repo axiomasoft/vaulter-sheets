@@ -199,16 +199,16 @@ export function useWorkbook(node: string, client: WorkbooksClient) {
     }
   }
 
-  function submit(commands: Command[], locallyApplied = false): Promise<Receipt | undefined> {
+  function submit(commands: Command[], locallyApplied = false, requireExactBase = false): Promise<Receipt | undefined> {
     if (saving.value && !conflict.value && locallyApplied) {
-      tailQueue = tailQueue.then(() => submit(commands, locallyApplied))
+      tailQueue = tailQueue.then(() => submit(commands, locallyApplied, requireExactBase))
       return tailQueue
     }
     const base = head.value
     if (!base || pending.value || commands.length === 0 || commands.some(command => !base.commands.includes(command.kind))) {
       return Promise.resolve(undefined)
     }
-    const policy: WorkbookIntent['policy'] = commands.some(command => STRUCTURAL_KINDS.has(command.kind))
+    const policy: WorkbookIntent['policy'] = requireExactBase || commands.some(command => STRUCTURAL_KINDS.has(command.kind))
       ? 'exact_base'
       : commands.every(command => command.kind === 'fill_formula')
         ? 'revalidate_by_id'

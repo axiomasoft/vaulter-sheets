@@ -86,6 +86,22 @@ function cellTextValue(cell: unknown): string {
     return '';
 }
 
+// Business keys deliberately keep case, inner whitespace and leading zeros.
+// A number already rounded by an application cannot recover the original identifier.
+function businessKey(cell: unknown): string | null {
+    if (!isPlainObject(cell)) return '';
+    if (cell.f || cell.t === 3) return null;
+    if (typeof cell.v === 'string') return cell.v.trim();
+    if (typeof cell.v === 'number' && Number.isSafeInteger(cell.v) && Math.abs(cell.v) < 1e15) return String(cell.v);
+    return cell.v == null ? '' : null;
+}
+
+function sameInput(left: unknown, right: unknown): boolean {
+    const a: JsonObject = isPlainObject(left) ? left : {};
+    const b: JsonObject = isPlainObject(right) ? right : {};
+    return a.t === b.t && a.f === b.f && a.v === b.v;
+}
+
 function sheetCellData(workbook: WorkbookV2, sheetId: string): Record<string, Record<string, unknown>> {
     const sheets = isPlainObject(workbook.native.sheets) ? (workbook.native.sheets as Record<string, unknown>) : {};
     const sheet = sheets[sheetId];
@@ -119,7 +135,11 @@ function ensureColumnId(base: string, taken: Set<string>): string {
     return candidate;
 }
 
-export function reconcileImportedWorkbook(imported: ImportResult, options: JsonObject): ImportResult {
+export function reconcileImportedWorkbook(
+    imported: ImportResult,
+    options: JsonObject,
+    csvRows?: {raw: string; quoted: boolean}[][],
+): ImportResult {
     const reconcile = parseReconcileOptions(options.reconcile);
     const rawExisting = options.existing_workbook;
     if (!isPlainObject(rawExisting) || rawExisting.format_version !== 2 || !isPlainObject(rawExisting.native) || !Array.isArray(rawExisting.tables)) {
@@ -188,7 +208,7 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         existingKeyCol = existingTable.columns.find(c => {
             const hText = cellTextValue(existingHeaderCells[String(c.column - 1)]);
             return c.column_id.toLowerCase() === reconcile.key_column.toLowerCase()
-                || (hText !== '' && (hText === reconcile.key_column || normalizeHeader(hText) === keyNorm));
+                || (hText !== '' && (hText === reconcile.key_column || (keyNorm !== '' && normalizeHeader(hText) === keyNorm)));
         });
     }
     if (!existingKeyCol) {
@@ -201,13 +221,20 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     // Index existing business keys -> {row_id, row}.
     const existingByKey = new Map<string, {row_id: string; row: number}>();
     const existingDuplicateKeys = new Set<string>();
+    const disputed: ReconciliationReport['disputed'] = [];
     const takenRowIds = new Set<string>(existingTable.rows.map(r => r.row_id));
     for (const rowEntry of existingTable.rows) {
         const rowCells = existingCells[String(rowEntry.row - 1)] ?? {};
-        const keyVal = cellTextValue(rowCells[String(existingKeyCol.column - 1)]);
-        if (keyVal === '') continue;
-        if (existingByKey.has(keyVal)) {
+        const keyVal = businessKey(rowCells[String(existingKeyCol.column - 1)]);
+        if (!keyVal) {
+            disputed.push({source: 'existing', row: rowEntry.row, reason: keyVal === null ? 'ambiguous_key' : 'missing_key'});
+            continue;
+        }
+        const previous = existingByKey.get(keyVal);
+        if (previous) {
+            if (!existingDuplicateKeys.has(keyVal)) disputed.push({source: 'existing', row: previous.row, reason: 'duplicate_key', key: keyVal});
             existingDuplicateKeys.add(keyVal);
+            disputed.push({source: 'existing', row: rowEntry.row, reason: 'duplicate_key', key: keyVal});
         } else {
             existingByKey.set(keyVal, {row_id: rowEntry.row_id, row: rowEntry.row});
         }
@@ -220,13 +247,15 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     const headerByExact = new Map<string, number>();
     const headerByNorm = new Map<string, number>();
     const colHeaderText = new Map<number, string>();
+    const ambiguousColumns = new Set<string>();
     for (const col of headerCols) {
         const text = cellTextValue(importedHeaderMap[String(col - 1)]);
         if (text === '') continue;
         colHeaderText.set(col, text);
-        if (!headerByExact.has(text)) headerByExact.set(text, col);
         const norm = normalizeHeader(text);
-        if (norm !== '' && !headerByNorm.has(norm)) headerByNorm.set(norm, col);
+        if (headerByExact.has(text) || (norm !== '' && headerByNorm.has(norm))) ambiguousColumns.add(text);
+        headerByExact.set(text, col);
+        if (norm !== '') headerByNorm.set(norm, col);
     }
 
     // Map existing columns -> imported column index (1-based).
@@ -272,6 +301,13 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         mappedExistingCols.set(existingKeyCol.column_id, importedKeyCol);
     }
 
+    const usedDestinations = new Set<number>();
+    for (const column of existingTable.columns) {
+        const destination = mappedExistingCols.get(column.column_id);
+        if (destination === undefined || usedDestinations.has(destination)) ambiguousColumns.add(column.column_id);
+        else usedDestinations.add(destination);
+    }
+
     // Scan imported data rows strictly after header_row.
     const rowNumbers = Object.keys(targetCells)
         .map(k => Number(k) + 1)
@@ -279,9 +315,18 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
             if (!Number.isSafeInteger(rowNo) || rowNo <= headerRow) return false;
             const cells = targetCells[String(rowNo - 1)];
             if (!isPlainObject(cells)) return false;
-            return Object.values(cells).some(cell => cellTextValue(cell) !== '');
+            return Object.values(cells).some(cell => isPlainObject(cell) && (cell.v != null || cell.f));
         })
         .sort((a, b) => a - b);
+
+    function incomingKey(rowNo: number): string | null {
+        const cell = targetCells[String(rowNo - 1)]?.[String(importedKeyCol! - 1)];
+        const source = csvRows?.[rowNo - 1]?.[importedKeyCol! - 1];
+        // Inspect the CSV token before relying on its (possibly rounded) Number.
+        if (source && !source.quoted && isPlainObject(cell) && typeof cell.v === 'number'
+            && !/^-?(?:0|[1-9]\d{0,14})$/.test(source.raw)) return null;
+        return businessKey(cell);
+    }
 
     const matched: ReconciliationMatchedRow[] = [];
     const added: ReconciliationAddedRow[] = [];
@@ -289,25 +334,44 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     const duplicateKeys = new Set<string>(existingDuplicateKeys);
     const missingKeys: number[] = [];
     const seenImportKeys = new Set<string>();
+    const changed: ReconciliationReport['changed'] = [];
+    const unchanged: string[] = [];
     const matchedKeys = new Set<string>();
     const reconciledRows: TableRowBinding[] = [];
 
     for (const rowNo of rowNumbers) {
-        const rowCells = targetCells[String(rowNo - 1)] ?? {};
-        const keyVal = cellTextValue(rowCells[String(importedKeyCol - 1)]);
-        if (keyVal === '') {
-            missingKeys.push(rowNo);
+        const keyVal = incomingKey(rowNo);
+        if (!keyVal) {
+            if (keyVal === '') missingKeys.push(rowNo);
+            disputed.push({source: 'import', row: rowNo, reason: keyVal === null ? 'ambiguous_key' : 'missing_key'});
             continue;
         }
-        if (seenImportKeys.has(keyVal)) {
-            duplicateKeys.add(keyVal);
-            continue;
-        }
+        if (seenImportKeys.has(keyVal)) duplicateKeys.add(keyVal);
         seenImportKeys.add(keyVal);
+    }
 
+    const extraCols = headerCols.filter(col => !usedDestinations.has(col));
+    for (const rowNo of rowNumbers) {
+        const rowCells = targetCells[String(rowNo - 1)] ?? {};
+        const keyVal = incomingKey(rowNo);
+        if (!keyVal) continue;
+        if (duplicateKeys.has(keyVal)) {
+            disputed.push({source: 'import', row: rowNo, reason: 'duplicate_key', key: keyVal});
+            continue;
+        }
         const existing = existingByKey.get(keyVal);
         if (existing) {
             matchedKeys.add(keyVal);
+            const before = existingCells[String(existing.row - 1)] ?? {};
+            const columns = existingTable.columns.filter(col => {
+                const dest = mappedExistingCols.get(col.column_id);
+                return dest === undefined || !sameInput(before[String(col.column - 1)], rowCells[String(dest - 1)]);
+            }).map(col => col.column_id);
+            for (const col of extraCols) {
+                if (rowCells[String(col - 1)] !== undefined) columns.push(colHeaderText.get(col) ?? String(col));
+            }
+            if (columns.length) changed.push({key: keyVal, columns});
+            else unchanged.push(keyVal);
             matched.push({key: keyVal, row_id: existing.row_id, old_row: existing.row, new_row: rowNo});
             reconciledRows.push({row_id: existing.row_id, row: rowNo});
         } else {
@@ -317,11 +381,11 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         }
     }
 
-    let nextAppendRow = (rowNumbers.length > 0 ? rowNumbers[rowNumbers.length - 1] : headerRow) + 1;
+    let nextAppendRow = Object.keys(targetCells).reduce((max, row) => Math.max(max, Number(row) + 1), headerRow) + 1;
     for (const rowEntry of existingTable.rows) {
         const rowCells = existingCells[String(rowEntry.row - 1)] ?? {};
-        const keyVal = cellTextValue(rowCells[String(existingKeyCol.column - 1)]);
-        if (keyVal === '' || matchedKeys.has(keyVal)) continue;
+        const keyVal = businessKey(rowCells[String(existingKeyCol.column - 1)]);
+        if (!keyVal || matchedKeys.has(keyVal) || duplicateKeys.has(keyVal)) continue;
         missing.push({key: keyVal, row_id: rowEntry.row_id, old_row: rowEntry.row});
         if (reconcile.missing_row_policy === 'keep_missing') {
             const newRowNo = nextAppendRow++;
@@ -333,7 +397,22 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
                 const destCol = mappedExistingCols.get(exCol.column_id);
                 const origCell = rowCells[String(exCol.column - 1)];
                 if (destCol !== undefined && origCell !== undefined) {
-                    copiedRow[String(destCol - 1)] = structuredClone(origCell);
+                    if (isPlainObject(origCell) && origCell.f) {
+                        disputed.push({source: 'existing', row: rowEntry.row, reason: 'cannot_move_formula', key: keyVal});
+                        break;
+                    }
+                    const copied = structuredClone(origCell);
+                    if (isPlainObject(copied) && typeof copied.s === 'string' && isPlainObject(existingWorkbook.native.styles)) {
+                        const style = existingWorkbook.native.styles[copied.s];
+                        if (isPlainObject(style)) {
+                            const styles: JsonObject[string] = importedWorkbook.native.styles ??= {};
+                            if (isPlainObject(styles)) {
+                                copied.s = `st_${sha256Canonical(style).slice(0, 12)}`;
+                                styles[String(copied.s)] = structuredClone(style);
+                            }
+                        }
+                    }
+                    copiedRow[String(destCol - 1)] = copied;
                 }
             }
             if (Object.keys(copiedRow).length > 0) {
@@ -344,7 +423,8 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     }
 
     const sortedDuplicates = [...duplicateKeys].sort();
-    const canApply = sortedDuplicates.length === 0 && missingKeys.length === 0;
+    const requiresMissingPolicy = missing.length > 0 && reconcile.missing_row_policy === undefined;
+    const canApply = disputed.length === 0 && ambiguousColumns.size === 0 && !requiresMissingPolicy;
 
     // Build reconciled column bindings.
     const reconciledColumns: TableColumnBinding[] = [];
@@ -375,12 +455,10 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         rows: reconciledRows,
     };
 
-    const preservedOtherTables = existingWorkbook.tables
-        .filter(t => t.table_id !== existingTable.table_id && Boolean(importedSheets[t.sheet_id]))
-        .map(t => structuredClone(t));
+    // Only the reviewed table has a proven identity mapping. A coincident A1
+    // address in the replacement file cannot preserve other semantic links.
     const mergedTables = [
         ...importedWorkbook.tables.filter(t => t.table_id !== existingTable.table_id),
-        ...preservedOtherTables.filter(t => !importedWorkbook.tables.some(it => it.table_id === t.table_id)),
         updatedTable,
     ].sort((a, b) => a.table_id.localeCompare(b.table_id));
     importedWorkbook.tables = mergedTables;
@@ -391,6 +469,11 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         key_column: reconcile.key_column,
         mode: reconcile.mode,
         matched,
+        changed,
+        unchanged,
+        disputed,
+        ambiguous_columns: [...ambiguousColumns].sort(),
+        requires_missing_policy: requiresMissingPolicy,
         added,
         missing,
         duplicate_keys: sortedDuplicates,
@@ -407,7 +490,7 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     };
 
     if (reconcile.mode === 'apply' && !canApply) {
-        throw new ExchangeError('reconciliation_blocked', 'Import reconciliation blocked by duplicate or missing keys', {
+        throw new ExchangeError('reconciliation_blocked', 'Review ambiguous keys, column mapping and missing-row policy before importing', {
             reason: 'reconciliation_blocked',
             report: report as unknown as JsonObject,
         });

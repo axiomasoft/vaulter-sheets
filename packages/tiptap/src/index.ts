@@ -8,6 +8,7 @@ export {
   exportWorkbookReferences,
   isSemanticTarget,
   parseWorkbookReference,
+  resolveWorkbookNavigation,
   settleRange,
 } from './contract'
 export type {

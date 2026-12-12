@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {Readable} from 'node:stream';
 import {test} from 'node:test';
 import {deflateRawSync} from 'node:zlib';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import {unzipSync, zipSync} from 'fflate';
+import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {runOperation} from '../src/operation.ts';
 import {WIRE_PROFILE} from '../src/profile.ts';
 import {canonicalize, sha256Canonical, type JsonObject, type WorkbookV2} from '../src/protocol.ts';
@@ -275,13 +278,14 @@ test('round-trips XLSX list formulas separately from inline options', async () =
         '<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>' +
         '</sheetData><dataValidations count="3">' +
         '<dataValidation type="list" sqref="B1"><formula1>A1:A3</formula1></dataValidation>' +
-        '<dataValidation type="list" sqref="B2"><formula1>"open,closed"</formula1></dataValidation>' +
+        '<dataValidation type="list" showDropDown="true" sqref="B2"><formula1>"open,closed"</formula1></dataValidation>' +
         '<dataValidation type="list" sqref="B3"><formula1>Sheet1!$A$1:$A$3</formula1></dataValidation>' +
         '</dataValidations></worksheet>');
     const {workbook} = await importXlsx(input, {});
     const readFormulas = (value: WorkbookV2): string[] => {
         const validation = (value.native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DATA_VALIDATION_PLUGIN');
-        const rules = JSON.parse(String(validation?.data)).sheet_1 as {formula1: string}[];
+        const rules = JSON.parse(String(validation?.data)).sheet_1 as {formula1: string; showDropDown: boolean}[];
+        assert.deepEqual(rules.map(rule => rule.showDropDown), [true, false, true]);
         return rules.map(rule => rule.formula1);
     };
     assert.deepEqual(readFormulas(workbook), ['=A1:A3', '["open","closed"]', '=Sheet1!$A$1:$A$3']);
@@ -439,7 +443,7 @@ test('round-trips XLSX features, handles 1900/1904 dates, reports losses/unknown
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Revenue</t></si></sst>';
 
-    // 1904 epoch: serial 44197 == 2025-01-01? Wait: 44197 + 1462 = 45659 (2025-01-01 in 1900 epoch). Also test serial 60 on 1900 book separately.
+    // 1904 epoch: serial 44197 + 1462 = 45659 (2025-01-02 in the 1900 epoch). Also test serial 60 on 1900 book separately.
     const workbookXml1904 =
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
@@ -709,7 +713,7 @@ test('exchange worker and HTTP handler enforce format gates and SHA-256 verifica
     }
 });
 
-test('round-trips theme1.xml colors, rich-text runs, filterColumns, extended CF, Print_Area, sheetProtection, and tables', async () => {
+test('imports theme colours, rich text, filters, extended CF, Print_Area, protection and tables and reports flattened text', async () => {
     const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
     const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
     const themeXml =
@@ -767,14 +771,23 @@ test('round-trips theme1.xml colors, rich-text runs, filterColumns, extended CF,
     assert.equal(report.losses.length, 0);
     assert.equal(workbook.tables.length, 1);
     assert.equal(workbook.tables[0].columns[0].column_id, 'Item');
+    assert.ok(report.diagnostics.some(d => d.code === 'rich_text_export_loss' && d.target === 'Sheet1!A1'));
     const styles = workbook.native.styles as Record<string, JsonObject>;
     const cellA1 = ((workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>)['0']['0'];
     assert.equal((styles[String(cellA1.s)].cl as JsonObject).rgb, '#ff3366');
     assert.equal((((cellA1.p as JsonObject).body as JsonObject).textRuns as JsonObject[]).length, 2);
 
     const exported = await exportXlsx(workbook, {});
-    assert.equal(exported.report.losses.length, 0);
+    assert.deepEqual(exported.report.losses, [{
+        scope: 'cell', target: 'Sheet1!A1', property: 'rich_text', status: 'lost', reason: 'rich_text_flattened',
+    }]);
     const reimported = await importXlsx(exported.bytes, {strict_profile: true});
+    const sheet = (reimported.workbook.native.sheets as Record<string, JsonObject>).sheet_1;
+    const runsCell = (sheet.cellData as Record<string, Record<string, JsonObject>>)['0']['0'];
+    assert.equal(runsCell.v, 'BoldItalic');
+    assert.equal(runsCell.p, undefined);
+    assert.equal(reimported.report.sheets[0].conditional_formatting, 5);
+    assert.equal(reimported.report.defined_names.preserved, 1);
     assert.equal(reimported.workbook.tables.length, 1);
 });
 
@@ -931,7 +944,10 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         existing_workbook: existing as unknown as JsonObject,
     });
     assert.equal(preview.report.editable_published, false);
-    assert.equal(preview.report.reconciliation?.can_apply, true);
+    assert.equal(preview.report.reconciliation?.can_apply, false);
+    assert.equal(preview.report.reconciliation?.requires_missing_policy, true);
+    assert.deepEqual(preview.report.reconciliation?.changed, [{key: 'REQ-B', columns: ['title', 'amount']}]);
+    assert.deepEqual(preview.report.reconciliation?.unchanged, ['REQ-A']);
     assert.deepEqual(preview.report.reconciliation?.matched, [
         {key: 'REQ-B', row_id: 'row_b', old_row: 3, new_row: 2},
         {key: 'REQ-A', row_id: 'row_a', old_row: 2, new_row: 3},
@@ -947,7 +963,7 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         '<row r="3"><c r="A3" t="inlineStr"><is><t>REQ-A</t></is></c><c r="B3" t="inlineStr"><is><t>Alpha XLSX</t></is></c><c r="C3"><v>100</v></c></row>' +
         '</sheetData></worksheet>');
     const appliedXlsx = await importXlsx(reimportXlsx, {
-        reconcile: {table_id: 'items', key_column: 'REQ_ID', mode: 'apply'},
+        reconcile: {table_id: 'items', key_column: 'REQ_ID', mode: 'apply', missing_row_policy: 'drop_missing'},
         existing_workbook: existing as unknown as JsonObject,
     });
     assert.equal(appliedXlsx.report.editable_published, true);
@@ -983,5 +999,144 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         const rep = (blockedRes.error.detail as {report?: {editable_published?: boolean; reconciliation?: {can_apply?: boolean}}})?.report;
         assert.equal(rep?.editable_published, false);
         assert.equal(rep?.reconciliation?.can_apply, false);
+    }
+});
+
+test('exports IFS with its OOXML prefix without rewriting text literals or other function names', async () => {
+    const input = makeMinimalXlsx({}, '<worksheet><sheetData><row r="1">' +
+        '<c r="A1"><f>_xlfn.IFS(1=1,"IFS(""ok"")")</f><v>999</v></c>' +
+        '<c r="B1"><f>COUNTIFS(A1,"IFS(""ok"")")</f><v>0</v></c>' +
+        '</row></sheetData></worksheet>');
+    const {workbook} = await importXlsx(input, {});
+    const {bytes} = await exportXlsx(workbook, {});
+    const xml = Buffer.from(unzipSync(bytes)['xl/worksheets/sheet1.xml']).toString();
+    assert.match(xml, /<f>_xlfn\.IFS\(1=1,&quot;IFS\(&quot;&quot;ok&quot;&quot;\)&quot;\)<\/f>/);
+    assert.match(xml, /<f>COUNTIFS\(/);
+    assert.doesNotMatch(xml, /&quot;_xlfn\./);
+});
+
+test('reports unsupported display and what-if tables before publication and rejects invalid profile flags', async () => {
+    const input = makeMinimalXlsx({}, '<worksheet><sheetViews><sheetView showZeros="false"/></sheetViews>' +
+        '<sheetData><row r="1"><c r="A1"><f t="dataTable" ref="A1:A2" r1="B1"/><v>123</v></c></row></sheetData></worksheet>');
+    await assert.rejects(() => importXlsx(input, {strict_profile: 'true'}), {code: 'invalid_message'});
+    await assert.rejects(() => importXlsx(input, {strict_profile: true}), {code: 'unsupported_content'});
+    const {report} = await importXlsx(input, {strict_profile: false});
+    assert.deepEqual(report.losses.map(l => [l.target, l.reason]), [
+        ['Sheet1', 'unsupported_hide_zeros'],
+        ['Sheet1!A1:A2', 'unsupported_data_table_formula'],
+    ]);
+});
+
+test('refuses truncated quoted CSV, invalid UTF-8 and a final empty column over the quota', async () => {
+    for (const [bytes, reason] of [
+        [Buffer.from('x,"unterminated\nfield'), 'malformed_csv_quote'],
+        [Buffer.from([0xff, 0x61]), 'invalid_utf8'],
+    ] as const) {
+        await assert.rejects(() => importCsv(bytes, {}), {code: 'unsupported_content', detail: {reason}});
+    }
+    await assert.rejects(() => importCsv(Buffer.from(','.repeat(1000)), {}), {code: 'limit_exceeded'});
+});
+
+test('counts the final CSV row ending in a delimiter against the row quota', async () => {
+    const input = Buffer.from('\n'.repeat(100_000) + 'last,');
+    await assert.rejects(() => importCsv(input, {}), {code: 'limit_exceeded'});
+    assert.equal((await importCsv(Buffer.from('last,'), {})).report.sheets[0].columns, 2);
+});
+
+test('accepts empty header/footer markup in strict XLSX and reports actual print content', async () => {
+    const load = (markup: string) => importXlsx(makeMinimalXlsx({}, `<worksheet><sheetData/>${markup}</worksheet>`), {strict_profile: true});
+    assert.deepEqual((await load('<headerFooter/>')).report.losses, []);
+    assert.deepEqual((await load('<headerFooter xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:p="urn:print"/>')).report.losses, []);
+    assert.deepEqual((await load('<headerFooter>\n<oddHeader/></headerFooter>')).report.losses, []);
+    await assert.rejects(() => load('<headerFooter><oddFooter>Page &amp;P</oddFooter></headerFooter>'), {code: 'unsupported_content'});
+});
+
+test('key identity trims edges only, keeps text codes and never duplicates IDs on replay', async () => {
+    const {workbook} = await importCsv(Buffer.from('id,label\n0012,A\n12,B\na,C\n"123456789012345678901",D\nOLD,E\n'), {});
+    workbook.tables = [{
+        table_id: 'items', sheet_id: (workbook.native.sheetOrder as string[])[0], header_row: 1,
+        columns: [{column_id: 'id', column: 1}, {column_id: 'label', column: 2}],
+        rows: ['zeros', 'number', 'lower', 'long', 'old'].map((row_id, i) => ({row_id, row: i + 2})),
+    }];
+    const file = Buffer.from('id,label\n12,B\n 0012 ,A\nA,X\n"123456789012345678901",D\na,C\n');
+    const reconcile = {table_id: 'items', key_column: 'id', mode: 'apply', missing_row_policy: 'keep_missing'};
+    const first = await importCsv(file, {reconcile, existing_workbook: workbook as unknown as JsonObject});
+    assert.deepEqual(first.report.reconciliation?.matched.map(r => r.row_id), ['number', 'zeros', 'long', 'lower']);
+    assert.deepEqual(first.report.reconciliation?.added.map(r => r.key), ['A']);
+    assert.equal(first.workbook.tables[0].rows.at(-1)?.row_id, 'old');
+    const replay = await importCsv(file, {reconcile, existing_workbook: first.workbook as unknown as JsonObject});
+    assert.deepEqual(replay.workbook.tables, first.workbook.tables);
+    assert.deepEqual(replay.report.reconciliation?.added, []);
+    const bad = await importCsv(Buffer.from('id,label\n0012,A\n 0012 ,B\n ,C\n1234567890123456,D\n1.00000000000000001,E\n1e-500,F\n'), {
+        reconcile: {...reconcile, mode: 'preview'}, existing_workbook: workbook as unknown as JsonObject,
+    });
+    assert.equal(bad.report.reconciliation?.can_apply, false);
+    assert.deepEqual(bad.report.reconciliation?.disputed.map(r => r.row).sort(), [2, 3, 4, 5, 6, 7]);
+});
+
+test('sheet and cell limits include empty elements and accumulate across worksheets', async () => {
+    const archive = (sheets: number, extra: number): Buffer => Buffer.from(zipSync({
+        'xl/workbook.xml': enc.encode('<workbook>' + '<sheet/>'.repeat(sheets) + '</workbook>'),
+        'xl/worksheets/sheet1.xml': enc.encode('<worksheet>' + '<c/>'.repeat(249_999) + '</worksheet>'),
+        'xl/worksheets/sheet2.xml': enc.encode('<worksheet>' + '<c/>'.repeat(extra) + '</worksheet>'),
+    }, {level: 0}));
+    await inspectAndReadXlsxZip(archive(100, 1));
+    await assert.rejects(() => inspectAndReadXlsxZip(archive(101, 1)), {code: 'limit_exceeded'});
+    await assert.rejects(() => inspectAndReadXlsxZip(archive(100, 2)), {code: 'limit_exceeded'});
+});
+
+test('CLI and HTTP count empty CSV fields against the same physical cell budget', async () => {
+    const handler = createExchangeHttpHandler(['csv']);
+    try {
+        for (const over of [false, true]) {
+            const bytes = Buffer.from((','.repeat(999) + '\n').repeat(250) + (over ? 'x' : ''));
+            const request = {
+                version: 1, request_id: 'field-limit', operation: 'import', format: 'csv', profile_id: WIRE_PROFILE.id,
+                input_b64: bytes.toString('base64'), input_sha256: sha256Hex(bytes), options: {},
+            };
+            const cli = spawnSync(process.execPath, [fileURLToPath(new URL('../src/exchange/cli.ts', import.meta.url))], {
+                input: JSON.stringify(request) + '\n', encoding: 'utf8',
+                env: {...process.env, SHEETS_EXCHANGE_FORMATS: 'csv'},
+            });
+            assert.equal(cli.status, 0, cli.stderr);
+            const http = await invokeHandler(handler, request);
+            for (const result of [JSON.parse(cli.stdout), http.json]) {
+                assert.equal(result.ok, !over);
+                if (over) assert.equal(result.error.code, 'limit_exceeded');
+            }
+        }
+    } finally {
+        handler.close();
+    }
+});
+
+test('keeps serial fractions, percentage, hidden display and ordered date warnings through XLSX', async () => {
+    const styles = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<numFmts count="1"><numFmt numFmtId="164" formatCode=";;;"/></numFmts>' +
+        '<cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="9"/><xf numFmtId="164"/></cellXfs></styleSheet>';
+    const sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<sheetData><row r="1"><c r="A1" s="1"><v>60.25</v></c><c r="B1" s="2"><v>0.5</v></c>' +
+        '<c r="C1" s="3"><v>41</v></c><c r="D1" s="1"><v>60.75</v></c>' +
+        '<c r="E1" t="d"><v>2025-01-02T12:00:00Z</v></c></row></sheetData></worksheet>';
+    for (const date_system of ['1900', '1904'] as const) {
+        const shift = date_system === '1904' ? 1462 : 0;
+        const code = shift ? 'date1904_shifted' : 'serial_60_leap_bug';
+        const bytes = makeMinimalXlsx({'xl/styles.xml': styles}, sheet, `<workbookPr date1904="${shift ? 1 : 0}"/>`);
+        const first = await importXlsx(bytes, {});
+        const second = await importXlsx((await exportXlsx(first.workbook, {date_system})).bytes, {});
+        for (const result of [first, second]) {
+            const warnings = result.report.diagnostics.filter(item => item.code === code);
+            assert.deepEqual(warnings.map(w => w.target), ['Sheet1!A1', 'Sheet1!D1']);
+            const rows = (result.workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>;
+            assert.deepEqual(Object.values(rows['0']).map(cell => [cell.t, cell.v]),
+                [[2, 60.25 + shift], [2, 0.5], [2, 41], [2, 60.75 + shift], [2, 45659.5]]);
+            const session = UniverWorkbookSession.open(result.workbook.native);
+            try {
+                assert.equal(session.readback('sheet_1', {row: 1, column: 2}).display_text, '50%');
+                assert.equal(session.readback('sheet_1', {row: 1, column: 3}).display_text, '');
+            } finally {
+                session.dispose();
+            }
+        }
     }
 });

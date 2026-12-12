@@ -147,7 +147,6 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $failure = null;
             try {
                 $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-                self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
             } catch (WorkbookProblem $failure) {
                 $ranges = [];
             }
@@ -194,7 +193,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             throw new WorkbookProblem('resource_unavailable', 404);
         }
 
-        $marker = self::marker($state);
+        $marker = self::revisionMarker($state, $revisionId);
         $cachedHead = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
         if ($cachedHead !== null) {
             $ranges = $this->projections->ranges($cachedHead, $sheet, [$range => $bounds], $maxCells);
@@ -202,7 +201,6 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         } else {
             $snapshot = $this->codec->snapshot($state->content);
             $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-            self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
         }
 
         $this->authorizeDelivery($context, $node);
@@ -253,7 +251,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             } catch (NodeNotFoundException|NotADocumentException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
                 throw new WorkbookProblem('resource_unavailable', 404);
             }
-            $marker = self::marker($state);
+            $marker = self::revisionMarker($state, $revisionId);
             $snapshot = $this->codec->snapshot($state->content);
             $cached = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
 
@@ -347,7 +345,22 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             'cells' => $resolved['cells'] ?? [],
         ]);
 
-        return $resolved + ['digest' => $digest];
+        $selector = [
+            'sheet_id' => $resolved['sheet_id'], 'table_id' => $tableId,
+            'row_ids' => $rowIds, 'column_ids' => $columnIds,
+        ];
+        $cells = $resolved['cells'] ?? null;
+        if (!is_array($cells) || !array_is_list($cells) || count($cells) !== count($rowIds) * count($columnIds)) {
+            throw new WorkbookProblem('runtime_failed', 503);
+        }
+        $values = WorkbookReviewSource::values($cells);
+
+        return $resolved + [
+            'kind' => 'sheets.workbook_revision',
+            'selector' => $selector,
+            'digest' => $digest,
+            'value_digest' => CanonicalJson::sha256((object) ['selector' => (object) $selector, 'cells' => $values]),
+        ];
     }
 
     /**
@@ -442,29 +455,29 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             ? $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols)
             : $this->read($marker, $snapshot, $sheetId, $ranges);
 
-        /** @var array<string, array<string, mixed>> $cellLookup */
+        /** @var array<string, stdClass> $cellLookup */
         $cellLookup = [];
         $selectedFields = array_fill_keys(['sheet_id', 'a1', 'row', 'column', ...$fields], true);
         foreach ($rawRanges as $part) {
             foreach (is_array($part->cells ?? null) ? $part->cells : [] as $cell) {
                 if ($cell instanceof stdClass && is_int($cell->row ?? null) && is_int($cell->column ?? null)) {
-                    $cellLookup[$cell->row.':'.$cell->column] = array_intersect_key(get_object_vars($cell), $selectedFields);
+                    if (($cell->calculated_position ?? null) !== $marker->position || ($cell->sheet_id ?? null) !== $sheetId) {
+                        throw new WorkbookProblem('runtime_failed', 503);
+                    }
+                    $cellLookup[$cell->row.':'.$cell->column] = $cell;
                 }
             }
         }
 
         $orderedCells = [];
+        $hasError = false;
         foreach ($rowIds as $rowId) {
             $r = $rowPositions[$rowId];
             foreach ($columnIds as $colId) {
                 $c = $colPositions[$colId];
-                $cellVars = $cellLookup[$r.':'.$c] ?? [
-                    'sheet_id' => $sheetId,
-                    'a1' => ReadCellProjection::address($c, $r),
-                    'row' => $r,
-                    'column' => $c,
-                    'value' => null,
-                ];
+                $cell = $cellLookup[$r.':'.$c] ?? throw new WorkbookProblem('runtime_failed', 503);
+                $hasError = $hasError || ($cell->calc_error ?? null) !== null;
+                $cellVars = array_intersect_key(get_object_vars($cell), $selectedFields);
                 $cellVars['row_id'] = $rowId;
                 $cellVars['column_id'] = $colId;
                 $orderedCells[] = (object) $cellVars;
@@ -473,6 +486,8 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
 
         return [
             'status' => 'resolved',
+            'calculated_position' => $marker->position,
+            'calculation_state' => $hasError ? 'error' : 'calculated',
             'pinned' => $pinned,
             'revision_id' => $revisionId,
             'node_id' => $node,
@@ -525,7 +540,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $column = $firstColumn + $index % $width;
             if (!$cell instanceof stdClass || ($cell->sheet_id ?? null) !== $sheet || ($cell->row ?? null) !== $row
                 || ($cell->column ?? null) !== $column || ($cell->a1 ?? null) !== ReadCellProjection::address($column, $row)
-                || ($cell->calculated_position ?? null) !== $position) {
+                || ($cell->calculated_position ?? null) !== $position
+                || !property_exists($cell, 'formula') || ($cell->formula !== null && !is_string($cell->formula))
+                || !property_exists($cell, 'value') || ($cell->value !== null && !is_scalar($cell->value))) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
         }
@@ -699,7 +716,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $formula = $cell instanceof stdClass ? ($cell->f ?? null) : null;
             $value = $cell instanceof stdClass ? ($cell->v ?? null) : null;
             $expected[] = match (true) {
-                is_string($formula) => (object) ['formula' => $formula],
+                is_string($formula) && $formula !== '' => (object) ['formula' => $formula],
+                // Univer persists booleans as 0/1 with CellValueType.BOOLEAN.
+                ($cell instanceof stdClass ? ($cell->t ?? null) : null) === 3 && (is_int($value) || is_float($value)) => (object) ['boolean' => (bool) $value],
                 is_int($value), is_float($value) => (object) ['number' => $value],
                 is_bool($value) => (object) ['boolean' => $value],
                 is_string($value) => (object) ['text' => $value],
@@ -755,29 +774,31 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             throw new WorkbookProblem('limit_exceeded', 413);
         }
         if ($ranges === []) {
-            $result = [];
-        } else {
-            $exchange = $this->runtime->exchange((object) [
-                'version' => 1, 'request_id' => (string) Str::uuid(), 'operation' => 'read',
-                'base' => (object) get_object_vars($marker), 'profile_id' => WorkbookCodec::PROFILE,
-                'workbook' => $snapshot, 'selector' => (object) ['ranges' => array_map(
-                    static fn (string $range): stdClass => (object) ['sheet_id' => $sheet, 'range' => $range],
-                    array_keys($ranges),
-                )],
-                'limits' => (object) ['max_cells_per_command' => $limit],
-            ]);
-            $data = $exchange->data ?? null;
-            $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
-            if (!is_array($rawRanges) || !array_is_list($rawRanges)) {
+            return [];
+        }
+
+        $exchange = $this->runtime->exchange((object) [
+            'version' => 1, 'request_id' => (string) Str::uuid(), 'operation' => 'read',
+            'base' => (object) get_object_vars($marker), 'profile_id' => WorkbookCodec::PROFILE,
+            'workbook' => $snapshot, 'selector' => (object) ['ranges' => array_map(
+                static fn (string $range): stdClass => (object) ['sheet_id' => $sheet, 'range' => $range],
+                array_keys($ranges),
+            )],
+            'limits' => (object) ['max_cells_per_command' => $limit],
+        ]);
+        $data = $exchange->data ?? null;
+        $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
+        if (!is_array($rawRanges) || !array_is_list($rawRanges) || count($rawRanges) !== count($ranges)) {
+            throw new WorkbookProblem('runtime_failed', 503);
+        }
+        $result = [];
+        foreach ($ranges as $range => $bounds) {
+            $part = $rawRanges[count($result)];
+            if (!$part instanceof stdClass) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
-            $result = [];
-            foreach ($rawRanges as $part) {
-                if (!$part instanceof stdClass) {
-                    throw new WorkbookProblem('runtime_failed', 503);
-                }
-                $result[] = $part;
-            }
+            self::validateRangeReadback([$part], $sheet, $range, $bounds, $marker->position);
+            $result[] = $part;
         }
 
         return $result;
@@ -793,6 +814,19 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         }
 
         return $state;
+    }
+
+    private static function revisionMarker(DocumentSnapshot $state, string $revisionId): WorkbookMarker
+    {
+        // Documents exposes the live epoch and position on the outer snapshot even for historical reads.
+        $revision = $state->revision;
+        if ($revision === null || $revision->id !== $revisionId || $revision->nodeId !== $state->nodeId
+            || $revision->documentId !== $state->documentId || $revision->type !== SpreadsheetDocumentType::KEY
+            || $revision->epoch < 0 || $revision->stateVersion < 0) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+
+        return new WorkbookMarker($revision->epoch, $revision->stateVersion, $state->content->contentHash());
     }
 
     private static function marker(DocumentSnapshot $state): WorkbookMarker

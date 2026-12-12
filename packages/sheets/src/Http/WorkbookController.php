@@ -126,6 +126,7 @@ final readonly class WorkbookController
     {
         $response = $this->respond(function () use ($request, $node): JsonResponse {
             $tableId = $request->query('table_id');
+            $requiredSheet = $request->query('sheet_id');
             $rowsRaw = $request->query('rows');
             $columnsRaw = $request->query('columns');
             $fieldsRaw = $request->query('fields');
@@ -134,6 +135,7 @@ final readonly class WorkbookController
                 ? (HeaderUtils::parseQuery($request->server->getString('QUERY_STRING'))['purpose'] ?? $request->query('purpose'))
                 : 'preview';
             if (!is_string($tableId) || $tableId === '' || strlen($tableId) > 255
+                || ($request->query->has('sheet_id') && (!is_string($requiredSheet) || $requiredSheet === '' || strlen($requiredSheet) > 255))
                 || !is_string($rowsRaw) || $rowsRaw === ''
                 || !is_string($columnsRaw) || $columnsRaw === ''
                 || ($request->query->has('revision_id') && (!is_string($revisionId) || $revisionId === '' || strlen($revisionId) > 255))
@@ -166,6 +168,14 @@ final readonly class WorkbookController
                 $this->authorizeRange($this->contexts->resolve($request, $node), $node, $exporting);
             } catch (PermissionDeniedException|ProfileRestrictionException|StorageNotFoundException|DocumentRevisionNotFoundException) {
                 throw new WorkbookProblem('resource_unavailable', 404);
+            }
+
+            if (($data['status'] ?? null) === 'resolved' && is_string($requiredSheet) && ($data['sheet_id'] ?? null) !== $requiredSheet) {
+                $data = [
+                    'status' => 'stale', 'stale_reason' => 'sheet_changed',
+                    'pinned' => $revisionId !== null, 'revision_id' => $revisionId,
+                    'cells' => [], 'ranges' => [],
+                ];
             }
 
             return response()->json(['data' => $data], headers: ['Vaulter-Workbook-Purpose' => $purpose]);

@@ -9,6 +9,7 @@ import {
   exportWorkbookReferences,
   isSemanticTarget,
   parseWorkbookReference,
+  resolveWorkbookNavigation,
   WorkbookPreview,
   WorkbookReference,
   type WorkbookRangeReader,
@@ -543,3 +544,45 @@ function textNodes(doc: JSONContent): JSONContent[] {
 function textOf(doc: JSONContent): string {
   return textNodes(doc).map(node => node.text ?? '').join('')
 }
+
+it('rechecks the exact semantic checkpoint for navigation and never substitutes live cells', async () => {
+  const pinned: WorkbookSemanticTarget = {
+    kind: 'semantic', sheetId: 'totals', nodeId: 'book', tableId: 'budget',
+    rowIds: ['total'], columnIds: ['amount'], revisionId: 'reviewed',
+  }
+  const href = buildWorkbookReferenceUrl(location, pinned)!
+  expect(parseWorkbookReference(href, location)).toEqual(pinned)
+  const cell = {a1: 'B3', value: 41, rowId: 'total', columnId: 'amount'}
+  const read = reader(async () => ({status: 'ready', cells: [cell], pinned: true, revisionId: 'reviewed'}))
+  expect(await resolveWorkbookNavigation(href, location, read)).toEqual({target: pinned, focus: 'B3'})
+  expect(await resolveWorkbookNavigation(href, location, async () => ({status: 'unavailable'}))).toBeNull()
+  expect(await resolveWorkbookNavigation(href, location, async () => ({status: 'ready', cells: [cell]}))).toBeNull()
+  const wrong = createWorkbookRangeReader({fetch: async () => new Response(JSON.stringify({data: {
+    node_id: 'book', sheet_id: 'totals', table_id: 'budget', status: 'resolved', pinned: true,
+    revision_id: 'other', cells: [{a1: 'B3', value: 44, row_id: 'total', column_id: 'amount'}],
+  }}))})
+  expect(await wrong({...pinned, purpose: 'preview'})).toEqual({status: 'unavailable'})
+})
+
+it('cancels a pending source opening when the access revision changes', async () => {
+  let complete!: () => void
+  const opened = vi.fn()
+  const navigate = async (current: () => boolean) => {
+    await new Promise<void>(resolve => { complete = resolve })
+    if (!current()) return false
+    opened()
+    return true
+  }
+  const preview = mountVue(WorkbookPreview, {props: {
+    target, navigate,
+    readRange: reader(async () => ({status: 'ready', cells: cells([41])})),
+  }})
+  await flushPromises()
+  await preview.get('[data-workbook-open]').trigger('click')
+  await preview.setProps({accessRevision: 2, readRange: reader(async () => ({status: 'unavailable'}))})
+  complete()
+  await flushPromises()
+  expect(opened).not.toHaveBeenCalled()
+  expect(preview.attributes('data-state')).toBe('unavailable')
+  preview.unmount()
+})

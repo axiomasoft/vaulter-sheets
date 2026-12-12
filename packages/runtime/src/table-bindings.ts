@@ -48,6 +48,22 @@ export class TableBindings {
         return [...table.rows].sort((a, b) => a.row - b.row).map(binding => binding.row_id);
     }
 
+    /** A sort only updates one binding. Do not move cells claimed by another table. */
+    assertIndependentSort(table: TableBinding): void {
+        if (table.rows.length < 2 || this.#tables.length < 2) return;
+        const rows = new Set(table.rows.map(binding => binding.row));
+        const columns = new Set(table.columns.map(binding => binding.column));
+        for (const other of this.#tables) {
+            if (other.sheet_id !== table.sheet_id || other.table_id === table.table_id) continue;
+            if (!other.columns.some(binding => columns.has(binding.column))) continue;
+            if (rows.has(other.header_row) || other.rows.some(binding => rows.has(binding.row))) {
+                throw new WireError('unsupported_content', 'sorting would move cells belonging to another table', {
+                    reason: 'overlapping_table_bindings', table_id: table.table_id, other_table_id: other.table_id,
+                });
+            }
+        }
+    }
+
     rowOf(table: TableBinding, rowId: string): number {
         const binding = table.rows.find(candidate => candidate.row_id === rowId);
         if (binding === undefined) throw new WireError('unknown_target', `row ${rowId} is not an active member of ${table.table_id}`, {row_id: rowId});

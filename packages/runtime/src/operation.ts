@@ -14,7 +14,7 @@ import {
     WIRE_VERSION, WireError, canonicalize,
     type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type Command, type FormatSpec,
     type FormulaExpression, type IfComparator, type IfScalar, type Json, type JsonObject, type Limits,
-    type Literal, type OperandExpectation, type ProfileRef, type RangeSelector, type Request, type Response,
+    type Literal, type OperandExpectation, type PositionedReadback, type ProfileRef, type RangeSelector, type Request, type Response,
     type TableBinding, type WorkbookV2,
 } from './protocol.ts';
 
@@ -904,6 +904,7 @@ async function applyCommand(session: UniverWorkbookSession, bindings: TableBindi
         case 'sort_table': {
             const table = bindings.table(cmd.sheet_id, cmd.table_id);
             const keyColumn = bindings.columnOf(table, cmd.column_id);
+            bindings.assertIndependentSort(table);
             const result = await session.sortTableRows(cmd.sheet_id, table, keyColumn, cmd.direction ?? 'asc', limits.calculation_timeout_ms);
             if (result !== null) {
                 bindings.reorderRows(cmd.sheet_id, cmd.table_id, result.ordered);
@@ -951,7 +952,11 @@ function verifySettledOperandValues(session: UniverWorkbookSession, bindings: Ta
     });
 }
 
-function readRanges(session: UniverWorkbookSession, ranges: RangeSelector[], limit: number, position?: number): {sheet_id: string; range: string; cells: CellReadback[]}[] {
+type RangeReadback<T extends CellReadback> = {sheet_id: string; range: string; cells: T[]};
+
+function readRanges(session: UniverWorkbookSession, ranges: RangeSelector[], limit: number, position: number): RangeReadback<PositionedReadback>[];
+function readRanges(session: UniverWorkbookSession, ranges: RangeSelector[], limit: number): RangeReadback<CellReadback>[];
+function readRanges(session: UniverWorkbookSession, ranges: RangeSelector[], limit: number, position?: number): RangeReadback<CellReadback>[] {
     return ranges.map(({sheet_id, range}) => ({sheet_id, range, cells: rangeCells(range, limit).map(coord => session.readback(sheet_id, coord, position))}));
 }
 
@@ -963,7 +968,7 @@ function readSparseRanges(
     maxMessageBytes: number,
     requestId: string,
     baseSha: string,
-): {sheet_id: string; range: string; cells: CellReadback[]}[] {
+): RangeReadback<PositionedReadback>[] {
     let cellsRemaining = limit;
     const envelopeBytes = Buffer.byteLength(JSON.stringify({
         version: 1,

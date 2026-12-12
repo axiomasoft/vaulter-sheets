@@ -17,6 +17,9 @@ use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Operations\DriveWorkbookReviewSource;
+use Vaulter\Sheets\Operations\WorkbookReviewSource;
+use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Testing\Fixtures\TestUser;
 
 beforeEach(function (): void {
@@ -132,6 +135,12 @@ it('resolves semantic references across row inserts and sorts, and returns stale
         ->and($live->json('data.cells.2.row_id'))->toBe('r_beta')
         ->and($live->json('data.cells.2.value'))->toBe('Beta')
         ->and((float) $live->json('data.cells.3.value'))->toBe(50.0);
+
+    $this->getJson($url.'/references?sheet_id=wrong&table_id=expenses&rows=r_alpha&columns=amount')
+        ->assertOk()->assertJsonPath('data.stale_reason', 'sheet_changed')->assertJsonPath('data.cells', [])
+        ->assertJsonPath('data.ranges', []);
+    expect($live->json('data.calculation_state'))->toBe('calculated')
+        ->and($live->json('data.calculated_position'))->toBe($live->json('data.marker.position'));
 
     // Delete Beta's row at row 3 (shifted down from header at row 2: Beta is row 3, Alpha is row 4).
     $after = $this->getJson($url)->assertOk();
@@ -255,6 +264,22 @@ it('isolates foreign revisions and enforces double-auth ACL and snapshot digests
         ->and($snap['revision_id'])->toBe($revNode1)
         ->and($snap['digest'])->toBeString()->toHaveLength(64);
 
+    $source = app(WorkbookReviewSource::class);
+    $frozen = $source->freeze($ctx, $node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']);
+    $driveSource = $this->driveHandle->actingAs($this->reader)->extension(DriveWorkbookReviewSource::class);
+    expect($driveSource->freeze($node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']))->toEqual($frozen);
+    $selector = ['sheet_id' => $sheet1, 'table_id' => 'expenses', 'row_ids' => ['r_alpha'], 'column_ids' => ['amount']];
+    expect($frozen['sourceKind'])->toBe('sheets.workbook_revision')
+        ->and($frozen['sourceSelector'])->toBe($selector)
+        ->and($frozen['sourceRevisionId'])->toBe($revNode1)
+        ->and($frozen['resolvedValue']['calculated_position'])->toBe($snap['marker']->position)
+        ->and($frozen['resolvedValue']['cells'][0]['number_format'])->toBe('$#,##0.00')
+        ->and($frozen['valueSha256'])->toBe(CanonicalJson::sha256((object) [
+            'selector' => (object) $selector, 'cells' => [(object) $frozen['resolvedValue']['cells'][0]],
+        ]))->toBe($snap['value_digest']);
+    expect(static fn () => $source->freeze($ctx, $node1, $revNode1, 'different', 'expenses', ['r_alpha'], ['amount']))
+        ->toThrow(WorkbookProblem::class, 'unknown_target');
+
     // Downgrade to PREVIEWER (View without Download): preview works, export & snapshotReference fail closed (404).
     $access->revoke($node1, $readerGrant);
     $access->grant($node1, new GrantInput(subject: $subject, role: RoleRegistry::PREVIEWER));
@@ -267,6 +292,8 @@ it('isolates foreign revisions and enforces double-auth ACL and snapshot digests
         ->assertJsonMissingPath('data');
     expect($deniedExport->headers->hasCacheControlDirective('no-store'))->toBeTrue();
 
+    expect(static fn () => $driveSource->freeze($node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']))
+        ->toThrow(WorkbookProblem::class, 'resource_unavailable');
     $deniedCtx = app(NodeRequestContext::class)->resolve($req, $node1);
     expect(static fn () => $readerService->snapshotReference($deniedCtx, $node1, 'expenses', ['r_alpha'], ['amount'], $revNode1))
         ->toThrow(WorkbookProblem::class, 'resource_unavailable');
@@ -296,4 +323,44 @@ it('checks realtime /readyz via vaulter-sheets:doctor-runtime when realtime is c
     $this->artisan('vaulter-sheets:doctor-runtime')
         ->expectsOutputToContain('realtime_unavailable')
         ->assertExitCode(1);
+});
+
+it('keeps the marker, calculated position and frozen value of each checkpoint after another edit', function (): void {
+    [$node, $sheet, $url] = createSemanticWorkbook($this);
+    $request = Request::create('/');
+    $request->setUserResolver(fn (): TestUser => $this->actor);
+    $context = app(NodeRequestContext::class)->resolve($request, $node);
+    $reader = app(WorkbookSemanticReferenceReader::class);
+    $source = app(WorkbookReviewSource::class);
+    $snapshots = [];
+    foreach ([200, 201] as $value) {
+        $head = $this->getJson($url)->assertOk();
+        $revision = (string) $this->postJson(V1::url('documents/'.$node.'/revisions'), [
+            'label' => 'Amount '.$value,
+        ], ['Idempotency-Key' => (string) Str::uuid()])->assertCreated()->json('data.id');
+        $snapshots[] = [$revision, $head->json('data.marker'), $source->freeze(
+            $context, $node, $revision, $sheet, 'expenses', ['r_alpha'], ['amount'],
+        )];
+        $this->postJson($url.'/commands', [
+            'command_id' => 'advance-'.$value,
+            'expected_generation' => $head->json('data.marker.generation'),
+            'policy' => 'exact_base',
+            'commands' => [[
+                'kind' => 'set_number', 'sheet_id' => $sheet, 'row' => 2, 'column' => 2,
+                'expected' => ['number' => $value], 'value' => $value + 1,
+            ]],
+        ], ['If-Match' => $head->headers->get('ETag')])->assertOk();
+    }
+    expect($snapshots[0][1]['position'])->toBeLessThan($snapshots[1][1]['position']);
+    foreach ($snapshots as [$revision, $marker, $expected]) {
+        $semantic = $reader->snapshotReference($context, $node, 'expenses', ['r_alpha'], ['amount'], $revision);
+        $range = $reader->readRangeAtRevision($context, $node, $sheet, 'B2', 1, ['value'], $revision);
+        foreach ([$semantic, $range] as $result) {
+            expect($result['marker']->position)->toBe($marker['position'])
+                ->and($result['marker']->generation)->toBe($marker['generation'])
+                ->and($result['marker']->sha256)->toBe($marker['sha256']);
+        }
+        expect($semantic['calculated_position'])->toBe($marker['position'])
+            ->and($source->freeze($context, $node, $revision, $sheet, 'expenses', ['r_alpha'], ['amount']))->toEqual($expected);
+    }
 });

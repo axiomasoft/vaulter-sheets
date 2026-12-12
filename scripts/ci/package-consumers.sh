@@ -3,13 +3,13 @@ set -euo pipefail
 
 # Build two standalone private archives (PHP zip + npm tgz) and verify them in a clean
 # temporary consumer installed on top of vaulter:
-#   - PHP: CREATE -> GET and 409 document_command_required for generic PUT
+#   - PHP: Composer versions, activation, snapshot commands and rich text (--php-only)
 #   - Vue: import VaulterSpreadsheet from packed @vaulter/sheets-vue tarball
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VAULTER_DIR="$(cd "${VAULTER_DIR:-${ROOT_DIR}/../vaulter}" && pwd)"
 PACKMAN_DIR="${PACKMAN_DIR:-$(cd "${ROOT_DIR}/../packman" && pwd)}"
-ARCHIVE_DIR="${ROOT_DIR}/build/archives"
+ARCHIVE_DIR="${ARCHIVE_DIR:-${ROOT_DIR}/build/archives}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vaulter-sheets-consumer.XXXXXX")"
 
 cleanup() {
@@ -18,38 +18,16 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "${ARCHIVE_DIR}"
+ARCHIVE_DIR="$(cd "${ARCHIVE_DIR}" && pwd)"
 
-echo "==> [1/4] Packing PHP archive (axiomasoft/vaulter-sheets)"
-PHP_ZIP="${ARCHIVE_DIR}/vaulter-sheets-1.0.0.zip"
-rm -f "${PHP_ZIP}"
-php -r '
-$zip = new ZipArchive();
-$out = $argv[1];
-$src = realpath($argv[2]);
-if ($zip->open($out, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-    fwrite(STDERR, "Failed to open zip: $out\n");
-    exit(1);
-}
-$it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($src, FilesystemIterator::SKIP_DOTS));
-foreach ($it as $file) {
-    $path = $file->getPathname();
-    $rel = ltrim(str_replace($src, "", $path), "/");
-    if (str_starts_with($rel, "vendor/") || str_starts_with($rel, ".phpunit")) {
-        continue;
-    }
-    if ($rel === "composer.json") {
-        $manifest = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
-        $manifest["version"] = "1.0.0";
-        $zip->addFromString($rel, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
-        continue;
-    }
-    $zip->addFile($path, $rel);
-}
-$zip->close();
-' "${PHP_ZIP}" "${ROOT_DIR}/packages/sheets"
-echo "    Created ${PHP_ZIP}"
+echo "==> Verifying PHP archives in clean consumers"
+(cd "${ROOT_DIR}" && npm run build --workspace @vaulter/sheets-runtime)
+python3 "${ROOT_DIR}/scripts/ci/php-consumers.py" "${VAULTER_DIR}" "${PACKMAN_DIR}" "${ARCHIVE_DIR}"
+if [[ "${1:-}" == "--php-only" ]]; then
+    exit 0
+fi
 
-echo "==> [2/4] Building and packing npm archive (@vaulter/sheets-vue)"
+echo "==> Building and packing npm archive (@vaulter/sheets-vue)"
 if [[ ! -d "${VAULTER_DIR}/node_modules" ]]; then
     (cd "${VAULTER_DIR}" && npm ci --no-audit --no-fund)
 fi
@@ -71,116 +49,7 @@ NPM_TGZ_NAME="$(cd "${SHEETS_BUILD}/packages/vue" && npm pack --pack-destination
 NPM_TGZ="${ARCHIVE_DIR}/${NPM_TGZ_NAME}"
 echo "    Created ${NPM_TGZ}"
 
-echo "==> [3/4] Verifying PHP archive in clean consumer"
-PHP_CONSUMER="${WORK_DIR}/php-consumer"
-mkdir -p "${PHP_CONSUMER}"
-cat > "${PHP_CONSUMER}/composer.json" <<JSON
-{
-    "name": "test/vaulter-sheets-consumer",
-    "type": "project",
-    "license": "proprietary",
-    "repositories": [
-        {
-            "type": "artifact",
-            "url": "${ARCHIVE_DIR}"
-        },
-        {
-            "type": "path",
-            "url": "${VAULTER_DIR}/packages/*",
-            "options": {
-                "symlink": true,
-                "versions": {
-                    "axiomasoft/vaulter-core": "1.0.0",
-                    "axiomasoft/vaulter-drive": "1.0.0",
-                    "axiomasoft/vaulter-documents": "1.0.0",
-                    "axiomasoft/vaulter-media": "1.0.0"
-                }
-            }
-        },
-        {
-            "type": "path",
-            "url": "${PACKMAN_DIR}/packages/*",
-            "options": {
-                "symlink": true,
-                "versions": {
-                    "axiomasoft/packman": "0.1.1",
-                    "axiomasoft/packman-plugins": "0.1.1",
-                    "axiomasoft/packman-schema": "0.1.1",
-                    "axiomasoft/packman-testkit": "0.1.1"
-                }
-            }
-        }
-    ],
-    "require": {
-        "php": ">=8.4 <8.7",
-        "axiomasoft/vaulter-sheets": "1.0.0",
-        "axiomasoft/vaulter-drive": "^1.0",
-        "axiomasoft/vaulter-media": "^1.0",
-        "orchestra/testbench": "^11.3",
-        "pestphp/pest": "^5.2"
-    },
-    "autoload-dev": {
-        "psr-4": {
-            "Vaulter\\\\Sheets\\\\Tests\\\\": "vendor/axiomasoft/vaulter-sheets/tests/"
-        }
-    },
-    "minimum-stability": "dev",
-    "prefer-stable": true,
-    "config": {
-        "allow-plugins": {
-            "pestphp/pest-plugin": true
-        }
-    }
-}
-JSON
-
-(cd "${PHP_CONSUMER}" && composer install --no-interaction --no-progress --prefer-dist)
-mkdir -p "${PHP_CONSUMER}/tests"
-cat > "${PHP_CONSUMER}/tests/FormulaSmokeTest.php" <<PHP
-<?php
-
-declare(strict_types=1);
-
-use Illuminate\Foundation\Testing\RefreshDatabase;
-use Vaulter\Drive\Facades\Vaulter;
-use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
-use Vaulter\Drive\Testing\Http\V1;
-use Vaulter\Sheets\Content\WorkbookCodec;
-use Vaulter\Sheets\Tests\TestCase;
-use Vaulter\Testing\Fixtures\TestUser;
-
-uses(TestCase::class, RefreshDatabase::class);
-
-it('commits set_formula through the built CLI runtime in a clean consumer', function (): void {
-    config(['vaulter-sheets.runtime_command' => ['node', '${SHEETS_BUILD}/packages/runtime/dist/cli.js']]);
-    \$this->actingAs((new TestUser)->forceFill(['id' => 1]));
-    \$drive = Vaulter::drive(DriveTestHelpers::host())->model()->getKey();
-    \$workbook = WorkbookCodec::blank()->toArray();
-    \$sheetId = \$workbook['native']['sheetOrder'][0];
-    \$nodeId = (string) \$this->postJson(V1::url('drives/'.\$drive.'/documents'), [
-        'name' => 'Smoke.xlsx',
-        'type' => 'vaulter/spreadsheet',
-        'content' => \$workbook,
-    ])->assertCreated()->json('data.id');
-
-    \$head = \$this->getJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId)->assertOk();
-    \$this->postJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId.'/commands', [
-        'command_id' => 'consumer-formula-smoke',
-        'expected_generation' => \$head->json('data.marker.generation'),
-        'policy' => 'exact_base',
-        'commands' => [
-            ['kind' => 'set_number', 'sheet_id' => \$sheetId, 'row' => 1, 'column' => 1, 'expected' => null, 'value' => 21],
-            ['kind' => 'set_formula', 'sheet_id' => \$sheetId, 'row' => 1, 'column' => 2, 'expected' => null, 'formula' => '=A1*2'],
-        ],
-    ], ['If-Match' => \$head->headers->get('ETag')])->assertOk();
-
-    \$range = \$this->getJson('/api/vaulter-sheets/v1/workbooks/'.\$nodeId.'/ranges?sheet_id='.\$sheetId.'&range=B1:B1')->assertOk();
-    expect((float) \$range->json('data.0.cells.0.value'))->toBe(42.0);
-});
-PHP
-(cd "${PHP_CONSUMER}" && vendor/bin/pest --test-directory=vendor/axiomasoft/vaulter-sheets/tests vendor/axiomasoft/vaulter-sheets/tests/Feature/SpreadsheetContentTest.php && vendor/bin/pest tests/FormulaSmokeTest.php)
-
-echo "==> [4/4] Verifying npm archive in clean consumer"
+echo "==> Verifying npm archive in clean consumer"
 VUE_CONSUMER="${WORK_DIR}/vue-consumer"
 mkdir -p "${VUE_CONSUMER}"
 VAULTER_VUE_TGZ_NAME="$(cd "${VAULTER_DIR}/packages/vue" && npm pack --pack-destination "${WORK_DIR}" | tail -n 1)"

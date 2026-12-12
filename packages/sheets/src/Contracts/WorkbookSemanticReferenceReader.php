@@ -32,7 +32,10 @@ interface WorkbookSemanticReferenceReader
     ): array;
 
     /**
-     * Snapshot a pinned semantic reference with View + Download authorization and canonical digest for Review/Export.
+     * Snapshot a Documents checkpoint with View + Download authorization.
+     * The built-in reader returns kind, selector (sheet_id, table_id, row_ids, column_ids),
+     * calculated_position, calculation_state, cells and value_digest alongside the legacy digest.
+     * Match the expected sheet and require a calculated result before approving a source.
      *
      * @param  list<string>         $rowIds
      * @param  list<string>         $columnIds

@@ -24,7 +24,7 @@ import '@univerjs/sheets/facade';
 import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import {engineIndex, toA1, type CellCoord} from '../coordinates.ts';
-import {WireError, type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type FormatSpec, type JsonObject, type Literal, sha256Canonical} from '../protocol.ts';
+import {WireError, type BorderSideSpec, type BorderStyleName, type CellContent, type CellReadback, type FormatSpec, type JsonObject, type Literal, type PositionedReadback, sha256Canonical} from '../protocol.ts';
 
 const PLUGINS = [
     UniverRenderEnginePlugin,
@@ -434,7 +434,6 @@ export class UniverWorkbookSession {
 
         const sortedBindings = [...table.rows].sort((a, b) => a.row - b.row);
         const slotRows = sortedBindings.map(r => r.row);
-        const tableRowSet = new Set(slotRows);
         const cols = [...table.columns].sort((a, b) => a.column - b.column).map(c => c.column);
         if (cols.length === 0) return null;
 
@@ -449,6 +448,8 @@ export class UniverWorkbookSession {
             }
         }
 
+        // Sorting only a child or the anchor of a dynamic array would split its result.
+        const arrays = this.#univer.__getInjector().get(FormulaDataModel).getArrayFormulaCellData()[this.#book.getId()]?.[sheetId];
         const currentSheetName = sheet.getSheetName();
         const snapshots = new Map<string, {cellData: Record<string, unknown> | null; formula: string | null}>();
         const sortKeys = new Map<string, CellReadback['value']>();
@@ -458,10 +459,15 @@ export class UniverWorkbookSession {
             sortKeys.set(binding.row_id, keyRead.calc_error !== null ? null : keyRead.value);
             for (const col of cols) {
                 const coord = {row: binding.row, column: col};
+                if (arrays?.[engineIndex(binding.row)]?.[engineIndex(col)] != null) {
+                    throw new WireError('unsupported_content', 'cannot sort through an array formula', {
+                        reason: 'array_formula_in_table', sheet_id: sheetId, a1: toA1(coord),
+                    });
+                }
                 const range = this.cell(sheetId, coord);
                 const formula = range.getFormula();
                 if (formula !== '') {
-                    this.assertSortSafeFormula(formula, binding.row, tableRowSet, currentSheetName, sheetId, coord);
+                    this.assertSortSafeFormula(formula, binding.row, slotRows, currentSheetName, sheetId, coord);
                 }
                 const rawCell = sheet.getSheet().getCellRaw(engineIndex(binding.row), engineIndex(col));
                 snapshots.set(`${binding.row_id}:${col}`, {
@@ -502,9 +508,8 @@ export class UniverWorkbookSession {
         const anyMoved = ordered.some((pair, idx) => pair.row_id !== sortedBindings[idx].row_id);
         if (!anyMoved) return null;
 
-        for (const pair of ordered) {
-            const oldBinding = sortedBindings.find(b => b.row_id === pair.row_id)!;
-            const oldRow = oldBinding.row;
+        for (const [index, pair] of ordered.entries()) {
+            const oldRow = ranked[index].row;
             const newRow = pair.row;
             for (const col of cols) {
                 const snap = snapshots.get(`${pair.row_id}:${col}`)!;
@@ -533,7 +538,7 @@ export class UniverWorkbookSession {
     private assertSortSafeFormula(
         source: string,
         sourceRow: number,
-        tableRows: ReadonlySet<number>,
+        tableRows: readonly number[],
         currentSheetName: string,
         sheetId: string,
         coord: CellCoord,
@@ -560,13 +565,19 @@ export class UniverWorkbookSession {
             const maxR = Math.max(r1, r2);
 
             if (r1Abs && (match[8] === undefined || r2Abs)) {
-                // Absolute row reference is safe only if it does not target another sorted table row.
-                for (let r = minR; r <= maxR; r++) {
-                    if (tableRows.has(r) && r !== sourceRow) {
-                        throw new WireError('unsupported_content', `sort_table refuses formula referencing sorted row ${r}`, {
-                            reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
-                        });
-                    }
+                // Find the first other bound row in the interval, even for sparse ranges.
+                let low = 0;
+                let high = tableRows.length;
+                while (low < high) {
+                    const mid = Math.floor((low + high) / 2);
+                    if (tableRows[mid] < minR) low = mid + 1;
+                    else high = mid;
+                }
+                if (tableRows[low] === sourceRow) low++;
+                if (low < tableRows.length && tableRows[low] <= maxR) {
+                    throw new WireError('unsupported_content', `sort_table refuses formula referencing sorted row ${tableRows[low]}`, {
+                        reason: 'unsafe_cross_row_formula', sheet_id: sheetId, a1: toA1(coord),
+                    });
                 }
                 continue;
             }
@@ -640,6 +651,8 @@ export class UniverWorkbookSession {
         return [...coords.values()];
     }
 
+    readback(sheetId: string, coord: CellCoord, calculatedPosition: number): PositionedReadback;
+    readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback;
     readback(sheetId: string, coord: CellCoord, calculatedPosition?: number): CellReadback {
         const range = this.cell(sheetId, coord);
         const formula = range.getFormula();
@@ -661,7 +674,7 @@ export class UniverWorkbookSession {
             literal: formula === '' && direct != null ? value : null,
             display_text: displayText(range.getDisplayValue(), range.getNumberFormat() || null, value),
             number_format: range.getNumberFormat() || null,
-            calc_error: formula !== '' && type !== CellValueType.FORCE_STRING
+            calc_error: (formula !== '' || spill != null) && type !== CellValueType.FORCE_STRING
                 && typeof value === 'string' && ERROR_TYPE_SET.has(value as ErrorType) ? value : null,
             ...(calculatedPosition === undefined ? {} : {calculated_position: calculatedPosition}),
         };

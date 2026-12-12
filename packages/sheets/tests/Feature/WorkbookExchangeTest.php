@@ -658,6 +658,8 @@ it('reclaims expired leases via vaulter-sheets:recover, keeps replay idempotent 
         'created_at' => '2020-01-01 00:00:00',
         'keep_until' => '2020-01-01 00:01:00',
     ]);
+    $this->getJson($url.'/exchanges/'.$jobId)->assertNotFound();
+    $this->getJson($url.'/exchanges/'.$jobId.'/download')->assertNotFound();
     $this->artisan(RecoverWorkbookJobs::class)->assertSuccessful();
     expect(DB::table($table)->where('id', $jobId)->exists())->toBeFalse()
         ->and(app(BlobPins::class)->countByOwner()[WorkbookExchange::SOURCE_PIN_OWNER] ?? 0)->toBe(0)
@@ -713,6 +715,7 @@ it('enforces ACL isolation and re-checks download ability on export status and d
     $system->access()->revoke($node, $readerGrant);
     $viewerGrant = $system->access()->grant($node, new GrantInput(subject: Subject::ofModel($this->reader), role: RoleRegistry::PREVIEWER));
     $this->getJson($url)->assertOk()->assertJsonPath('data.exchange.export', []);
+    $this->getJson($url.'/exchanges/'.$readerJob)->assertStatus(403)->assertJsonMissingPath('data.report');
     $this->getJson($url.'/exchanges/'.$readerJob.'/download')->assertStatus(403)->assertJsonPath('code', 'permission_denied');
 
     // Complete revocation -> 404 resource_unavailable
@@ -1068,4 +1071,104 @@ it('enforces exact I/I+1 CSV import, O/O+1 export, post-registration VX01 overfl
         'source' => ['generation' => $afterImp->json('data.marker.generation'), 'position' => $afterImp->json('data.marker.position')],
     ])->assertStatus(202)->json('data.exchange_id');
     expect(DB::table('v_sheets_exchange_jobs')->where('id', $queuedOfflineId)->value('state'))->toBe('queued');
+});
+
+it('previews losses without publishing and keeps the original after strict refusal', function (string $fixture): void {
+    $directory = dirname(__DIR__, 4).'/tests/fixtures/exchange/';
+    $manifest = json_decode((string) file_get_contents($directory.'manifest.json'), true, flags: JSON_THROW_ON_ERROR);
+    $expected = array_column($manifest['fixtures'], null, 'name')[$fixture];
+    $bytes = (string) file_get_contents($directory.$fixture);
+    $file = $this->driveHandle->files()->upload(UploadSource::fromString($bytes, basename($fixture)));
+    $original = $this->driveHandle->files()->read($file->id);
+    $revision = $original->revision->id;
+    fclose($original->stream);
+    $url = createExchangeWorkbookUrl($this);
+    $before = $this->getJson($url)->assertOk();
+    $reports = [];
+
+    foreach (['preview' => 'import_preview', 'strict' => 'import', 'confirmed' => 'import'] as $step => $kind) {
+        $job = $this->postJson($url.'/exchanges', [
+            'kind' => $kind,
+            'format' => 'xlsx',
+            'request_key' => $step,
+            'source' => ['node_id' => $file->id, 'revision_id' => $revision],
+            'options' => ['strict_profile' => $step === 'strict'],
+        ])->assertStatus(202)->json('data.exchange_id');
+        $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+        $result = $this->getJson($url.'/exchanges/'.$job)->assertOk()
+            ->assertJsonPath('data.state', $step === 'strict' ? 'failed' : 'succeeded')
+            ->assertJsonPath('data.error_code', $step === 'strict' ? 'unsupported_content' : null)
+            ->assertJsonPath('data.report.editable_published', $step === 'confirmed')
+            ->assertJsonPath('data.report.source_sha256', $expected['sha256'])
+            ->assertJsonPath('data.report.unknown_parts', $expected['unknown_parts']);
+        $reports[$step] = $result->json('data.report.losses');
+        $current = $this->getJson($url)->assertOk();
+        if ($step === 'confirmed') {
+            expect($result->json('data.result_receipt_id'))->not->toBeNull()
+                ->and($current->json('data.marker'))->not->toEqual($before->json('data.marker'));
+        } else {
+            $result->assertJsonPath('data.result_receipt_id', null);
+            expect($current->headers->get('ETag'))->toBe($before->headers->get('ETag'))
+                ->and($current->json('data.marker'))->toEqual($before->json('data.marker'))
+                ->and($current->json('data.workbook'))->toEqual($before->json('data.workbook'));
+        }
+    }
+
+    expect($reports['preview'])->not->toBeEmpty()
+        ->and($reports['strict'])->toEqual($reports['preview'])
+        ->and($reports['confirmed'])->toEqual($reports['preview']);
+
+    $preserved = $this->driveHandle->files()->read($file->id, $revision);
+    try {
+        expect(stream_get_contents($preserved->stream))->toBe($bytes);
+    } finally {
+        fclose($preserved->stream);
+    }
+})->with(['budget-1900.xlsx', 'libreoffice/budget-calc.xlsx', 'excel/LoadPivotTables.xlsx']);
+
+it('discards a staged export if download was revoked during conversion', function (): void {
+    $url = createExchangeWorkbookUrl($this);
+    $node = basename($url);
+    $marker = $this->getJson($url)->assertOk()->json('data.marker');
+    config(['vaulter-drive.access.permission_driver' => 'database']);
+    $access = $this->driveHandle->asSystem('exchange final authorization')->access();
+    $reader = Subject::ofModel($this->reader);
+    $grant = $access->grant($node, new GrantInput(subject: $reader, role: RoleRegistry::READER));
+    $this->actingAs($this->reader);
+    $job = $this->postJson($url.'/exchanges', [
+        'request_key' => 'export-revoked', 'kind' => 'export', 'format' => 'csv',
+        'source' => ['generation' => $marker['generation'], 'position' => $marker['position']],
+    ])->assertStatus(202)->json('data.exchange_id');
+    $revoke = static function () use ($access, $node, $grant, $reader): void {
+        $access->revoke($node, $grant);
+        $access->grant($node, new GrantInput(subject: $reader, role: RoleRegistry::PREVIEWER));
+    };
+    $this->app->instance(WorkbookExchangeRuntime::class, new class(app(WorkbookExchangeRuntime::class), $revoke) implements WorkbookExchangeRuntime
+    {
+        public function __construct(private readonly WorkbookExchangeRuntime $inner, private readonly Closure $revoke) {}
+
+        public function exchange(stdClass $request): stdClass
+        {
+            $result = $this->inner->exchange($request);
+            ($this->revoke)();
+
+            return $result;
+        }
+    });
+    app()->call([new RunWorkbookExchange($job), 'handle']);
+    $row = DB::table(app(SchemaHelpers::class)->table('sheets_exchange_jobs'))->where('id', $job)->first();
+    expect($row->state)->toBe('failed')->and($row->error_code)->toBe('permission_denied')
+        ->and($row->report)->toBeNull()->and($row->output_blob_id)->toBeNull()
+        ->and(app(BlobPins::class)->countByOwner()[WorkbookExchange::OUTPUT_PIN_OWNER] ?? 0)->toBe(0);
+    $this->getJson($url.'/exchanges/'.$job)->assertForbidden()->assertJsonMissingPath('data.report');
+    $this->getJson($url.'/exchanges/'.$job.'/download')->assertForbidden();
+});
+
+it('counts empty sheet elements at the XLSX archive boundary', function (): void {
+    $archive = static fn (int $count): string => makeTestZipBytes([
+        ['name' => 'xl/workbook.xml', 'data' => '<workbook>'.str_repeat('<sheet/>', $count).'</workbook>'],
+    ]);
+    $guard = app(ZipArchiveGuard::class);
+    $guard->assertSafe($archive(100));
+    expect(fn () => $guard->assertSafe($archive(101)))->toThrow(WorkbookProblem::class, 'limit_exceeded');
 });

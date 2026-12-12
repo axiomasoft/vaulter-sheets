@@ -162,6 +162,10 @@ Route::post('/api/test/reference', static function () {
         return response()->json(['code' => 'resource_unavailable'], 404);
     }
     $workbook['profile'] = WorkbookCodec::profile();
+    $workbook['tables'] = [[
+        'sheet_id' => 'summary', 'table_id' => 'budget', 'header_row' => 1,
+        'rows' => [['row_id' => 'total', 'row' => 2]], 'columns' => [['column_id' => 'amount', 'column' => 2]],
+    ]];
     $workbook['native']['sheets']['detail']['cellData'][1][4] = ['t' => 2, 'v' => 450];
     $workbook['native']['sheets']['detail']['cellData'][2][4] = ['t' => 2, 'v' => 390];
     $name = 'Secret Budget Title '.Str::uuid();

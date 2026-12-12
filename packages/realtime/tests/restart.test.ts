@@ -38,6 +38,10 @@ test('replays a verified tail after restart and fails closed on gaps or altered 
         marker: {generation: 2, position: 9, sha256: 'a'.repeat(64)}, etag: '"9.2.9"', tail: [update], insertions: [],
     };
     assert.deepEqual(replay(log).workbook, next);
+    const wrong = Buffer.from(JSON.stringify({...JSON.parse(payload.toString()), seq: 5}));
+    assert.throws(() => replay({...log, tail: [{
+        ...update, payload: wrong.toString('base64'), sha256: createHash('sha256').update(wrong).digest('hex'),
+    }]}), /identity mismatch/);
     assert.throws(() => replay({...log, tail: []}), /incomplete/);
     assert.throws(() => replay({...log, tail: [{...update, seq: 5}]}), /gap/);
     assert.throws(() => replay({...log, tail: [{...update, sha256: '0'.repeat(64)}]}), /identity mismatch/);
@@ -132,10 +136,14 @@ async function nativeRoom(t: TestContext) {
     let after!: CommandListener;
     let draftOpen = false;
     let conflicts = 0;
+    let recovered: string | undefined;
+    const progress: [number, number][] = [];
     let displayed = base;
     let replacements = 0;
     type EditLocation = ReturnType<NonNullable<Parameters<typeof connectNativeWorkbook>[0]['editor']>['getEditLocation']>;
-    const editLocation = {unitId: 'budget-probe', sheetId: 'detail', row: 2, column: 2};
+    const editLocation = {unitId: 'budget-probe', sheetId: 'detail', row: 2, column: 2,
+        documentLayoutObject: {documentModel: {getBody: () => ({dataStream: '7\r\n'})}},
+    };
     const binding = connectNativeWorkbook({
         unitId: 'budget-probe',
         commands: {
@@ -151,7 +159,7 @@ async function nativeRoom(t: TestContext) {
             },
         },
         editor: {
-            getEditLocation: () => editLocation as EditLocation,
+            getEditLocation: () => editLocation as unknown as EditLocation,
             isVisible: () => ({visible: draftOpen, unitId: 'budget-probe', eventType: 4}),
             updateEditLocation: (row, column) => { Object.assign(editLocation, {row, column}); },
             refreshEditCellPosition() {},
@@ -161,8 +169,8 @@ async function nativeRoom(t: TestContext) {
             return cell ? {number: cell.v} : null;
         },
         replace(next) { displayed = next; replacements++; },
-        onDraftConflict: () => { conflicts++; },
-    }, {session: async () => ({endpoint: `ws://127.0.0.1:${address.port}`, token: 'fixture', generation: 2, mode: 'write'})});
+        onDraftConflict: text => { conflicts++; recovered = text; },
+    }, {onProgress: (state, count) => progress.push([state.seq, count]), session: async () => ({endpoint: `ws://127.0.0.1:${address.port}`, token: 'fixture', generation: 2, mode: 'write'})});
     t.after(() => {
         binding.dispose();
         for (const connection of peer.clients) connection.terminate();
@@ -170,7 +178,10 @@ async function nativeRoom(t: TestContext) {
     });
     await waitFor(() => replacements > 0);
     return {
-        messages, client: binding.client, conflicts: () => conflicts,
+        progress, ack(seq: number) {
+            socket.send(JSON.stringify({type: 'ack', receipt: {command_id: messages[0].intent.command_id, seq}}));
+        },
+        messages, client: binding.client, conflicts: () => conflicts, recovered: () => recovered,
         displayed: () => displayed,
         edit(row: number, value: number) {
             const mutation = {id: SetRangeValuesMutation.id, type: CommandType.MUTATION, params: {
@@ -226,6 +237,15 @@ test('rejects a positional edit based on an optimistic insertion, then writes ag
     assert.deepEqual(room.messages[1].intent.commands, [edit]);
 });
 
+test('reports the confirmed marker and clears pending after ack then pointwise delta', async t => {
+    const room = await nativeRoom(t);
+    room.edit(2, 7);
+    await waitFor(() => room.messages.length === 1);
+    room.ack(1);
+    await room.delta(room.messages[0].intent.commands);
+    assert.deepEqual(room.progress.slice(-2), [[0, 1], [1, 0]]);
+});
+
 test('moves a live draft across ordered axis edits and cancels it when its cell disappears', async t => {
     const room = await nativeRoom(t);
     room.openDraft(2);
@@ -238,6 +258,7 @@ test('moves a live draft across ordered axis edits and cancels it when its cell 
     await room.delta([{kind: 'delete_column', sheet_id: 'detail', column: 5, count: 2}]);
     assert.equal(room.draftOpen(), false);
     assert.equal(room.conflicts(), 1);
+    assert.equal(room.recovered(), '7');
 });
 
 test('discards a retained editor draft when a reconnect cannot recover row history', {timeout: 5000}, async t => {
@@ -247,6 +268,7 @@ test('discards a retained editor draft when a reconnect cannot recover row histo
     room.commitDraft(8);
     assert.equal(room.draftOpen(), false);
     assert.equal(room.conflicts(), 1);
+    assert.equal(room.recovered(), '7');
     room.openDraft(3);
     room.commitDraft(9);
     await waitFor(() => room.messages.length > 0);

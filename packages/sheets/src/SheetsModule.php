@@ -14,6 +14,7 @@ use Packman\Plugins\Laravel\PluginRegistrar;
 use Vaulter\Documents\Contracts\DocumentType;
 use Vaulter\Documents\Events\Documents\DocumentContentUpdated;
 use Vaulter\Documents\Events\Revisions\DocumentRestored;
+use Vaulter\Drive\Contracts\DriveExtension;
 use Vaulter\Events\Outbox\OutboxConsumer;
 use Vaulter\Modules\Activation;
 use Vaulter\Modules\ModuleId;
@@ -21,6 +22,7 @@ use Vaulter\Modules\PluginModuleSpec;
 use Vaulter\Modules\WithModuleRuntime;
 use Vaulter\Sheets\Console\RecoverWorkbookJobs;
 use Vaulter\Sheets\Console\WorkbookSchedule;
+use Vaulter\Sheets\Operations\DriveWorkbookReviewSource;
 use Vaulter\Sheets\Projections\PublishCellProjection;
 use Vaulter\Sheets\Schema\SheetsSchema;
 use Vaulter\Sheets\Schema\SheetsSchemaSets;
@@ -80,7 +82,7 @@ final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSche
     /** @return array<string, string> */
     public function requires(): array
     {
-        return ['core' => '^1.0', 'documents' => '^1.0', 'media' => '^1.0'];
+        return ['core' => '^1.0', 'drive' => '^1.0', 'documents' => '^1.0', 'media' => '^1.0'];
     }
 
     public function migrationPath(): string
@@ -112,6 +114,12 @@ final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSche
     public function slotContributions(): array
     {
         return [
+            [
+                'slot' => DriveExtension::class,
+                'id' => 'sheets.review-source',
+                'implementation' => DriveWorkbookReviewSource::class,
+                'key' => DriveWorkbookReviewSource::class,
+            ],
             ['slot' => OutboxConsumer::class, 'id' => PublishCellProjection::ID, 'implementation' => PublishCellProjection::class],
             [
                 'slot' => DocumentType::class,

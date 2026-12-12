@@ -311,3 +311,222 @@ test('opens and saves a CAS-offloaded workbook larger than 512 KB', async ({ pag
   const afterMeta = await storageAfter.json()
   expect(afterMeta.storage).toBe('media_blob')
 })
+
+test('calculation contract rejects typed conflicts and renders freshly calculated totals', async ({ page }) => {
+  const fixture = JSON.parse(readFileSync(new URL('../../packages/runtime/tests/fixtures/calculation-contract.json', import.meta.url), 'utf8'))
+  const price = JSON.parse(readFileSync(new URL('../../packages/runtime/tests/fixtures/apply-request.json', import.meta.url), 'utf8')).commands[0]
+  await installCanvasTextObserver(page)
+  const id = await createWorkbook(page, { calculation_fixture: true })
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+  const url = `/api/vaulter-sheets/v1/workbooks/${id}`
+  const head = await page.request.get(url)
+  const { data } = await head.json()
+  expect(data.marker.sha256).toBe(fixture.base_sha256)
+  expect(data.workbook.native.sheets.summary.cellData[1][1].v).toBe(fixture.stale_summary)
+  expect((await readRange(page, id, 'detail', 'A5:F5')).map(cell => cell.value)).toEqual(fixture.calculated)
+  expect((await readRange(page, id, 'summary', 'B2'))[0]?.value).toBe(35)
+
+  const etag = head.headers().etag
+  for (const [index, mismatch] of fixture.mismatches.entries()) {
+    const edit = structuredClone(fixture.typed_edit)
+    edit.expected[0][index] = mismatch
+    const plan = {
+      command_id: 'typed-conflict-' + index, expected_generation: data.marker.generation,
+      policy: 'exact_base', commands: [price, edit],
+    }
+    const conflict = await page.evaluate(async ({ url, etag, plan }) => {
+      const response = await fetch(url + '/commands', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'If-Match': etag }, body: JSON.stringify(plan),
+      })
+      return { status: response.status, code: (await response.json()).data.error.code }
+    }, { url, etag, plan })
+    expect(conflict).toEqual({ status: 409, code: 'version_conflict' })
+    const unchanged = await page.request.get(url)
+    expect(unchanged.headers().etag).toBe(etag)
+    expect((await unchanged.json()).data).toEqual(data)
+  }
+
+  const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+  await canvas.click({ position: { x: 266, y: 80 } })
+  const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+  await page.keyboard.type(String(price.value))
+  await page.keyboard.press('Enter')
+  const response = await save
+  expect(response.status()).toBe(200)
+  expect(response.request().postDataJSON().commands).toEqual([fixture.format_edit, price])
+  expect((await response.json()).data.marker).toEqual({
+    generation: data.marker.generation, position: data.marker.position + 1, sha256: fixture.formatted_sha256,
+  })
+  await expect(page.getByText('Workbook saved')).toBeVisible()
+  for (const [sheet, address] of [['detail', 'D3'], ['summary', 'B2']]) {
+    const value = fixture.expected[sheet]
+    expect((await readRange(page, id, sheet, address))[0]?.value).toBe(value)
+    if (sheet === 'summary') await page.getByRole('tab', { name: 'Summary' }).click()
+    await page.waitForFunction(text => (window as unknown as { __canvasTexts: string[] }).__canvasTexts.includes(text),
+      value.toFixed(2), { timeout: 10_000 })
+  }
+
+  await page.getByRole('tab', { name: 'Detail' }).click()
+  await canvas.click({ position: { x: 90, y: 128 } })
+  const paste = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+  await dispatchPaste(page, { plain: 'typed\t1\t2\t3\t4\t5' })
+  const pasted = await paste
+  expect(pasted.request().postDataJSON().commands[0]).toMatchObject({
+    kind: 'set_values', row: 5, column: 1, expected: fixture.typed_edit.expected,
+  })
+  expect(pasted.status()).toBe(200)
+  expect((await readRange(page, id, 'detail', 'A5:F5')).map(cell => cell.value)).toEqual(['typed', 1, 2, 3, 4, 5])
+})
+
+for (const replacement of [5, 8]) {
+  test(`replaces a formula with the literal ${replacement} without committing the cached result first`, async ({ page }) => {
+    const id = await createWorkbook(page, { calculation_fixture: true })
+    await page.goto(`/?node=${id}`)
+    await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+    const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+    await canvas.click({ position: { x: 266, y: 128 } })
+    const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+    await page.keyboard.type(String(replacement))
+    await page.keyboard.press('Enter')
+    const response = await save
+    expect(response.status()).toBe(200)
+    const writes = response.request().postDataJSON().commands.filter((command: { kind: string }) => command.kind !== 'set_format')
+    expect(writes).toEqual([{
+      kind: 'set_number', sheet_id: 'detail', row: 5, column: 3, expected: { formula: '=2+3' }, value: replacement,
+    }])
+    const [cell] = await readRange(page, id, 'detail', 'C5')
+    expect(cell).toMatchObject({ value: replacement, formula: null })
+  })
+}
+
+test('pasting over adjacent formulas sends one write with both source preconditions', async ({ page }) => {
+  const id = await createWorkbook(page)
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+  const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+  await canvas.click({ position: { x: 354, y: 56 } })
+  const writes: unknown[] = []
+  page.on('request', request => {
+    if (request.url().endsWith('/commands') && request.method() === 'POST') writes.push(request.postDataJSON().commands)
+  })
+  const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+  await dispatchPaste(page, { plain: '8\n9' })
+  const response = await save
+  expect(response.status()).toBe(200)
+  await expect(page.getByText('Workbook saved')).toBeVisible()
+  expect((await readRange(page, id, 'detail', 'D2:D3')).map(cell => cell.value)).toEqual([8, 9])
+  expect((await readRange(page, id, 'summary', 'B2'))[0]?.value).toBe(17)
+  expect(writes).toEqual([[{
+    kind: 'set_values', sheet_id: 'detail', row: 2, column: 4,
+    expected: [[{ formula: '=B2*C2' }], [{ formula: '=B3*C3' }]],
+    values: [[{ number: 8 }], [{ number: 9 }]],
+  }]])
+})
+
+for (const [row, expected] of [[2, { formula: '=B2*C2' }], [5, null]] as const) {
+  test(`typing a formula on D${row} sends its source once`, async ({ page }) => {
+    const id = await createWorkbook(page)
+    await page.goto(`/?node=${id}`)
+    await expect(page.getByRole('tab', { name: 'Detail' })).toBeVisible({ timeout: 20_000 })
+    const canvas = page.locator('canvas[id^="univer-sheet-main-canvas"]').first()
+    await canvas.click({ position: { x: 354, y: 56 + 24 * (row - 2) } })
+    const save = page.waitForResponse(res => res.url().endsWith('/commands') && res.request().method() === 'POST')
+    await page.keyboard.type('=3+8')
+    await page.keyboard.press('Enter')
+    const response = await save
+    expect(response.status()).toBe(200)
+    const writes = response.request().postDataJSON().commands.filter((command: { kind: string }) => command.kind !== 'set_format')
+    expect(writes).toEqual([{ kind: 'set_formula', sheet_id: 'detail', row, column: 4, expected, formula: '=3+8' }])
+    const [cell] = await readRange(page, id, 'detail', 'D' + row)
+    expect(cell).toMatchObject({ value: 11, formula: '=3+8' })
+  })
+}
+
+async function selectDetailRange(page: Page, range: string) {
+  await page.locator('[data-range-address]').fill(range)
+  await page.locator('[data-range-address]').press('Enter')
+  await expect(page.locator('[data-range-status]')).toContainText('detail!' + range)
+}
+
+test('navigates and filters locally, rejects a partial paste and restores the active range', async ({page}) => {
+  const id = await createWorkbook(page, {column_count: 10, range_fixture: true})
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
+  const requests: string[] = []
+  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/commands')) requests.push(req.postData() ?? '') })
+  await selectDetailRange(page, 'A2:A3')
+  await page.locator('[data-range-filter]').fill('Гру')
+  await page.locator('[data-range-filter]').press('Enter')
+  const result = page.locator('[data-filter-results]').getByRole('button', {name: /A3.*Груши/})
+  await result.press('Enter')
+  await expect(page.locator('[data-range-status]')).toContainText('detail!A3')
+  await page.getByRole('button', {name: 'Back to selection'}).press('Enter')
+  await expect(page.locator('[data-range-status]')).toContainText('detail!A2:A3')
+  await selectDetailRange(page, 'E2')
+  await dispatchPaste(page, {plain: '8\t9'})
+  await expect(page.locator('[data-range-error]')).toContainText('Unmerge')
+  expect(requests).toEqual([])
+  expect((await readRange(page, id, 'detail', 'E2'))[0]?.value ?? null).toBeNull()
+  await selectDetailRange(page, 'J2')
+  await dispatchPaste(page, {plain: '8\t9'})
+  await expect(page.locator('[data-range-error]')).toContainText('fit the sheet')
+  expect(requests).toEqual([])
+  expect((await readRange(page, id, 'detail', 'J2'))[0]?.value ?? null).toBeNull()
+  await selectDetailRange(page, 'I2')
+  const saved = page.waitForResponse(r => r.url().endsWith('/commands') && r.request().method() === 'POST')
+  await dispatchPaste(page, {plain: '8\t9'})
+  expect((await saved).ok()).toBeTruthy()
+  expect(requests).toHaveLength(1)
+  expect(JSON.parse(requests[0]).commands).toMatchObject([{kind: 'set_values', row: 2, column: 9}])
+  await selectDetailRange(page, 'I2:J2')
+  await page.reload()
+  await expect(page.locator('[data-range-status]')).toContainText('detail!I2:J2', {timeout: 20_000})
+  expect((await readRange(page, id, 'detail', 'I2:J2')).map(c => c.value)).toEqual([8, 9])
+})
+
+test('keeps hidden columns and the hidden fill source out of range actions', async ({page}) => {
+  const id = await createWorkbook(page, {range_fixture: true, hidden_fixture: true})
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
+  const writes: string[] = []
+  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/commands')) writes.push(req.postData() ?? '') })
+  const error = page.locator('[data-range-error]')
+  await selectDetailRange(page, 'A2')
+  await dispatchPaste(page, {plain: 'changed\t99\t5'})
+  await expect(error).toContainText('Row 2, column 2')
+  await selectDetailRange(page, 'C2')
+  await page.getByRole('button', {name: 'Sort table ascending'}).press('Enter')
+  await expect(error).toContainText('hidden or protected')
+  await selectDetailRange(page, 'B2:B3')
+  await page.locator('[data-range-filter]').fill('2')
+  await page.locator('[data-range-filter]').press('Enter')
+  await expect(error).toContainText('visible column')
+  await expect(page.locator('[data-filter-results]')).toHaveCount(0)
+  await selectDetailRange(page, 'A6:A7')
+  await page.locator('[data-fill-down]').press('Enter')
+  await expect(error).toContainText('visible source')
+  expect(writes).toEqual([])
+  expect((await readRange(page, id, 'detail', 'A2:C2')).map(c => c.value)).toEqual(['Яблоки', 2, 10])
+  expect((await readRange(page, id, 'detail', 'A7'))[0]?.value ?? null).toBeNull()
+})
+
+test('sorts the shared table by price and keeps the selected record', async ({page}) => {
+  const id = await createWorkbook(page, {range_fixture: true})
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
+  await selectDetailRange(page, 'C2')
+  const saved = page.waitForResponse(r => r.url().endsWith('/commands') && r.request().method() === 'POST')
+  await page.getByRole('button', {name: 'Sort table ascending'}).press('Enter')
+  const response = await saved
+  expect(response.ok()).toBeTruthy()
+  expect(response.request().postDataJSON().commands).toEqual([
+    {kind: 'sort_table', sheet_id: 'detail', table_id: 'items', column_id: 'price', direction: 'asc'},
+  ])
+  await expect(page.locator('[data-range-status]')).toContainText('detail!C3')
+  const records = await readRange(page, id, 'detail', 'A2:D3')
+  expect(records.map(cell => cell.value)).toEqual(['Груши', 3, 5, 15, 'Яблоки', 2, 10, 20])
+  expect(records[3]?.formula).toBe('=B2*C2')
+  expect(records[7]?.formula).toBe('=B3*C3')
+  expect((await readRange(page, id, 'summary', 'B2'))[0]?.value).toBe(35)
+})

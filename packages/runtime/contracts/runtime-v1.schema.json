@@ -473,6 +473,11 @@
         }
       }
     },
+    "positionedReadback": {
+      "$ref": "#/$defs/readback",
+      "description": "A dense or sparse read cell is calculated at base.position. Candidate checks have no committed position.",
+      "required": ["calculated_position"]
+    },
     "readResponse": {
       "type": "object", "additionalProperties": false,
       "required": ["version", "request_id", "ok", "operation", "base_sha256", "calculation", "data"],
@@ -486,7 +491,7 @@
               "type": "array",
               "items": {
                 "type": "object", "additionalProperties": false, "required": ["sheet_id", "range", "cells"],
-                "properties": {"sheet_id": {"$ref": "#/$defs/id"}, "range": {"type": "string"}, "cells": {"type": "array", "items": {"$ref": "#/$defs/readback"}}}
+                "properties": {"sheet_id": {"$ref": "#/$defs/id"}, "range": {"type": "string"}, "cells": {"type": "array", "items": {"$ref": "#/$defs/positionedReadback"}}}
               }
             }
           }

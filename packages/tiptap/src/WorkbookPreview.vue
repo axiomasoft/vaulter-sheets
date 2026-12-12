@@ -6,6 +6,7 @@ const props = defineProps({
   target: {type: Object as () => WorkbookReferenceTarget | null, default: null},
   invalid: {type: Boolean, default: false},
   readRange: {type: Function as unknown as () => WorkbookRangeReader | undefined, default: undefined},
+  navigate: {type: Function as unknown as () => ((current: () => boolean) => Promise<boolean>) | undefined, default: undefined},
   refreshIntervalMs: {type: Number, default: 0},
   refreshTrigger: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
   accessRevision: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
@@ -20,6 +21,8 @@ const title = ref('')
 const cells = ref<WorkbookCell[]>([])
 const staleReason = ref<WorkbookStaleReason>()
 const resultPinned = ref(false)
+const calculatedPosition = ref<number>()
+const calculationError = ref(false)
 const resultRevisionId = ref<string>()
 let requestVersion = 0
 let pollTimer: ReturnType<typeof setInterval> | undefined
@@ -72,6 +75,8 @@ function formatCell(cell: WorkbookCell | undefined): string {
 function clearPreview(nextState: 'loading' | 'stale' | 'unavailable') {
   title.value = ''
   cells.value = []
+  calculatedPosition.value = undefined
+  calculationError.value = false
   if (nextState !== 'stale') staleReason.value = undefined
   resultPinned.value = false
   resultRevisionId.value = undefined
@@ -103,6 +108,13 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
       emit('refresh', {target, result, trigger})
       return
     }
+    if (target.kind === 'semantic' && target.sheetId && target.revisionId
+      && (result.pinned !== true || result.revisionId !== target.revisionId)) {
+      clearPreview('unavailable')
+      return
+    }
+    calculatedPosition.value = result.calculatedPosition
+    calculationError.value = result.calculationState === 'error'
     staleReason.value = undefined
     title.value = result.title ?? ''
     cells.value = result.cells
@@ -113,6 +125,17 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
   } catch {
     if (current !== requestVersion) return
     clearPreview('unavailable')
+  }
+}
+
+async function openSource() {
+  const request = ++requestVersion
+  const current = () => request === requestVersion
+  try {
+    const allowed = await props.navigate?.(current)
+    if (!allowed && current()) clearPreview('unavailable')
+  } catch {
+    if (current()) clearPreview('unavailable')
   }
 }
 
@@ -190,7 +213,13 @@ defineExpose({refresh, state})
   >
     <template v-if="state === 'ready'">
       <span class="workbook-reference-preview__header">
+        <span v-if="target?.kind === 'semantic'" data-workbook-mode :data-calculated-position="calculatedPosition">
+          {{ isPinned ? 'Pinned revision' : 'Current workbook' }}
+          <span v-if="isPinned">{{ revisionId }}</span>
+          <span v-if="calculationError" role="alert">Calculation error</span>
+        </span>
         <span v-if="title" class="workbook-reference-preview__title" data-workbook-title>{{ title }}</span>
+        <button v-if="navigate" type="button" data-workbook-open @click="openSource">Open source</button>
         <button type="button" class="workbook-reference-preview__refresh" data-workbook-refresh aria-label="Refresh" @click="refresh('manual')">↻</button>
       </span>
       <span class="workbook-reference-preview__sr" data-workbook-values>{{ summaryValues }}</span>

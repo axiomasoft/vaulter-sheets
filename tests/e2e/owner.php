@@ -18,7 +18,7 @@ use Vaulter\Drive\Data\UploadSource;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\VaulterDriveServiceProvider;
 use Vaulter\Media\VaulterMediaServiceProvider;
-use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Tests\CalculationFixture;
 use Vaulter\Sheets\VaulterSheetsServiceProvider;
 use Vaulter\Testing\Fixtures\TestUser;
 use Vaulter\Testing\Support\SuiteDatabaseConnection;
@@ -50,6 +50,10 @@ $configure = static function (Laravel $app) use ($realtime, $suiteDatabaseEnv): 
         $app['config']->set('vaulter-sheets.exchange.formats', $formats);
     }
     if ($realtime) {
+        if ($bench = getenv('SHEETS_BENCH_DIR')) {
+            $app['config']->set('vaulter-media.disk', 'local');
+            $app['config']->set('filesystems.disks.local.root', $bench.'/media');
+        }
         $app['config']->set('vaulter.modules.collaboration', true);
         $app['config']->set('vaulter.modules.sheets-realtime', true);
         $app['config']->set('vaulter-collaboration.hub.issuer', 'http://localhost');
@@ -125,11 +129,15 @@ $fixtureActor = (new TestUser)->forceFill(['id' => $actorId]);
 $app['config']->set('auth.guards.sanctum', ['driver' => 'session', 'provider' => 'users']);
 Auth::setUser($fixtureActor);
 Auth::guard('sanctum')->setUser($fixtureActor);
+if ($realtime && getenv('SHEETS_BENCH_DIR')) {
+    require dirname(__DIR__, 2).'/bench/probes/office/owner.php';
+}
 Route::get('/api/test/ready', static fn () => response()->json(['ready' => true]));
 Route::post('/api/test/workbooks', static function (Request $request) use ($realtime) {
     $handle = DriveTestHelpers::drive();
-    $fixture = json_decode(file_get_contents(dirname(__DIR__, 2).'/packages/runtime/tests/fixtures/apply-request.json'), true)['workbook'];
-    $fixture['profile'] = WorkbookCodec::profile();
+    $fixture = $request->boolean('calculation_fixture')
+        ? CalculationFixture::load()['book']
+        : json_decode(file_get_contents(dirname(__DIR__, 2).'/packages/runtime/tests/fixtures/apply-request.json'), true)['workbook'];
     $rowCount = $request->integer('row_count');
     $columnCount = $request->integer('column_count');
     if ($rowCount > 0 && isset($fixture['native']['sheets']['detail'])) {
@@ -144,12 +152,36 @@ Route::post('/api/test/workbooks', static function (Request $request) use ($real
             'v' => str_repeat('large-cell ', 50_000),
         ];
     }
+    if ($request->boolean('reconcile_fixture') || $request->boolean('range_fixture')) {
+        $fixture['tables'] = [[
+            'table_id' => 'items', 'sheet_id' => 'detail', 'header_row' => 1,
+            'columns' => [['column_id' => 'item', 'column' => 1], ['column_id' => 'price', 'column' => 3]],
+            'rows' => [['row_id' => 'apples', 'row' => 2], ['row_id' => 'pears', 'row' => 3]],
+        ]];
+    }
+    if ($request->boolean('range_fixture')) {
+        $fixture['tables'][0]['columns'] = [
+            ['column_id' => 'item', 'column' => 1], ['column_id' => 'quantity', 'column' => 2],
+            ['column_id' => 'price', 'column' => 3], ['column_id' => 'total', 'column' => 4],
+        ];
+        $fixture['native']['sheets']['detail']['mergeData'] = [[
+            'startRow' => 1, 'endRow' => 1, 'startColumn' => 5, 'endColumn' => 6,
+        ]];
+        if ($request->boolean('hidden_fixture')) {
+            $fixture['native']['sheets']['detail']['columnData'][1] = ['hd' => 1];
+            $fixture['native']['sheets']['detail']['rowData'][5] = ['hd' => 1];
+            $fixture['native']['sheets']['detail']['cellData'][5][0] = ['t' => 1, 'v' => 'Hidden source'];
+        }
+    }
     if ($realtime) {
         $fixture['tables'] = [[
             'table_id' => 'items', 'sheet_id' => 'detail', 'header_row' => 1,
             'columns' => [['column_id' => 'price', 'column' => 3], ['column_id' => 'sum', 'column' => 4]],
             'rows' => [['row_id' => 'apples', 'row' => 2], ['row_id' => 'pears', 'row' => 3]],
         ]];
+    }
+    if ($realtime && getenv('SHEETS_BENCH_DIR') && $request->has('bench_cells')) {
+        $fixture = officeBenchmarkBook($fixture, $request);
     }
     $actor = DriveTestHelpers::actor($handle, 1);
     $name = 'Browser workbook '.Str::uuid();

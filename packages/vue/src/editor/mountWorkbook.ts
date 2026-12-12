@@ -4,12 +4,13 @@ import '@univerjs/docs-ui/lib/index.css'
 import '@univerjs/sheets-ui/lib/index.css'
 import '@univerjs/sheets-formula-ui/lib/index.css'
 import '@univerjs/sheets-numfmt-ui/lib/index.css'
-import { htmlClipboardValues } from './cellCommands'
+import { checkRectangle, fillDownCommands, parseAddress, selectionTable, type LocalMatch } from './rangeActions'
 import {
   CanceledError,
   CellValueType,
   CommandType,
   ICommandService,
+  IUniverInstanceService,
   LocaleType,
   mergeLocales,
   RedoCommandId,
@@ -22,7 +23,7 @@ import {
 import { FUniver } from '@univerjs/core/facade'
 import { UniverDocsPlugin } from '@univerjs/docs'
 import { UniverDocsUIPlugin } from '@univerjs/docs-ui'
-import { UniverFormulaEnginePlugin } from '@univerjs/engine-formula'
+import { FormulaDataModel, UniverFormulaEnginePlugin } from '@univerjs/engine-formula'
 import { UniverRenderEnginePlugin } from '@univerjs/engine-render'
 import {
   AddWorksheetMergeAllCommand,
@@ -34,6 +35,8 @@ import {
   ClearSelectionAllCommand,
   ClearSelectionContentCommand,
   ClearSelectionFormatCommand,
+  COMMAND_LISTENER_VALUE_CHANGE,
+  getValueChangedEffectedRange,
   InsertColAfterCommand,
   InsertColBeforeCommand,
   InsertColByRangeCommand,
@@ -170,11 +173,13 @@ import type {
   WorkbookPresenceSelection,
   WorkbookRoomSession,
   WorkbookSelectionPayload,
+  WorkbookSelectionRange,
 } from '../api/workbooks'
 import {
   cellCommands,
   cellContent,
   clipboardValues,
+  htmlClipboardValues,
   numfmtMutationToCommands,
   resolveTableSelection,
   setFormatCommandsFromCellValues,
@@ -185,10 +190,11 @@ export interface MountedRealtimeOptions {
   session: () => Promise<WorkbookRoomSession>
   user?: WorkbookPresence['user']
   onState?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
+  onProgress?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
   onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void
   onAwareness?: (peers: readonly WorkbookPresence[]) => void
-  onDraftConflict?: () => void
-  onConflict?: (code: string) => void
+  onDraftConflict?: (text?: string) => void
+  onConflict?: (code: string, draft?: string) => void
 }
 
 export interface MountWorkbookOptions {
@@ -198,6 +204,7 @@ export interface MountWorkbookOptions {
   locale?: WorkbookLocale
   allowedCommands?: () => readonly string[]
   onSelectionChange?: (payload: WorkbookSelectionPayload) => void
+  onEditFeedback?: (reason: string) => void
   pendingCellKeys?: () => ReadonlySet<string>
   realtime?: MountedRealtimeOptions
 }
@@ -208,6 +215,10 @@ export interface MountedWorkbook {
   dispose(): void
   selectedRow(): {sheet_id: string; row: number} | undefined
   getSelection?(): WorkbookSelectionPayload | undefined
+  navigate?(sheetId: string | undefined, address: string, focus?: boolean): boolean
+  fillDown?(): Command[]
+  filterRows?(text: string): LocalMatch[]
+  sortTable?(direction: 'asc' | 'desc'): Command
   setPeerSelections?(peers: readonly WorkbookPresence[]): void
 }
 
@@ -399,11 +410,6 @@ export function mountWorkbook(
     let batchScheduled = false
     const enqueueCommands = (commands: Command[]) => {
       if (commands.length === 0) return
-      const allowed = options.allowedCommands?.()
-      if (allowed && commands.some(cmd => !allowed.includes(cmd.kind))) {
-        unsupported()
-        return
-      }
       pendingBatch.push(...commands)
       if (!batchScheduled) {
         batchScheduled = true
@@ -415,6 +421,11 @@ export function mountWorkbook(
           }
           const batch = pendingBatch
           pendingBatch = []
+          const allowed = options.allowedCommands?.()
+          if (allowed && batch.some(cmd => !allowed.includes(cmd.kind))) {
+            unsupported()
+            return
+          }
           changed(batch)
         })
       }
@@ -451,11 +462,17 @@ export function mountWorkbook(
       enqueueCommands(structuralMutationToCommands(command.id, params))
     }) : undefined
 
-    const changes = !options.realtime ? api.addEvent(api.Event.SheetValueChanged, ({effectedRanges}) => {
-      if (syncing || !editable()) return
+    // SheetValueChanged drops execution flags. Use its range resolver directly
+    // so the engine's local formula updates cannot become a second user write.
+    const instances = injector.get(IUniverInstanceService)
+    const changes = !options.realtime ? commandService.onCommandExecuted((command, flags) => {
+      if (syncing || !editable() || (flags?.onlyLocal && flags.fromFormula)
+        || !COMMAND_LISTENER_VALUE_CHANGE.includes(command.id)) return
       try {
-        const commands = effectedRanges.flatMap(range => {
-          const sheet = range.getSheetId()
+        const commands = getValueChangedEffectedRange(instances, command).flatMap(({unitId, subUnitId: sheet, range: bounds}) => {
+          if (unitId !== workbook.getId()) return []
+          const range = workbook.getSheetBySheetId(sheet)?.getRange(bounds)
+          if (!range) return []
           const row = range.getRow()
           const column = range.getColumn()
           const after = range.getCellDataGrid().map(items => items.map(cell => cellContent(cell || null)))
@@ -508,6 +525,109 @@ export function mountWorkbook(
       }
     })
 
+    function navigate(sheetId: string | undefined, address: string, focus = true): boolean {
+      const bounds = parseAddress(address)
+      const sheet = sheetId ? workbook.getSheetBySheetId(sheetId) : workbook.getActiveSheet()
+      if (!sheet || !bounds || workbook.isCellEditing()
+        || bounds.endRow > sheet.getMaxRows() || bounds.endColumn > sheet.getMaxColumns()) return false
+      if (workbook.getActiveSheet().getSheetId() !== sheet.getSheetId()) workbook.setActiveSheet(sheet)
+      const targetWorkbook = workbook
+      const row = bounds.startRow - 1
+      const column = bounds.startColumn - 1
+      sheet.setActiveRange(sheet.getRange(row, column,
+        bounds.endRow - row, bounds.endColumn - column))
+      // Defer scrollToCell when navigating before Univer finishes attaching render controllers.
+      try {
+        sheet.scrollToCell(row, column)
+      } catch {
+        requestAnimationFrame(() => {
+          if (!disposed && workbook === targetWorkbook && workbook.getActiveSheet().getSheetId() === sheet.getSheetId()) {
+            try { sheet.scrollToCell(row, column) } catch {}
+          }
+        })
+      }
+      if (focus) element.focus({preventScroll: true})
+      emitSelection()
+      return true
+    }
+
+    function selectedRange(): WorkbookSelectionRange {
+      const selection = getSelectionPayload()
+      if (!selection?.range || selection.ranges.length !== 1) throw new Error('Select a single range first.')
+      return selection.range
+    }
+
+    function writable(row: number, column: number, height: number, width: number) {
+      if (!editable() || workbook.isCellEditing()) throw new Error('Finish the current edit before changing a range.')
+      const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      const permission = sheet.getWorksheetPermission()
+      const spills = injector.get(FormulaDataModel).getArrayFormulaCellData()[workbook.getId()]?.[sheet.getSheetId()]
+      checkRectangle(row, column, height, width, sheet.getMaxRows(), sheet.getMaxColumns(), (r, c) =>
+        model.getRowVisible(r) && model.getColVisible(c) && permission.canEditCell(r, c)
+        && (spills?.[r]?.[c] == null || !!sheet.getRange(r, c).getFormula()))
+      if (sheet.getMergeData().some(merge => {
+        const bounds = merge.getRange()
+        return bounds.startRow < row + height && bounds.endRow >= row
+          && bounds.startColumn < column + width && bounds.endColumn >= column
+      })) throw new Error('Unmerge the target range before changing its values.')
+    }
+
+    function fillDown(): Command[] {
+      const range = selectedRange()
+      if (options.realtime) throw new Error('Fill down requires snapshot editing.')
+      const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      if (!model.getRowVisible(range.start_row - 1) || !model.getColVisible(range.start_column - 1)) {
+        throw new Error('Select a visible source cell to fill down.')
+      }
+      writable(range.start_row, range.start_column - 1, range.end_row - range.start_row, 1)
+      return fillDownCommands(range, (r, c) => cellContent(sheet.getRange(r - 1, c - 1).getCellData()),
+        (formula, offset) => api.getFormula().moveFormulaRefOffset(formula, 0, offset))
+    }
+
+    // Display a local result list. Do not write hidden-row metadata into shared snapshots.
+    function filterRows(text: string): LocalMatch[] {
+      const range = selectedRange()
+      const table = selectionTable(currentSnapshot.tables, range)
+      const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      if (!model.getColVisible(range.start_column - 1)) throw new Error('Select a visible column to filter.')
+      if (table ? table.rows.length > 10_000 : range.end_row - range.start_row >= 10_000) {
+        throw new Error('Select up to 10,000 rows to filter.')
+      }
+      const rows = table ? table.rows.map(item => item.row).sort((a, b) => a - b)
+        : Array.from({length: range.end_row - range.start_row + 1}, (_, i) => range.start_row + i)
+      const matches: LocalMatch[] = []
+      const needle = text.trim().toLocaleLowerCase()
+      const letters = range.a1.match(/^[A-Z]+/)?.[0]
+      if (!letters) throw new Error('Select a column to filter.')
+      for (const row of rows) {
+        if (!model.getRowVisible(row - 1)) continue
+        const display = sheet.getRange(row - 1, range.start_column - 1).getDisplayValue()
+        if (display.toLocaleLowerCase().includes(needle)) {
+          matches.push({sheetId: range.sheet_id, address: letters + row, display})
+        }
+      }
+      return matches
+    }
+
+    function sortTable(direction: 'asc' | 'desc'): Command {
+      const range = selectedRange()
+      const table = selectionTable(currentSnapshot.tables, range)
+      const column = table?.columns.find(c => c.column === range.start_column)
+      if (!editable() || options.realtime || !table || !column) throw new Error('Select a column of an editable table.')
+      const sheet = workbook.getActiveSheet()
+      const model = sheet.getSheet()
+      const permission = sheet.getWorksheetPermission()
+      if (table.columns.some(c => !model.getColVisible(c.column - 1))
+        || table.rows.some(({row}) => !model.getRowVisible(row - 1)
+          || table.columns.some(c => !permission.canEditCell(row - 1, c.column - 1)))) {
+        throw new Error('The table contains hidden or protected cells. The row order was left unchanged.')
+      }
+      return {kind: 'sort_table', sheet_id: table.sheet_id, table_id: table.table_id, column_id: column.column_id, direction}
+    }
+
     const paste = (event: ClipboardEvent) => {
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target.tagName))) return
@@ -527,14 +647,19 @@ export function mountWorkbook(
           ? clipboardValues(plain)
           : (htmlClipboardValues(html) ?? (plain ? clipboardValues(plain) : null))
         if (!values) return
+        writable(row, column, values.length, values[0].length)
+        if (!options.realtime && options.allowedCommands && (values.length > 1 || values[0].length > 1)
+          && !options.allowedCommands().includes('set_values')) throw new Error('This workbook does not allow a rectangular paste.')
         const cells = values.map(items => items.map(value => ({
           v: value === null ? null : 'number' in value ? value.number : 'boolean' in value ? (value.boolean ? 1 : 0) : value.text,
           t: value === null ? null : 'number' in value ? CellValueType.NUMBER : 'boolean' in value ? CellValueType.BOOLEAN : CellValueType.STRING,
           f: null, si: null, p: null,
         })))
         sheet.getRange(row, column, cells.length, cells[0].length).setValues(cells)
-      } catch {
-        unsupported()
+        options.onEditFeedback?.('')
+      } catch (reason) {
+        if (options.onEditFeedback) options.onEditFeedback(reason instanceof Error ? reason.message : 'The paste was refused.')
+        else unsupported()
       }
     }
     element.addEventListener('paste', paste, {capture: true})
@@ -647,24 +772,28 @@ export function mountWorkbook(
               syncing = true
               try {
                 if (workbook.isCellEditing()) {
-                  rt.onDraftConflict?.()
+                  rt.onDraftConflict?.(editorBridge.getEditLocation()?.documentLayoutObject?.documentModel
+                    ?.getBody()?.dataStream?.replace(/\r\n$/, ''))
                   rt.onConflict?.('draft_conflict')
                   await workbook.abortEditingAsync()
                   if (disposed) return
                 }
+                const selected = getSelectionPayload()?.range
+                const hadFocus = element.contains(document.activeElement)
                 api.disposeUnit(workbook.getId())
                 workbook.dispose()
                 currentSnapshot = nextWb
                 native = nextWb.native as unknown as IWorkbookData
                 workbook = api.createWorkbook(structuredClone(native))
                 workbook.setEditable(editable())
+                if (selected) navigate(selected.sheet_id, selected.a1, hadFocus)
               } finally {
                 syncing = false
               }
             }
           },
-          onDraftConflict: () => {
-            rt.onDraftConflict?.()
+          onDraftConflict: text => {
+            rt.onDraftConflict?.(text)
             rt.onConflict?.('draft_conflict')
           },
           onUnsupportedMutation: () => unsupported(),
@@ -676,9 +805,16 @@ export function mountWorkbook(
               pendingCount: pending.length,
             })
           },
+          onProgress: (state, pendingCount) => {
+            rt.onProgress?.(state.workbook as unknown as Workbook, {
+              marker: state.marker,
+              pendingCount,
+            })
+          },
           onConnection: rt.onConnection,
           onAwareness: rt.onAwareness,
-          onConflict: (_intent, code) => rt.onConflict?.(code),
+          onConflict: (intent, code) => rt.onConflict?.(code,
+            JSON.stringify(intent, (key, value: unknown) => key === 'expected' ? undefined : value, 2)),
         })
         if (rt.user) realtimeBinding.updateAwareness({user: rt.user, selection: null})
       })
@@ -686,6 +822,10 @@ export function mountWorkbook(
 
     // Engine recalculation can update only cached formula values; these are never command inputs.
     return {
+      navigate,
+      fillDown,
+      filterRows,
+      sortTable,
       accept(accepted) {
         currentSnapshot = accepted
         native = accepted.native as unknown as IWorkbookData

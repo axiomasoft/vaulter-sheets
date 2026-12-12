@@ -16,6 +16,7 @@ createApp({
       visible.value ? h(VaulterSpreadsheet, {
         node: {id, abilities: {edit: !readonly}},
         readonly,
+        showExchange: params.has('exchange'),
         locale,
         onSave: () => { saved.value = true },
       }) : null,

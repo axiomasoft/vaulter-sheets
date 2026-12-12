@@ -329,3 +329,42 @@ test('a base editor keeps the fixed coordinates, which show the new cells after 
   await expect(page.locator('[data-editor]')).toContainText(canonicalRange)
   expect(await page.locator('[data-document]').innerText()).toContain('D2%3AD4')
 })
+
+test('semantic totals follow the working budget, retain the approved checkpoint and disappear together on revocation', async ({page, request}) => {
+  const {id} = await createBook(request)
+  const url = `/api/vaulter-sheets/v1/workbooks/${id}`
+  const headers = {'X-Fixture-Actor': '1', Accept: 'application/json'}
+  async function change(command_id: string, commands: unknown[]) {
+    const head = await request.get(url, {headers})
+    const update = await request.post(`${url}/commands`, {
+      headers: {...headers, 'If-Match': head.headers().etag},
+      data: {command_id, policy: 'exact_base', expected_generation: (await head.json()).data.marker.generation, commands},
+    })
+    expect(update.ok(), await update.text()).toBe(true)
+  }
+  await change('reviewed-price', [
+    {kind: 'insert_row_before', sheet_id: 'detail', row: 3, count: 1},
+    {kind: 'set_number', sheet_id: 'detail', row: 4, column: 3, expected: {number: 5}, value: 7},
+  ])
+  const pinned = await request.post(`/api/vaulter/v1/documents/${id}/revisions`, {headers, data: {label: 'Reviewed'}})
+  expect(pinned.ok(), await pinned.text()).toBe(true)
+  const revision = String((await pinned.json()).data.id)
+  await change('working-price', [{kind: 'set_number', sheet_id: 'detail', row: 4, column: 3, expected: {number: 7}, value: 8}])
+  await access(request, id, 'reader')
+  const live = `https://fixture.example/office/workbooks/${id}/tables/budget?rows=total&cols=amount&sheet=summary`
+  await page.goto(`/?actor=2&node=${id}&extension=1&insert=0&reader=api`)
+  await page.waitForFunction(() => typeof window.referenceFixture?.load === 'function')
+  await page.evaluate(hrefs => window.referenceFixture.load({
+    type: 'doc', content: hrefs.map((href, i) => ({type: 'paragraph', content: [{
+      type: 'text', text: i ? 'Reviewed' : 'Working', marks: [{type: 'link', attrs: {href}}],
+    }]})),
+  }), [live, `${live}&rev=${revision}`])
+  await expect(page.locator('[data-workbook-values]')).toHaveText(['44', '41'])
+  await expect(page.locator('[data-workbook-mode]')).toContainText(['Current workbook', 'Pinned revision'])
+  await expect(page.locator('[data-workbook-pinned]')).toHaveAttribute('data-revision-id', revision)
+  await access(request, id, 'none')
+  await page.evaluate(nodeId => window.dispatchEvent(new CustomEvent('vaulter-sheets:reference-access-changed', {detail: {nodeId}})), id)
+  await expect(page.locator('[data-workbook-unavailable]')).toHaveCount(2)
+  await expect(page.locator('[data-workbook-values]')).toHaveCount(0)
+  expect(await page.evaluate(() => window.referenceFixture.exportDocument())).toBe('Unavailable\nUnavailable')
+})

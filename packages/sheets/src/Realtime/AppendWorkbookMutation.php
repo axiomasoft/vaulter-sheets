@@ -29,6 +29,7 @@ use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
+use Vaulter\Sheets\Runtime\WireException;
 use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\StrongEtag;
 use Vaulter\Sheets\Support\WorkbookClock;
@@ -72,7 +73,7 @@ final readonly class AppendWorkbookMutation
             $content = $this->codec->decodeStored($document->content, $document->schemaVersion);
             $marker = new WorkbookMarker($document->generation, $document->stateVersion, $content->contentHash());
             try {
-                $effective = $this->rebase($db, $document, $command, $marker);
+                $effective = $this->rebase($db, $document, $command, $marker, $head);
             } catch (WorkbookProblem $problem) {
                 $this->reject($db, $scope, $id, $command, $marker, $problem);
 
@@ -200,7 +201,7 @@ final readonly class AppendWorkbookMutation
         }
     }
 
-    private function rebase(Connection $db, LockedDocumentState $document, WorkbookCommand $command, WorkbookMarker $marker): WorkbookCommand
+    private function rebase(Connection $db, LockedDocumentState $document, WorkbookCommand $command, WorkbookMarker $marker, int $head): WorkbookCommand
     {
         if ($command->policy === 'revalidate_by_id' || $command->ifMatch === $marker->etag($document->nodeId)) {
             return $command;
@@ -213,18 +214,41 @@ final readonly class AppendWorkbookMutation
             throw new WorkbookProblem('version_conflict', 409);
         }
         $items = array_map(static fn (stdClass $item): stdClass => clone $item, $command->commands);
-        $history = $this->commands($db)->where('document_id', $document->documentId)->where('generation', $document->generation)
-            ->where('state', 'committed')->whereBetween('committed_position', [$cursor + 1, $marker->position])->orderBy('committed_position')->cursor();
+        // A position is a Documents version, not a journal sequence. Join via
+        // the committed receipt and verify both orders before shifting a cell.
+        $distance = $marker->position - $cursor;
+        if ($distance > 64 || $distance > $head) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
+        }
+        $seq = $head - $distance;
+        $history = $db->table($this->schema->table('sheets_commands').' as cmd')
+            ->join($this->schema->table('sheets_realtime_links').' as link', 'link.receipt_id', '=', 'cmd.receipt_id')
+            ->join($this->schema->table('collaboration_updates').' as journal', 'journal.seq', '=', 'link.seq')
+            ->where('cmd.document_id', $document->documentId)->where('cmd.generation', $document->generation)
+            ->where('link.document_id', $document->documentId)->where('link.generation', $document->generation)
+            ->where('journal.document_id', Identity::key($document->documentId))->where('journal.generation', $document->generation)
+            ->whereColumn('link.source_position', 'cmd.committed_position')
+            ->where('cmd.state', 'committed')->whereBetween('cmd.committed_position', [$cursor + 1, $marker->position])
+            ->orderBy('cmd.committed_position')->select([
+                'cmd.id', 'cmd.receipt_id', 'cmd.evidence', 'cmd.base_position', 'cmd.committed_position',
+                'journal.seq', 'journal.update_id', 'journal.payload', 'journal.payload_raw', 'journal.sha256',
+            ])->cursor();
         foreach ($history as $row) {
-            $evidence = is_string($row->evidence ?? null) ? StrictJson::decode($row->evidence) : null;
-            if ((string) ($cursor + 1) !== self::string($row->committed_position ?? null) || !$evidence instanceof stdClass || !is_array($evidence->insertions ?? null)) {
-                throw new WorkbookProblem('version_conflict', 409);
+            try {
+                $ordered = self::orderedHistory($row, $cursor, ++$seq, $marker->generation);
+            } catch (WireException) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
             }
-            $changes = $evidence->axis_changes ?? $this->legacyAxisChanges($db, $document, $row);
-            if (!is_array($changes)) {
-                throw new WorkbookProblem('version_conflict', 409);
+            foreach ($ordered as $change) {
+                if (in_array($change->kind, ['delete_sheet', 'add_sheet', 'sort_table'], true)) {
+                    foreach ($items as $item) {
+                        if ($item->sheet_id === $change->sheet_id || $item->kind === 'set_formula') {
+                            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'target_changed']);
+                        }
+                    }
+                }
             }
-            foreach ($changes as $change) {
+            foreach (self::axisChanges($ordered) as $change) {
                 $this->shiftAxis($items, $change);
             }
             $cursor++;
@@ -268,29 +292,43 @@ final readonly class AppendWorkbookMutation
             && in_array($command->kind ?? null, ['insert_row_before', 'delete_row', 'insert_column_before', 'delete_column'], true)));
     }
 
-    /** Older receipts contain only insertions. Recover command order from the matching journal entry.
-     * @return list<stdClass>
-     */
-    private function legacyAxisChanges(Connection $db, LockedDocumentState $document, stdClass $row): array
+    /** @return list<stdClass> */
+    private static function orderedHistory(stdClass $row, int $base, int $seq, int $generation): array
     {
-        $entry = $db->table($this->schema->table('collaboration_updates'))->where('document_id', Identity::key($document->documentId))
-            ->where('generation', $document->generation)->where('update_id', $row->id)->first();
-        $bytes = $entry->payload ?? null;
-        if (is_resource($bytes)) {
-            $bytes = stream_get_contents($bytes);
+        $evidence = is_string($row->evidence ?? null) ? StrictJson::decode($row->evidence) : null;
+        $marker = $evidence instanceof stdClass ? ($evidence->marker ?? null) : null;
+        if (!$evidence instanceof stdClass || $row->update_id !== $row->id || ($evidence->receipt_id ?? null) !== $row->receipt_id
+            || !$marker instanceof stdClass || ($marker->position ?? null) !== $base + 1 || ($marker->generation ?? null) !== $generation
+            || ($evidence->seq ?? null) !== $seq || self::string($row->seq) !== (string) $seq
+            || self::string($row->base_position) !== (string) $base || self::string($row->committed_position) !== (string) ($base + 1)) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
         }
-        if (is_string($bytes) && !in_array($entry->payload_raw ?? false, [true, 1, '1', 't'], true)) {
+        $bytes = is_resource($row->payload) ? stream_get_contents($row->payload) : $row->payload;
+        if (is_string($bytes) && !in_array($row->payload_raw ?? false, [true, 1, '1', 't'], true)) {
             $bytes = base64_decode($bytes, true);
         }
-        if (!is_string($bytes) || hash('sha256', $bytes) !== ($entry->sha256 ?? null)) {
-            throw new WorkbookProblem('version_conflict', 409);
+        if (!is_string($bytes) || hash('sha256', $bytes) !== $row->sha256) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
         }
         $payload = StrictJson::decode($bytes);
-        if (!$payload instanceof stdClass || ($payload->update_id ?? null) !== $row->id || !is_array($payload->commands ?? null)) {
-            throw new WorkbookProblem('version_conflict', 409);
+        if (!$payload instanceof stdClass || ($payload->update_id ?? null) !== $row->id || ($payload->seq ?? null) !== $seq
+            || !is_array($payload->commands ?? null) || !array_is_list($payload->commands) || $payload->commands === []) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
+        }
+        foreach ($payload->commands as $item) {
+            if (!$item instanceof stdClass || !is_string($item->kind ?? null) || !is_string($item->sheet_id ?? null)) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);
+            }
+        }
+        $changes = self::axisChanges($payload->commands);
+        $insertions = array_values(array_filter($changes, static fn (stdClass $item): bool => $item->kind === 'insert_row_before'));
+        // Legacy receipts prove only row insertions. The journal supplies the other operations.
+        if (CanonicalJson::encode($evidence->insertions ?? null) !== CanonicalJson::encode($insertions)
+            || (property_exists($evidence, 'axis_changes') && CanonicalJson::encode($evidence->axis_changes) !== CanonicalJson::encode($changes))) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_mismatch']);
         }
 
-        return self::axisChanges($payload->commands);
+        return $payload->commands;
     }
 
     /** @param list<stdClass> $items */

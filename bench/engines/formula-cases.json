@@ -1,0 +1,22 @@
+{
+  "profile": "univer-oss-basic-1",
+  "origin": "Synthetic regression vectors. Expected results are reviewed examples pending an Excel recalculation.",
+  "inputs": [[2,20],[3,30]],
+  "cases": [
+    ["SUM","normal","=SUM($B$1:$B$2)",50],
+    ["SUM","boundary","=SUM($B$3:$B$4)",0],
+    ["SUM","error","=SUM(1,1/0)","#DIV/0!"],
+    ["IF","normal","=IF(A1=2,B1,B2)",20],
+    ["IF","boundary","=IF(FALSE,1/0,0)",0],
+    ["IF","error","=IF(1/0,1,2)","#DIV/0!"],
+    ["VLOOKUP","normal","=VLOOKUP(3,$A$1:$B$2,2,FALSE)",30],
+    ["VLOOKUP","boundary","=VLOOKUP(2,$A$1:$B$2,1,FALSE)",2],
+    ["VLOOKUP","error","=VLOOKUP(4,$A$1:$B$2,2,FALSE)","#N/A"],
+    ["ROUND","normal","=ROUND(2.345,2)",2.35],
+    ["ROUND","boundary","=ROUND(-2.5,0)",-3],
+    ["ROUND","error","=ROUND(1/0,2)","#DIV/0!"],
+    ["DATE","normal","=DATE(2025,1,2)",45659],
+    ["DATE","boundary","=DATE(2024,13,2)",45659],
+    ["DATE","error","=DATE(1/0,1,1)","#DIV/0!"]
+  ]
+}

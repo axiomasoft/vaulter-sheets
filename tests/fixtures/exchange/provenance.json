@@ -1,24 +1,81 @@
 {
-  "schema_version": 1,
-  "generator": "vaulter-sheets Zero-Pro OOXML & RFC-4180 fixture builder (fflate@0.8.3)",
-  "license": "Proprietary repository test fixtures",
-  "generated_from": "contracts/exchange-v1.schema.json",
+  "schema_version": 2,
   "files": [
     {
       "name": "budget-1900.xlsx",
-      "sha256": "7394c8a89d30cf7c9de8a4204c47778b92305e66f19844c8f178e542390c9d1b"
+      "sha256": "7394c8a89d30cf7c9de8a4204c47778b92305e66f19844c8f178e542390c9d1b",
+      "producer": "generator",
+      "version": "fflate 0.8.3",
+      "locale": null,
+      "source": "Vaulter Sheets Zero-Pro test builder (original repository fixture)",
+      "license": "Proprietary repository test fixture"
     },
     {
       "name": "budget-1904.xlsx",
-      "sha256": "c3f0105fd583d4a9ac8433264ded5134d03a2d51cc8acf2847de64ab7a4be86e"
+      "sha256": "c3f0105fd583d4a9ac8433264ded5134d03a2d51cc8acf2847de64ab7a4be86e",
+      "producer": "generator",
+      "version": "fflate 0.8.3",
+      "locale": null,
+      "source": "Vaulter Sheets Zero-Pro test builder (original repository fixture)",
+      "license": "Proprietary repository test fixture"
     },
     {
       "name": "budget-editable.xlsx",
-      "sha256": "4cf502ecade1892404d21a39f62774400e7bf4625f73f0520e1da8f291110edc"
+      "sha256": "4cf502ecade1892404d21a39f62774400e7bf4625f73f0520e1da8f291110edc",
+      "producer": "generator",
+      "version": "fflate 0.8.3",
+      "locale": null,
+      "source": "Vaulter Sheets Zero-Pro test builder (original repository fixture)",
+      "license": "Proprietary repository test fixture"
     },
     {
       "name": "ledger.csv",
-      "sha256": "a4bac2301f1dc5df7194f631f65f8afea6e732180f2ae6f01ddb8bdbaf684091"
+      "sha256": "a4bac2301f1dc5df7194f631f65f8afea6e732180f2ae6f01ddb8bdbaf684091",
+      "producer": "generator",
+      "version": "fflate 0.8.3",
+      "locale": null,
+      "source": "Vaulter Sheets Zero-Pro test builder (original repository fixture)",
+      "license": "Proprietary repository test fixture"
+    },
+    {
+      "name": "ledger-en.csv",
+      "sha256": "05ca76401776b91f1e25c714d4ed5f4cee86c4d59ebda9cd2bf5ca0a4407593d",
+      "producer": "generator",
+      "version": "UTF-8 text v1",
+      "locale": "en-US",
+      "source": "Handwritten Vaulter test data with Russian text and comma decimals",
+      "license": "Proprietary repository test fixture"
+    },
+    {
+      "name": "libreoffice/budget-calc.xlsx",
+      "sha256": "43088572ff260d5cfa3288d5606436c5802f8a4a0cea0e55cd0404012d91febd",
+      "producer": "LibreOffice Calc",
+      "version": "24.2.7.2 420(Build:2)",
+      "locale": "en-US",
+      "source": "Vaulter test data saved via UNO, Calc MS Excel 2007 XML filter",
+      "license": "Proprietary repository test fixture"
+    },
+    {
+      "name": "excel/CellsWithDateTimeWithLocalePrefix.xlsx",
+      "sha256": "c452f5de751b0bfb3e59cb695fa3ed3a1f9cd166f73405b527f4d60a731a9b9c",
+      "producer": "Microsoft Excel",
+      "version": "16.0300",
+      "locale": null,
+      "source": "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/TryToLoad/CellsWithDateTimeWithLocalePrefix.xlsx",
+      "license": "MIT (see excel/LICENSE)",
+      "rupBuild": "24527",
+      "evidence": "docProps/app.xml Application and AppVersion, xl/workbook.xml fileVersion. Desktop environment and OS locale unverified."
+    },
+    {
+      "name": "excel/LoadPivotTables.xlsx",
+      "sha256": "f0f762154189a6ecf425ca9c409ba5a8ea0dfc912a682965d2ad6543576eb33c",
+      "producer": "Microsoft Excel",
+      "version": "12.0000",
+      "locale": null,
+      "source": "https://github.com/ClosedXML/ClosedXML/blob/057f5976c788d97e8eac86d1a528bd5411d9386e/ClosedXML.Tests/Resource/TryToLoad/LoadPivotTables.xlsx",
+      "license": "MIT (see excel/LICENSE)",
+      "rupBuild": "4506",
+      "evidence": "docProps/app.xml Application and AppVersion, xl/workbook.xml fileVersion. Desktop environment and OS locale unverified."
     }
   ]
 }

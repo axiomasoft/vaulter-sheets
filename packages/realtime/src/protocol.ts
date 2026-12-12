@@ -4,6 +4,8 @@ export const PROTOCOL = 'univer-sheets/1';
 export const WEBSOCKET_SUBPROTOCOL = 'univer-sheets.v1';
 
 export interface WorkbookRoomSession {
+    protocol?: string;
+    version?: string;
     endpoint: string;
     token: string;
     generation: number;
@@ -179,7 +181,7 @@ export function applyDeltaPayload(base: WorkbookV2, commands: readonly Command[]
 }
 
 export function applyRoomDelta(state: WorkbookRoomState, delta: WorkbookRoomDelta): WorkbookRoomState {
-    if (state.generation !== delta.generation || state.seq !== delta.from_seq) {
+    if (state.generation !== delta.generation || delta.marker.generation !== delta.generation || state.seq !== delta.from_seq) {
         throw new Error('Incompatible workbook delta');
     }
     let current = state.workbook;

@@ -2,6 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type WorkbookV2} from '../protocol.ts';
+import {MAX_CELLS as MAX_CSV_CELLS} from './shape.ts';
 import {reconcileImportedWorkbook} from './reconcile.ts';
 import {
     ExchangeError,
@@ -12,7 +13,6 @@ import {
     type ImportResult,
 } from './types.ts';
 
-const MAX_CSV_CELLS = 250_000;
 const MAX_CSV_ROWS = 100_000;
 const MAX_CSV_COLUMNS = 1_000;
 const FORMULA_INJECTION_START = /^[=+\-@\t\r\n|\uFF1D\uFF0B\uFF0D\uFF20]/;
@@ -67,6 +67,7 @@ function resolveCsvDialect(options: JsonObject, operation: 'import' | 'export'):
 
 function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsvCell[][] {
     const rows: ParsedCsvCell[][] = [];
+    let fields = 0;
     let row: ParsedCsvCell[] = [];
     let i = 0;
     const len = text.length;
@@ -76,6 +77,7 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
         let quoted = false;
         if (text[i] === quote) {
             quoted = true;
+            let closed = false;
             i++;
             while (i < len) {
                 const ch = text[i];
@@ -84,6 +86,7 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
                         cell += quote;
                         i += 2;
                     } else {
+                        closed = true;
                         i++;
                         break;
                     }
@@ -91,6 +94,9 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
                     cell += ch;
                     i++;
                 }
+            }
+            if (!closed) {
+                throw new ExchangeError('unsupported_content', 'Unterminated quoted CSV field', {reason: 'malformed_csv_quote'});
             }
             while (i < len && text[i] !== delimiter && text[i] !== '\n' && text[i] !== '\r') {
                 if (text[i] !== ' ' && text[i] !== '\t') {
@@ -109,15 +115,14 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
             }
         }
         row.push({raw: cell, quoted});
-        if (row.length > MAX_CSV_COLUMNS) {
+        if (row.length > MAX_CSV_COLUMNS || (row.length === MAX_CSV_COLUMNS && text[i] === delimiter)) {
             throw new ExchangeError('limit_exceeded', `CSV column count exceeds ${MAX_CSV_COLUMNS}`);
         }
         if (i < len && text[i] === delimiter) {
             i++;
-            if (i === len) {
-                row.push({raw: '', quoted: false});
-            }
-            continue;
+            if (i < len) continue;
+            // A final empty field still belongs to the row checked against MAX_CSV_ROWS.
+            row.push({raw: '', quoted: false});
         }
         if (i < len && text[i] === '\r') {
             i++;
@@ -125,14 +130,15 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
         if (i < len && text[i] === '\n') {
             i++;
         }
+        fields += row.length;
+        if (fields > MAX_CSV_CELLS) {
+            throw new ExchangeError('limit_exceeded', `CSV field count exceeds ${MAX_CSV_CELLS}`);
+        }
         rows.push(row);
         if (rows.length > MAX_CSV_ROWS) {
             throw new ExchangeError('limit_exceeded', `CSV row count exceeds ${MAX_CSV_ROWS}`);
         }
         row = [];
-    }
-    if (row.length > 0) {
-        rows.push(row);
     }
     return rows;
 }
@@ -190,7 +196,7 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
     }
 
     const parsedRows = parseCsvRows(text, dialect.delimiter, dialect.quote);
-    const maxCols = Math.max(1, ...parsedRows.map(r => r.length));
+    const maxCols = parsedRows.reduce((max, row) => Math.max(max, row.length), 1);
     const maxRows = Math.max(1, parsedRows.length);
     const cellData: Record<string, Record<string, {t: number; v: string | number}>> = {};
     let cellCount = 0;
@@ -202,9 +208,6 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
             const converted = classifyCsvCell(rowCells[c], diagnostics, `R${r + 1}C${c + 1}`);
             if (converted !== null) {
                 cellCount++;
-                if (cellCount > MAX_CSV_CELLS) {
-                    throw new ExchangeError('limit_exceeded', `CSV cell count exceeds ${MAX_CSV_CELLS}`);
-                }
                 rowMap[String(c)] = converted;
             }
         }
@@ -281,7 +284,7 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
             editable_published: true,
         },
     };
-    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options) : result;
+    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options, parsedRows) : result;
 }
 
 function escapeCsvText(value: string, delimiter: string, quote: string, forceQuote = false): string {
@@ -417,8 +420,8 @@ export async function exportCsv(workbook: WorkbookV2, options: JsonObject): Prom
     let cellCount = 0;
 
     if (maxRow >= 0 && maxCol >= 0) {
-        if ((maxRow + 1) * (maxCol + 1) > MAX_CSV_CELLS) {
-            throw new ExchangeError('limit_exceeded', `Exported CSV grid exceeds ${MAX_CSV_CELLS} cells`);
+        if (maxRow >= MAX_CSV_ROWS || maxCol >= MAX_CSV_COLUMNS || (maxRow + 1) * (maxCol + 1) > MAX_CSV_CELLS) {
+            throw new ExchangeError('limit_exceeded', 'Exported CSV exceeds the row, column or field limit');
         }
         for (let r = 0; r <= maxRow; r++) {
             const rowObj = cellData[String(r)] ?? {};

@@ -129,6 +129,10 @@ export interface CellReadback {
     calculated_position?: number;
 }
 
+export interface PositionedReadback extends CellReadback {
+    calculated_position: number;
+}
+
 export interface Calculation {state: 'ready'; source_sha256: string}
 
 export type ErrorCode =
@@ -155,7 +159,7 @@ export type Response =
     | {
         version: 1; request_id: string; ok: true; operation: 'read';
         base_sha256: string; calculation: Calculation;
-        data: {ranges: {sheet_id: string; range: string; cells: CellReadback[]}[]};
+        data: {ranges: {sheet_id: string; range: string; cells: PositionedReadback[]}[]};
     }
     | {version: 1; request_id: string | null; ok: false; error: {code: ErrorCode; message: string; detail?: JsonObject}};
 

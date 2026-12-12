@@ -10,11 +10,13 @@ use Illuminate\Support\Str;
 use JsonException;
 use PDOException;
 use stdClass;
+use Throwable;
 use Vaulter\Database\VaulterDatabase;
 use Vaulter\Documents\Contracts\AtomicDocumentMutation;
 use Vaulter\Documents\Contracts\LockedDocumentMutation;
 use Vaulter\Documents\Data\Snapshots\DocumentSnapshot;
 use Vaulter\Documents\DocumentsManager;
+use Vaulter\Documents\Exceptions\DocumentRevisionNotFoundException;
 use Vaulter\Documents\Exceptions\InvalidDocumentContentException;
 use Vaulter\Drive\Contracts\DriveHandle;
 use Vaulter\Drive\Data\FileStream;
@@ -45,6 +47,7 @@ use Vaulter\Sheets\Runtime\WireException;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 use Vaulter\Support\CheckedStream;
+use Vaulter\Support\Identity;
 
 final readonly class WorkbookExchange
 {
@@ -141,9 +144,16 @@ final readonly class WorkbookExchange
             }
         }
         $reconcileRaw = property_exists($optionsRaw, 'reconcile') ? $optionsRaw->reconcile : null;
-        if ($kind === 'import' && $reconcileRaw instanceof stdClass && ($reconcileRaw->mode ?? null) === 'preview') {
+        if (property_exists($optionsRaw, 'reconcile')
+            && (!$reconcileRaw instanceof stdClass || $kind === 'export'
+                || ($kind === 'import' && ($reconcileRaw->mode ?? null) !== 'apply'))) {
             throw new WorkbookProblem('invalid_command', 422);
         }
+        if (property_exists($optionsRaw, 'preview_id') && ($kind !== 'import' || !$reconcileRaw instanceof stdClass)) {
+            throw new WorkbookProblem('invalid_command', 422);
+        }
+        $storedOptions = clone $optionsRaw;
+        $storedOptions->_node_id = $node;
 
         if (!in_array($format, $limits->formats, true)) {
             throw new WorkbookProblem('format_disabled', 422, ['format' => $format]);
@@ -180,7 +190,29 @@ final readonly class WorkbookExchange
                 $db = $this->database->connection();
                 $existing = $this->records($db)->where($scope)->first();
                 if ($existing instanceof stdClass) {
-                    return $this->replay($db, $existing, $fingerprint);
+                    return $this->replay($context, $db, $existing, $fingerprint);
+                }
+                $storedOptions->_file = (object) [
+                    'drive' => $sourceContext->operation->scope->id ?? $context->operation->scope->id,
+                    'node' => self::str($source->node_id),
+                    'revision' => $file->revision->id,
+                    'sha256' => $file->sha256,
+                    'head' => $reconcileRaw instanceof stdClass || !isset($source->revision_id),
+                ];
+                $storedOptions->_destination_sha256 = $wbState->content->contentHash();
+                if ($reconcileRaw instanceof stdClass) {
+                    $storedOptions->_review_basis = ReconciliationPreview::basis($wbState, $storedOptions->_file, $format, $optionsRaw);
+                    if ($kind === 'import') {
+                        $previewId = $optionsRaw->preview_id ?? null;
+                        if (!is_string($previewId) || !$this->isUuid($previewId)) {
+                            throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_required']);
+                        }
+                        $preview = $this->records($db)->where($actor->columns() + [
+                            'document_id' => $wbState->documentId, 'id' => $previewId,
+                            'kind' => 'import_preview', 'state' => 'succeeded',
+                        ])->where('keep_until', '>', WorkbookClock::nowExpr($db))->first();
+                        $storedOptions->_review_digest = ReconciliationPreview::confirm($preview, $storedOptions->_review_basis, $optionsRaw);
+                    }
                 }
                 $bytes = stream_get_contents($file->stream, $maxBytes + 1);
                 if ($bytes === false) {
@@ -203,7 +235,7 @@ final readonly class WorkbookExchange
             }
             $sourceIdentity = $this->exportSourceIdentity($source);
             $shaExpected = $source->sha256 ?? null;
-            $findReplay = fn (): ?array => $this->findExportReplay($scope, $format, $sourceIdentity, $shaExpected, $optionsRaw);
+            $findReplay = fn (): ?array => $this->findExportReplay($context, $scope, $format, $sourceIdentity, $shaExpected, $optionsRaw);
             $replay = $findReplay();
             if ($replay !== null) {
                 return $replay;
@@ -219,10 +251,9 @@ final readonly class WorkbookExchange
             }
         }
 
-        $storedOptions = clone $optionsRaw;
-        $storedOptions->_node_id = $node;
         if ($kind === 'export') {
             $storedOptions->_source_sha256 = $prepared->sha256;
+            $storedOptions->_source_revision_id = $sourceIdentity->revision_id ?? null;
         }
 
         $keepSeconds = $this->intConfig('vaulter-sheets.exchange.keep_seconds', 7 * 86_400);
@@ -233,6 +264,7 @@ final readonly class WorkbookExchange
 
         /** @return array{created: bool, job: array<string, mixed>} */
         $admit = function (Connection $db) use (
+            $context,
             $blobScope,
             $staged,
             $actor,
@@ -248,7 +280,7 @@ final readonly class WorkbookExchange
             // A retry with a fresh snapshot can return a concurrent winner without touching the actor row.
             $existing = $this->records($db)->where($scope)->first();
             if ($existing instanceof stdClass) {
-                return $this->replay($db, $existing, $prepared->fingerprint);
+                return $this->replay($context, $db, $existing, $prepared->fingerprint);
             }
 
             // A write fences stale snapshots before promotion. Keep the last job reference until a new job commits.
@@ -260,7 +292,7 @@ final readonly class WorkbookExchange
                 // A writer from before the migration may have inserted the job without an actor row.
                 $admissions->where($actorColumns)->whereNull('job_id')->delete();
 
-                return $this->replay($db, $existing, $prepared->fingerprint);
+                return $this->replay($context, $db, $existing, $prepared->fingerprint);
             }
             $this->assertCapacity($db, $actor, $scope, $maxActive);
 
@@ -294,7 +326,7 @@ final readonly class WorkbookExchange
                 // A writer from before the migration may have inserted the job without an actor row.
                 $admissions->where($actorColumns)->whereNull('job_id')->delete();
 
-                return $this->replay($db, $existing, $prepared->fingerprint);
+                return $this->replay($context, $db, $existing, $prepared->fingerprint);
             }
             $admissions->where($actorColumns)->update(['job_id' => $jobId]);
             $this->pins->pin($blobId, self::SOURCE_PIN_OWNER, $jobId);
@@ -326,9 +358,9 @@ final readonly class WorkbookExchange
      * @param  array<string, int|string>                            $scope
      * @return array{created: bool, job: array<string, mixed>}|null
      */
-    private function findExportReplay(array $scope, string $format, stdClass $source, mixed $shaExpected, stdClass $options): ?array
+    private function findExportReplay(DriveContext $context, array $scope, string $format, stdClass $source, mixed $shaExpected, stdClass $options): ?array
     {
-        return $this->database->transaction(function (Connection $db) use ($scope, $format, $source, $shaExpected, $options): ?array {
+        return $this->database->transaction(function (Connection $db) use ($context, $scope, $format, $source, $shaExpected, $options): ?array {
             $job = $this->records($db)->where($scope)->lockForUpdate()->first();
             if (!$job instanceof stdClass) {
                 return null;
@@ -349,12 +381,12 @@ final readonly class WorkbookExchange
                 $format, self::intVal($job->generation), self::intVal($job->source_position), $sourceSha, $source, $options,
             );
 
-            return $this->replay($db, $job, $fingerprint);
+            return $this->replay($context, $db, $job, $fingerprint);
         });
     }
 
     /** @return array{created: bool, job: array<string, mixed>} */
-    private function replay(Connection $db, stdClass $existing, string $fingerprint): array
+    private function replay(DriveContext $context, Connection $db, stdClass $existing, string $fingerprint): array
     {
         if (!hash_equals(self::str($existing->fingerprint), $fingerprint)) {
             throw new WorkbookProblem('idempotency_conflict', 409);
@@ -362,6 +394,8 @@ final readonly class WorkbookExchange
         if (!WorkbookClock::future($db, self::str($existing->keep_until))) {
             throw new WorkbookProblem('idempotency_window_expired', 410);
         }
+
+        $this->assertResultAccess($context, $existing);
 
         return ['created' => false, 'job' => $this->presentJob($existing)];
     }
@@ -433,6 +467,12 @@ final readonly class WorkbookExchange
                 throw new WorkbookProblem('runtime_failed', 503);
             }
 
+            foreach (ExchangeActorScope::from($context)->columns() as $key => $value) {
+                if (self::str($claimed->{$key} ?? null) !== (string) $value) {
+                    throw new WorkbookProblem('resource_unavailable', 404);
+                }
+            }
+            $this->assertRetained($claimed);
             $wbState = $this->loadWorkbook($context, $node);
             if (self::str($claimed->document_id ?? null) !== $wbState->documentId) {
                 throw new WorkbookProblem('resource_unavailable', 404);
@@ -445,14 +485,16 @@ final readonly class WorkbookExchange
                 if (!$wbState->editable || $wbState->collabProtocol !== null) {
                     throw new WorkbookProblem('unsupported_content', 422);
                 }
-                $this->executeImport($context, $node, $claimed, $userOptions, $token);
+                $this->executeImport($context, $node, $claimed, $userOptions, $rawOptions, $token);
             } else {
                 $abilities = $this->driveHandle($context, $context->operation->scope->id)->nodes()->abilities($node)->flags;
                 if (($abilities[Ability::Download->value] ?? false) !== true) {
                     throw new WorkbookProblem('permission_denied', 403);
                 }
-                $this->executeExport($context, $claimed, $userOptions, $token);
+                $this->executeExport($context, $claimed, $userOptions, $rawOptions, $token);
             }
+        } catch (NodeNotFoundException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+            $this->failJob($jobId, $token, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem|InvalidDocumentContentException|WireException $error) {
             $problem = $error instanceof WorkbookProblem
                 ? $error
@@ -482,6 +524,8 @@ final readonly class WorkbookExchange
             throw new WorkbookProblem('resource_unavailable', 404);
         }
 
+        $this->assertResultAccess($context, $row, $wbState);
+
         return $this->presentJob($row);
     }
 
@@ -506,6 +550,7 @@ final readonly class WorkbookExchange
         if (!$row instanceof stdClass) {
             throw new WorkbookProblem('resource_unavailable', 404);
         }
+        $this->assertRetained($row);
         if ($row->kind !== 'export') {
             throw new WorkbookProblem('invalid_command', 422);
         }
@@ -520,6 +565,15 @@ final readonly class WorkbookExchange
         $stream = $this->blobs->read($outputBlobId);
         if (!is_resource($stream)) {
             throw new WorkbookProblem('snapshot_unavailable', 503);
+        }
+
+        try {
+            // The blob store may have blocked since the first permission check.
+            $this->assertResultAccess($context, $row);
+        } catch (Throwable $error) {
+            fclose($stream);
+
+            throw $error;
         }
 
         $format = self::str($row->format ?? null);
@@ -586,6 +640,34 @@ final readonly class WorkbookExchange
         }
     }
 
+    private function assertImportFileCurrent(DriveContext $context, stdClass $source, ?Connection $db = null): void
+    {
+        $head = ($source->head ?? false) === true;
+        if ($db !== null) {
+            // Drive serializes revision changes on this file row. Hold the
+            // current head stable across the final authorization and replace.
+            $current = $db->table($this->schema->table('files'))->where('node_id', $source->node)
+                ->sharedLock()->value('current_revision_id');
+            if ($current === null || ($head && Identity::stringify($current) !== $source->revision)) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+            }
+        }
+        try {
+            $file = $this->driveHandle($context, self::str($source->drive))->files()->read(
+                self::str($source->node), $head ? null : self::str($source->revision),
+            );
+        } catch (NodeNotFoundException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        try {
+            if ($source->revision !== $file->revision->id || !hash_equals($file->sha256, self::str($source->sha256))) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+            }
+        } finally {
+            fclose($file->stream);
+        }
+    }
+
     private function exportSourceIdentity(stdClass $source): stdClass
     {
         $revRaw = $source->revision_id ?? null;
@@ -636,6 +718,7 @@ final readonly class WorkbookExchange
         }
 
         $snapshotObj = $this->codec->snapshot($targetState->content);
+        ExchangeShape::assertWorkbook($snapshotObj);
         $canonical = CanonicalJson::encode($snapshotObj);
         if (strlen($canonical) > $this->codec->maxSizeBytes()) {
             throw new WorkbookProblem('limit_exceeded', 413);
@@ -670,6 +753,7 @@ final readonly class WorkbookExchange
         string $node,
         stdClass $job,
         stdClass $userOptions,
+        stdClass $storedOptions,
         string $token,
     ): void {
         $jobId = self::str($job->id ?? null);
@@ -677,16 +761,27 @@ final readonly class WorkbookExchange
         $maxImportBytes = WorkbookLimits::fromConfig()->importBytes;
         $sourceBytes = $this->readBlobBytes(self::str($job->source_blob_id ?? null), $maxImportBytes);
 
+        $file = $storedOptions->_file ?? null;
+        if (!$file instanceof stdClass || !hash_equals(self::str($file->sha256 ?? null), hash('sha256', $sourceBytes))) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+        }
+        $this->assertImportFileCurrent($context, $file);
         if ($format === 'xlsx') {
             $this->zipGuard->assertSafe($sourceBytes);
         }
 
         $runtimeOptions = clone $userOptions;
+        unset($runtimeOptions->preview_id);
         if (property_exists($userOptions, 'reconcile')) {
             if (!$userOptions->reconcile instanceof stdClass) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
             $currentState = $this->loadWorkbook($context, $node);
+            if (!($storedOptions->_file ?? null) instanceof stdClass
+                || ($storedOptions->_review_basis ?? null) !== ReconciliationPreview::basis($currentState, $storedOptions->_file, $format, $userOptions)
+                || ($job->kind === 'import' && !is_string($storedOptions->_review_digest ?? null))) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'preview_stale']);
+            }
             $runtimeOptions->existing_workbook = $this->codec->snapshot($currentState->content);
             $runtimeReconcile = clone $userOptions->reconcile;
             if ($job->kind === 'import_preview') {
@@ -706,11 +801,31 @@ final readonly class WorkbookExchange
             'options' => $runtimeOptions,
         ]);
 
+        if (isset($userOptions->reconcile)) {
+            $review = $response->report ?? null;
+            $storedFile = $storedOptions->_file ?? null;
+            if (!$review instanceof stdClass || !$storedFile instanceof stdClass || ($review->source_sha256 ?? null) !== ($storedFile->sha256 ?? null)) {
+                throw new WorkbookProblem('version_conflict', 409);
+            }
+            $digest = ReconciliationPreview::digest($review);
+            $reconciliation = $review->reconciliation ?? null;
+            if ($job->kind === 'import' && (!$reconciliation instanceof stdClass
+                || ($reconciliation->can_apply ?? null) !== true
+                || ($reconciliation->mode ?? null) !== 'apply' || ($review->editable_published ?? null) !== true
+                || $storedOptions->_review_digest !== $digest)) {
+                throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_changed']);
+            }
+        }
+        $report = $response->report ?? null;
+        if (!$report instanceof stdClass || ($report->source_sha256 ?? null) !== $file->sha256) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+        }
         $workbookJson = ExchangeWire::decodeOutput($response);
         $decodedObj = StrictJson::decode($workbookJson);
         if (!$decodedObj instanceof stdClass) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
+        ExchangeShape::assertWorkbook($decodedObj);
         $decodedRaw = [];
         foreach (get_object_vars($decodedObj) as $k => $v) {
             $decodedRaw[(string) $k] = $v;
@@ -724,7 +839,7 @@ final readonly class WorkbookExchange
             if (($response->report ?? null) instanceof stdClass) {
                 $response->report->editable_published = false;
             }
-            $this->database->transaction(function (Connection $db) use ($jobId, $token, $response): void {
+            $this->database->transaction(function (Connection $db) use ($context, $node, $file, $storedOptions, $jobId, $token, $response): void {
                 $currentJob = $this->records($db)->where('id', $jobId)->lockForUpdate()->first();
                 if (!$currentJob instanceof stdClass
                     || $currentJob->state !== 'running'
@@ -732,6 +847,18 @@ final readonly class WorkbookExchange
                     || !WorkbookClock::future($db, is_string($currentJob->lease_until ?? null) ? $currentJob->lease_until : null)) {
                     throw new WorkbookProblem('lease_lost', 503);
                 }
+                $this->assertImportFileCurrent($context, $file, $db);
+                $state = $this->loadWorkbook($context, $node);
+                if (!$this->access->canEdit($context, $node)) {
+                    throw new WorkbookProblem('permission_denied', 403);
+                }
+                if ($state->documentId !== self::str($currentJob->document_id)
+                    || $state->epoch !== self::intVal($currentJob->generation)
+                    || $state->stateVersion !== self::intVal($currentJob->source_position)
+                    || $state->content->contentHash() !== $storedOptions->_destination_sha256) {
+                    throw new WorkbookProblem('version_conflict', 409);
+                }
+                $this->assertRetained($currentJob);
                 $now = WorkbookClock::nowExpr($db);
                 $updated = $this->records($db)
                     ->where('id', $jobId)
@@ -760,9 +887,13 @@ final readonly class WorkbookExchange
         $evidenceSeconds = $this->intConfig('vaulter-sheets.evidence_seconds', 86_400);
 
         $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use (
+            $context,
+            $node,
+            $file,
             $job,
             $jobId,
             $token,
+            $storedOptions,
             $content,
             $prepared,
             $response,
@@ -791,7 +922,8 @@ final readonly class WorkbookExchange
                 throw new WorkbookProblem('generation_changed', 409);
             }
             $expectedPosition = self::intVal($job->source_position ?? null);
-            if ($lockedState->position !== $expectedPosition) {
+            if ($lockedState->position !== $expectedPosition
+                || (isset($storedOptions->_destination_sha256) && $lockedState->content->contentHash() !== $storedOptions->_destination_sha256)) {
                 throw new WorkbookProblem('version_conflict', 409);
             }
 
@@ -810,6 +942,11 @@ final readonly class WorkbookExchange
                 : [];
             $structuralSheets = array_values(array_unique([...$oldSheets, ...$newSheets]));
 
+            $this->assertImportFileCurrent($context, $file, $db);
+            if (!$this->access->canEdit($context, $node)) {
+                throw new WorkbookProblem('permission_denied', 403);
+            }
+            $this->assertRetained($currentJob);
             $next = $locked->replace($prepared, $expectedPosition);
             if ($next->generation !== $expectedGen) {
                 throw new WorkbookProblem('generation_changed', 409);
@@ -883,12 +1020,17 @@ final readonly class WorkbookExchange
         DriveContext $context,
         stdClass $job,
         stdClass $userOptions,
+        stdClass $storedOptions,
         string $token,
     ): void {
         $jobId = self::str($job->id ?? null);
         $format = self::str($job->format ?? null);
         $maxExportBytes = WorkbookLimits::fromConfig()->exportBytes;
         $sourceBytes = $this->readBlobBytes(self::str($job->source_blob_id ?? null), $this->codec->maxSizeBytes());
+        $digest = hash('sha256', $sourceBytes);
+        if (!hash_equals(self::str($storedOptions->_source_sha256 ?? null), $digest)) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+        }
 
         $response = $this->runtime->exchange((object) [
             'version' => 1,
@@ -897,7 +1039,7 @@ final readonly class WorkbookExchange
             'format' => $format,
             'profile_id' => WorkbookCodec::PROFILE,
             'input_b64' => base64_encode($sourceBytes),
-            'input_sha256' => hash('sha256', $sourceBytes),
+            'input_sha256' => $digest,
             'options' => $userOptions,
         ]);
 
@@ -906,38 +1048,104 @@ final readonly class WorkbookExchange
             throw new WorkbookProblem('limit_exceeded', 413);
         }
 
-        $outputBlobId = $this->commitBlobBytes($context, $outputBytes);
+        $report = $response->report ?? null;
+        if (!$report instanceof stdClass || ($report->source_sha256 ?? null) !== $digest) {
+            throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+        }
+        $staged = $this->stageBlobBytes($outputBytes);
+        try {
+            $this->database->transaction(function (Connection $db) use ($context, $staged, $jobId, $token, $response): void {
+                $currentJob = $this->records($db)->where('id', $jobId)->lockForUpdate()->first();
+                if (!$currentJob instanceof stdClass
+                    || $currentJob->state !== 'running'
+                    || $currentJob->worker_token !== $token
+                    || !WorkbookClock::future($db, is_string($currentJob->lease_until ?? null) ? $currentJob->lease_until : null)) {
+                    throw new WorkbookProblem('lease_lost', 503);
+                }
 
-        $this->database->transaction(function (Connection $db) use ($jobId, $token, $outputBlobId, $response): void {
-            $currentJob = $this->records($db)->where('id', $jobId)->lockForUpdate()->first();
-            if (!$currentJob instanceof stdClass
-                || $currentJob->state !== 'running'
-                || $currentJob->worker_token !== $token
-                || !WorkbookClock::future($db, is_string($currentJob->lease_until ?? null) ? $currentJob->lease_until : null)) {
-                throw new WorkbookProblem('lease_lost', 503);
+                $this->assertResultAccess($context, $currentJob);
+                $outputBlobId = $this->blobs->commitStaged($staged, $this->blobScope($context))->id;
+
+                // Lock order per BlobPins contract: owner row lock first, then Media pin.
+                $this->pins->pin($outputBlobId, self::OUTPUT_PIN_OWNER, $jobId);
+
+                $now = WorkbookClock::nowExpr($db);
+                $updated = $this->records($db)
+                    ->where('id', $jobId)
+                    ->where('state', 'running')
+                    ->where('worker_token', $token)
+                    ->where('lease_until', '>', $now)
+                    ->update([
+                        'state' => 'succeeded',
+                        'output_blob_id' => $outputBlobId,
+                        'report' => json_encode($response->report, JSON_THROW_ON_ERROR),
+                        'worker_token' => null,
+                        'lease_until' => null,
+                        'finished_at' => $now,
+                    ]);
+                if ($updated !== 1) {
+                    throw new WorkbookProblem('lease_lost', 503);
+                }
+            });
+        } finally {
+            $staged->discard();
+        }
+    }
+
+    private function assertRetained(stdClass $job): void
+    {
+        if (!WorkbookClock::future($this->schema->dbConnection(), self::str($job->keep_until ?? null))) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        if (!in_array($job->format, $this->enabledFormats(), true) && ($job->error_code ?? null) !== 'format_disabled') {
+            throw new WorkbookProblem('format_disabled', 422, ['format' => $job->format]);
+        }
+    }
+
+    private function assertResultAccess(DriveContext $context, stdClass $job, ?DocumentSnapshot $head = null): void
+    {
+        $options = StrictJson::decode(self::str($job->options ?? null));
+        if (!$options instanceof stdClass) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        $node = self::str($options->_node_id ?? null);
+        if ($node === '') {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        $head ??= $this->loadWorkbook($context, $node);
+        if ($head->documentId !== self::str($job->document_id)) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+        if ($job->kind === 'export') {
+            $revision = $options->_source_revision_id ?? null;
+            $state = $revision === null ? $head : $this->loadWorkbook($context, $node, self::str($revision));
+            // An unversioned job owns its immutable source blob. Later edits can advance the
+            // head within the same generation. Named checkpoints must still resolve exactly.
+            $epoch = $revision === null ? $state->epoch : $state->revision?->epoch;
+            $position = $revision === null ? $state->stateVersion : $state->revision?->stateVersion;
+            $expected = self::intVal($job->source_position);
+            if ($epoch !== self::intVal($job->generation) || $position === null || $position < $expected
+                || ($revision !== null && ($state->revision?->id !== $revision || $position !== $expected))
+                || ($position === $expected && $state->content->contentHash() !== ($options->_source_sha256 ?? null))) {
+                throw new WorkbookProblem('resource_unavailable', 404);
             }
-
-            // Lock order per BlobPins contract: owner row lock first, then Media pin.
-            $this->pins->pin($outputBlobId, self::OUTPUT_PIN_OWNER, $jobId);
-
-            $now = WorkbookClock::nowExpr($db);
-            $updated = $this->records($db)
-                ->where('id', $jobId)
-                ->where('state', 'running')
-                ->where('worker_token', $token)
-                ->where('lease_until', '>', $now)
-                ->update([
-                    'state' => 'succeeded',
-                    'output_blob_id' => $outputBlobId,
-                    'report' => json_encode($response->report, JSON_THROW_ON_ERROR),
-                    'worker_token' => null,
-                    'lease_until' => null,
-                    'finished_at' => $now,
-                ]);
-            if ($updated !== 1) {
-                throw new WorkbookProblem('lease_lost', 503);
+            $abilities = $this->driveHandle($context, $context->operation->scope->id)->nodes()->abilities($node)->flags;
+            if (($abilities[Ability::Download->value] ?? false) !== true) {
+                throw new WorkbookProblem('permission_denied', 403);
             }
-        });
+        } else {
+            if (!$this->access->canEdit($context, $node)) {
+                throw new WorkbookProblem('permission_denied', 403);
+            }
+            $file = $options->_file ?? null;
+            if (!$file instanceof stdClass) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            // Read the original revision for reports, including source_changed failures.
+            $file->head = false;
+            $this->assertImportFileCurrent($context, $file);
+        }
+        $this->assertRetained($job);
     }
 
     private function failJob(string $jobId, string $token, WorkbookProblem $problem): void
@@ -980,7 +1188,7 @@ final readonly class WorkbookExchange
     {
         try {
             $state = $this->documents->forContext($context)->content($node, $revisionId);
-        } catch (NodeNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+        } catch (NodeNotFoundException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
             throw new WorkbookProblem('resource_unavailable', 404);
         }
         if (!$state->content instanceof WorkbookContent) {
@@ -1013,16 +1221,6 @@ final readonly class WorkbookExchange
     private function blobScope(DriveContext $context): BlobScope
     {
         return BlobScope::forUpload('tenant', $context->operation->tenant->id, $context->operation->scope->id);
-    }
-
-    private function commitBlobBytes(DriveContext $context, string $bytes): string
-    {
-        $staged = $this->stageBlobBytes($bytes);
-        try {
-            return $this->blobs->commitStaged($staged, $this->blobScope($context))->id;
-        } finally {
-            $staged->discard();
-        }
     }
 
     private function stageBlobBytes(string $bytes): StagedObject
@@ -1126,7 +1324,8 @@ final readonly class WorkbookExchange
     /** @param array{tenant_id: int|string, project_scope: string, subject_type: string, subject_id: int|string, document_id: string, request_key: string} $scope */
     private function assertCapacity(Connection $db, ExchangeActorScope $actor, array $scope, int $limit): void
     {
-        $active = $this->records($db)->where($actor->columns())->whereIn('state', ['queued', 'running']);
+        $active = $this->records($db)->where($actor->columns())->whereIn('state', ['queued', 'running'])
+            ->where('keep_until', '>', WorkbookClock::nowExpr($db));
         if ($active->count() >= $limit && !$this->records($db)->where($scope)->exists()) {
             throw new WorkbookProblem('too_many_exchanges', 429, ['limit' => $limit]);
         }

@@ -1,6 +1,6 @@
 import type {Command} from '@vaulter/sheets-runtime/browser';
 import {
-    WEBSOCKET_SUBPROTOCOL, applyRoomDelta, isAxisChange, record, type ClientMessage, type ServerMessage,
+    PROTOCOL, WEBSOCKET_SUBPROTOCOL, applyRoomDelta, isAxisChange, record, type ClientMessage, type ServerMessage,
     type WorkbookIntent, type WorkbookPresence, type WorkbookPresenceSelection, type WorkbookReceipt, type WorkbookRoomDelta, type WorkbookRoomSession, type WorkbookRoomState,
 } from './protocol.ts';
 
@@ -11,6 +11,8 @@ export interface PendingIntent {intent: WorkbookIntent; if_match: string | null}
 interface Options {
     session: () => Promise<WorkbookRoomSession>;
     onState: (state: WorkbookRoomState, pending: readonly PendingIntent[], delta?: WorkbookRoomDelta) => void;
+    /** Transport state, including acknowledgements and pointwise deltas without a full render. */
+    onProgress?: (state: WorkbookRoomState, pendingCount: number) => void;
     onReceipt?: (receipt: WorkbookReceipt) => void;
     onConflict?: (intent: WorkbookIntent, code: string) => void;
     onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void;
@@ -87,6 +89,14 @@ export class WorkbookRoomClient {
         try {
             const session = await this.options.session();
             if (this.#closed) return;
+            if ((session.version !== undefined && session.version !== PROTOCOL)
+                || (session.protocol !== undefined && session.protocol !== 'univer-sheets')) {
+                for (const {intent} of this.#pending.splice(0)) this.options.onConflict?.(intent, 'incompatible_binding');
+                this.#acknowledged.clear();
+                if (this.#state) this.options.onProgress?.(this.#state, 0);
+                this.close();
+                return;
+            }
             this.#session = session;
             const socket = this.#socket = new WebSocket(session.endpoint, WEBSOCKET_SUBPROTOCOL);
             const after = this.#state?.generation === session.generation ? this.#state.seq : undefined;
@@ -119,10 +129,16 @@ export class WorkbookRoomClient {
                     this.#socket?.close();
                     return;
                 }
-                nextState = applyRoomDelta(this.#state, message.delta);
+                try { nextState = applyRoomDelta(this.#state, message.delta); }
+                catch { this.#socket?.close(); return; }
                 lastDelta = message.delta;
             } else {
                 nextState = message.state;
+            }
+            if (nextState.marker.generation !== nextState.generation ||
+                (this.#state?.generation === nextState.generation && nextState.seq < this.#state.seq)) {
+                this.#socket?.close();
+                return;
             }
             if (nextState.generation !== this.#session?.generation) { this.#socket?.close(4409); return; }
             if (this.#state && this.#state.generation !== nextState.generation) {
@@ -188,6 +204,8 @@ export class WorkbookRoomClient {
     }
 
     private render(delta?: WorkbookRoomDelta): void {
-        if (this.#state) this.options.onState(this.#state, this.#pending, delta);
+        if (!this.#state) return;
+        this.options.onState(this.#state, this.#pending, delta);
+        this.options.onProgress?.(this.#state, this.#pending.length);
     }
 }

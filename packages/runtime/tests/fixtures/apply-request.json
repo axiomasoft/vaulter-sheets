@@ -5,7 +5,7 @@
   "base": {
     "generation": 1,
     "position": 1,
-    "sha256": "6f6f16c8fd58fcb627801b83a63fb031d520ed41ecd66274cec2bb3ef8c22554"
+    "sha256": "fb9f17852ceae67f728338d91dbaa97da7c5feaee0de8a5463a97223026fdace"
   },
   "profile_id": "univer-oss-basic-1",
   "workbook": {
@@ -199,9 +199,13 @@
       }
     },
     "profile": {
-      "engine": "@univerjs/core@1.5.2",
       "id": "univer-oss-basic-1",
+      "engine": "@univerjs/core@1.5.2",
       "plugins": [
+        {
+          "name": "@univerjs/data-validation",
+          "version": "1.5.2"
+        },
         {
           "name": "@univerjs/docs",
           "version": "1.5.2"
@@ -219,7 +223,23 @@
           "version": "1.5.2"
         },
         {
+          "name": "@univerjs/sheets-conditional-formatting",
+          "version": "1.5.2"
+        },
+        {
+          "name": "@univerjs/sheets-data-validation",
+          "version": "1.5.2"
+        },
+        {
+          "name": "@univerjs/sheets-filter",
+          "version": "1.5.2"
+        },
+        {
           "name": "@univerjs/sheets-formula",
+          "version": "1.5.2"
+        },
+        {
+          "name": "@univerjs/sheets-hyper-link",
           "version": "1.5.2"
         },
         {

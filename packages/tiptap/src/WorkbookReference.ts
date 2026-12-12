@@ -5,6 +5,7 @@ import {
   buildWorkbookReferenceUrl,
   classifyWorkbookReference,
   isSemanticTarget,
+  resolveWorkbookNavigation,
   type WorkbookRangeReader,
   type WorkbookReferenceLocation,
   type WorkbookReferenceTarget,
@@ -12,6 +13,8 @@ import {
 
 export interface WorkbookReferenceOptions extends WorkbookReferenceLocation {
   readRange?: WorkbookRangeReader
+  /** The host opens the identified revision and selects the freshly resolved cell. */
+  onOpenReference?: (target: WorkbookReferenceTarget, focus: string) => void
 }
 
 declare module '@tiptap/core' {
@@ -84,6 +87,13 @@ export const WorkbookReference = Extension.create<WorkbookReferenceOptions>({
               target: parsed.kind === 'reference' ? parsed.target : null,
               invalid: parsed.kind === 'invalid',
               readRange: location.readRange,
+              navigate: location.onOpenReference && location.readRange ? async (current: () => boolean) => {
+                if (!location.readRange || !location.onOpenReference) return false
+                const resolved = await resolveWorkbookNavigation(href, location, location.readRange)
+                if (!resolved || !current()) return false
+                location.onOpenReference(resolved.target, resolved.focus)
+                return true
+              } : undefined,
             },
           }))
           index += 1
