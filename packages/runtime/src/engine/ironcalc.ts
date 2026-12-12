@@ -154,7 +154,7 @@ export async function verifyWorkbookWithIronCalc(
         const coords = [item.sheetIdx, item.row + 1, item.col + 1] as const;
         const isError = model.getCellType(...coords) === ERROR_VALUE;
         const icVal = isError ? model.getFormattedCellValue(...coords) : model.getCellValue(...coords);
-        if ((isError && icVal === '#NAME?') || (item.error && item.univerVal === '#NAME?')) {
+        if (isError && icVal === '#NAME?' && item.error && item.univerVal === '#NAME?') {
             skippedUnsupported++;
             continue;
         }

@@ -11,16 +11,20 @@ import {countFormulaUsage, formulaCases} from './corpus.mjs';
 
 const vector = formulaCases();
 
-function synthetic() {
+function synthetic(probe = 0) {
     const rows = {};
     for (const [index, [a, b]] of vector.inputs.entries()) rows[index] = {0: {v: a, t: 2}, 1: {v: b, t: 2}};
     for (const [index, [, , f]] of vector.cases.entries()) (rows[index] ??= {})[2] = {f};
     // A changed input and dependent probe distinguish an unchanged export from recalculated caches.
-    rows[0][3] = {v: 0, t: 2};
+    rows[0][3] = {v: probe, t: 2};
     rows[0][4] = {f: '=D1+1'};
+    rows[0][5] = {f: '=SUM(B1:B2,D1)'};
+    rows[0][6] = {f: '=SUM(PilotInput)'};
+    rows[0][7] = {f: '=IF(G1>0,F1,0)'};
+    const names = {probe: {name: 'PilotInput', id: 'probe', localSheetId: 'AllDefaultWorkbook', formulaOrRefString: '=Pilot!$D$1'}};
     return {format_version: 2, profile: WIRE_PROFILE, tables: [], native: {
         id: 'vectors', name: 'Vectors', appVersion: '1.5.2', locale: 'enUS', sheetOrder: ['pilot'],
-        styles: {}, resources: [], sheets: {pilot: {
+        styles: {}, resources: [{name: 'SHEET_DEFINED_NAME_PLUGIN', data: JSON.stringify(names)}], sheets: {pilot: {
             id: 'pilot', name: 'Pilot', rowCount: 30, columnCount: 10, cellData: rows,
         }},
     }};
@@ -56,7 +60,7 @@ async function compare(file) {
             if (cell?.type !== 'n' || cell.f || Number(cell.v) !== input) throw Error('Input changed');
         }
     }
-    const book = synthetic();
+    const book = synthetic(12345);
     const session = UniverWorkbookSession.open(book.native);
     try {
         await session.settle(20_000);
@@ -73,6 +77,14 @@ async function compare(file) {
             const univerMatches = error ? univer.calc_error === expected : univer.calc_error === null && univer.value === expected;
             return {name, variant, formulaMatches, excelMatches, univerMatches};
         });
+        for (const [col, formula, expected] of [['F', 'SUM(B1:B2,D1)', 12395], ['G', 'SUM(PilotInput)', 12345], ['H', 'IF(G1>0,F1,0)', 12395]]) {
+            const cell = cells.get(col + '1');
+            const univer = session.readback('pilot', {row: 1, column: col.charCodeAt(0) - 64});
+            const formulaMatches = cell?.f === formula;
+            checks.push({name: col + '1', variant: 'dependency', formulaMatches,
+                excelMatches: formulaMatches && cell.type === 'n' && Number(cell.v) === expected,
+                univerMatches: univer.calc_error === null && univer.value === expected});
+        }
         if (checks.some(c => !c.excelMatches || !c.univerMatches) || independent.mismatched || independent.skipped_unsupported) {
             process.exitCode = 1;
         }

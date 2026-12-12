@@ -3,7 +3,7 @@
 The `univer-oss-basic-1` runtime calculates with Univer. Optional
 `ironcalc_verify` compares the candidate with IronCalc 0.9.1. It compares
 raw numbers with the relative tolerance of 1e-9 and keeps text, booleans and
-errors distinct. Both engines seeing `#NAME?` counts as unsupported. A
+errors distinct. A shared `#NAME?` counts as unsupported. A one-sided name error is a discrepancy with a cell address. A
 nonzero `skipped_unsupported` or `mismatched` needs review before release.
 
 The existing [budget example](../../examples/workbook.json) uses multiplication,
@@ -37,7 +37,7 @@ Run `node bench/engines/formula-pilot.mjs prepare synthetic.xlsx` to create a
 new synthetic file. Open it in Excel, change D1 to 12345, force a full
 recalculation and save a separate copy. Record the Excel version and locale.
 Run `node bench/engines/formula-pilot.mjs compare recalculated.xlsx` on that
-copy. The command checks the D1/E1 probe and compares the stored OOXML types,
+copy. The command checks the D1/E1 probe, the dependent SUM, PilotInput name and IF in F1:H1, then compares the stored OOXML types,
 expressions and values before comparing Univer and IronCalc. A probe detects
 an unchanged export. The operator supplies evidence of the desktop program
 and recalculation. Investigate every failed or skipped comparison by cell.
