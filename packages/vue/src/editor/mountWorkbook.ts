@@ -680,10 +680,10 @@ export function mountWorkbook(
           onUnsupportedMutation: () => unsupported(),
         }, {
           session: rt.session,
-          onState: (state, pending) => {
+          onProgress: (state, pendingCount) => {
             rt.onState?.(state.workbook as unknown as Workbook, {
               marker: state.marker,
-              pendingCount: pending.length,
+              pendingCount,
             })
           },
           onConnection: rt.onConnection,

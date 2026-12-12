@@ -137,6 +137,7 @@ async function nativeRoom(t: TestContext) {
     let draftOpen = false;
     let conflicts = 0;
     let recovered: string | undefined;
+    const progress: [number, number][] = [];
     let displayed = base;
     let replacements = 0;
     type EditLocation = ReturnType<NonNullable<Parameters<typeof connectNativeWorkbook>[0]['editor']>['getEditLocation']>;
@@ -169,7 +170,7 @@ async function nativeRoom(t: TestContext) {
         },
         replace(next) { displayed = next; replacements++; },
         onDraftConflict: text => { conflicts++; recovered = text; },
-    }, {session: async () => ({endpoint: `ws://127.0.0.1:${address.port}`, token: 'fixture', generation: 2, mode: 'write'})});
+    }, {onProgress: (state, count) => progress.push([state.seq, count]), session: async () => ({endpoint: `ws://127.0.0.1:${address.port}`, token: 'fixture', generation: 2, mode: 'write'})});
     t.after(() => {
         binding.dispose();
         for (const connection of peer.clients) connection.terminate();
@@ -177,6 +178,9 @@ async function nativeRoom(t: TestContext) {
     });
     await waitFor(() => replacements > 0);
     return {
+        progress, ack(seq: number) {
+            socket.send(JSON.stringify({type: 'ack', receipt: {command_id: messages[0].intent.command_id, seq}}));
+        },
         messages, client: binding.client, conflicts: () => conflicts, recovered: () => recovered,
         displayed: () => displayed,
         edit(row: number, value: number) {
@@ -231,6 +235,15 @@ test('rejects a positional edit based on an optimistic insertion, then writes ag
     await waitFor(() => room.messages.length === 2);
     assert.equal(room.messages[1].if_match, room.client.state?.etag);
     assert.deepEqual(room.messages[1].intent.commands, [edit]);
+});
+
+test('reports the confirmed marker and clears pending after ack then pointwise delta', async t => {
+    const room = await nativeRoom(t);
+    room.edit(2, 7);
+    await waitFor(() => room.messages.length === 1);
+    room.ack(1);
+    await room.delta(room.messages[0].intent.commands);
+    assert.deepEqual(room.progress.slice(-2), [[0, 1], [1, 0]]);
 });
 
 test('moves a live draft across ordered axis edits and cancels it when its cell disappears', async t => {

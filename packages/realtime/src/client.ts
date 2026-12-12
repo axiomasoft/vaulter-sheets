@@ -11,6 +11,8 @@ export interface PendingIntent {intent: WorkbookIntent; if_match: string | null}
 interface Options {
     session: () => Promise<WorkbookRoomSession>;
     onState: (state: WorkbookRoomState, pending: readonly PendingIntent[], delta?: WorkbookRoomDelta) => void;
+    /** Transport state, including acknowledgements and pointwise deltas without a full render. */
+    onProgress?: (state: WorkbookRoomState, pendingCount: number) => void;
     onReceipt?: (receipt: WorkbookReceipt) => void;
     onConflict?: (intent: WorkbookIntent, code: string) => void;
     onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void;
@@ -90,6 +92,8 @@ export class WorkbookRoomClient {
             if ((session.version !== undefined && session.version !== PROTOCOL)
                 || (session.protocol !== undefined && session.protocol !== 'univer-sheets')) {
                 for (const {intent} of this.#pending.splice(0)) this.options.onConflict?.(intent, 'incompatible_binding');
+                this.#acknowledged.clear();
+                if (this.#state) this.options.onProgress?.(this.#state, 0);
                 this.close();
                 return;
             }
@@ -200,6 +204,8 @@ export class WorkbookRoomClient {
     }
 
     private render(delta?: WorkbookRoomDelta): void {
-        if (this.#state) this.options.onState(this.#state, this.#pending, delta);
+        if (!this.#state) return;
+        this.options.onState(this.#state, this.#pending, delta);
+        this.options.onProgress?.(this.#state, this.#pending.length);
     }
 }
