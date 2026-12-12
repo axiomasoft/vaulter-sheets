@@ -44,6 +44,7 @@ window.vaulterViewers = viewers
 const headers = () => ({Accept: 'application/json', 'X-Fixture-Actor': props.actor})
 
 const readFixtureRange: WorkbookRangeReader = async request => {
+  if (request.kind === 'semantic') return {status: 'unavailable'}
   const params = new URLSearchParams({range: request.range})
   if (request.purpose === 'export') params.set('export', '1')
   const response = await fetch(`/office/workbooks/${encodeURIComponent(request.nodeId)}/sheets/${encodeURIComponent(request.sheetId)}?${params}`, {
@@ -66,6 +67,7 @@ const readRange = props.standardReader
   ? createWorkbookRangeReader({
     headers,
     async readTitle(_nodeId, request) {
+      if (request.kind === 'semantic') return undefined
       const result = await readFixtureRange(request)
       if (result.status !== 'ready') throw new Error('Workbook title unavailable')
       return result.title

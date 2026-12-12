@@ -37,3 +37,48 @@ records, and gaps over 64 operations require fresh review. The mounted editor
 keeps a local copy of a conflicting input when available. Copy it, reload the
 room, inspect the target and enter a fresh change. Disconnects retain pending
 IDs and never switch the editor to snapshot writes.
+
+## Current and approved values
+
+The Vue selection supplies the sheet, table, row and column IDs. Keep this
+selector in an ordinary link mark. An optional Documents revision pins the
+link to a workbook checkpoint. Existing links without a sheet ID still
+resolve by table. New semantic links include the sheet and cannot silently
+switch to a table on another sheet.
+
+```ts
+const total = {
+  kind: 'semantic' as const, nodeId, sheetId: 'summary', tableId: 'budget',
+  rowIds: ['total'], columnIds: ['amount'],
+}
+editor.commands.insertWorkbookReference(total, 'Working total')
+editor.commands.insertWorkbookReference({...total, revisionId}, 'Reviewed total')
+```
+
+Configure `WorkbookReference` with `createWorkbookRangeReader()` and an
+`onOpenReference(target, focus)` callback. The callback receives the live
+or pinned target and current A1 address only after another successful
+read. The host opens the matching revision and checks access again. Send
+`vaulter-sheets:reference-access-changed` on permission changes with just
+`{nodeId}` in the event detail. The preview clears immediately for live and
+pinned links. Never persist preview values in the link label or event.
+
+Bind Review on the server under the acting subject. The following example
+uses Editor Pro's optional Review package and its named constructor arguments.
+
+```php
+$frozen = app(\Vaulter\Sheets\Operations\WorkbookReviewSource::class)->freeze(
+    $context, $nodeId, $revisionId, 'summary', 'budget', ['total'], ['amount'],
+);
+$source = new \Vaulter\EditorPro\Review\Data\ApprovalSourceInput(...$frozen);
+```
+
+`freeze` requires View and Download, an exact sheet and revision, and a
+calculated result. Retain the checkpoint with the assignment or release.
+Use `WorkbookSemanticReferenceReader::snapshotReference` to recheck the
+revision, selector, calculated position and `value_digest` on every release.
+The latter hashes the canonical selector and ordered cells including display
+text, number format and calculation error. It excludes coordinates. Keep the
+original `digest` for existing consumers. An unavailable source, a changed
+sheet, a missing member or a calculation error must stop approval. Existing
+physical A1 links continue to refer to their original coordinates.

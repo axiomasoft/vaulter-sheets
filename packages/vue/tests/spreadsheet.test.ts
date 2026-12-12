@@ -465,6 +465,7 @@ describe('VaulterSpreadsheet', () => {
     mountEditor.mock.calls[0][5]?.onSelectionChange?.(tablePayload)
     expect(wrapper.vm.getSemanticReference()).toEqual({
       kind: 'semantic',
+      sheetId: 'detail',
       nodeId: '20',
       tableId: 'items',
       rowIds: ['apples', 'pears'],

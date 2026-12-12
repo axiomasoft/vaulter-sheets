@@ -345,7 +345,22 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             'cells' => $resolved['cells'] ?? [],
         ]);
 
-        return $resolved + ['digest' => $digest];
+        $selector = [
+            'sheet_id' => $resolved['sheet_id'], 'table_id' => $tableId,
+            'row_ids' => $rowIds, 'column_ids' => $columnIds,
+        ];
+        $cells = $resolved['cells'] ?? null;
+        if (!is_array($cells) || !array_is_list($cells) || count($cells) !== count($rowIds) * count($columnIds)) {
+            throw new WorkbookProblem('runtime_failed', 503);
+        }
+        $values = WorkbookReviewSource::values($cells);
+
+        return $resolved + [
+            'kind' => 'sheets.workbook_revision',
+            'selector' => $selector,
+            'digest' => $digest,
+            'value_digest' => CanonicalJson::sha256((object) ['selector' => (object) $selector, 'cells' => $values]),
+        ];
     }
 
     /**
@@ -440,23 +455,29 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             ? $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols)
             : $this->read($marker, $snapshot, $sheetId, $ranges);
 
-        /** @var array<string, array<string, mixed>> $cellLookup */
+        /** @var array<string, stdClass> $cellLookup */
         $cellLookup = [];
         $selectedFields = array_fill_keys(['sheet_id', 'a1', 'row', 'column', ...$fields], true);
         foreach ($rawRanges as $part) {
             foreach (is_array($part->cells ?? null) ? $part->cells : [] as $cell) {
                 if ($cell instanceof stdClass && is_int($cell->row ?? null) && is_int($cell->column ?? null)) {
-                    $cellLookup[$cell->row.':'.$cell->column] = array_intersect_key(get_object_vars($cell), $selectedFields);
+                    if (($cell->calculated_position ?? null) !== $marker->position || ($cell->sheet_id ?? null) !== $sheetId) {
+                        throw new WorkbookProblem('runtime_failed', 503);
+                    }
+                    $cellLookup[$cell->row.':'.$cell->column] = $cell;
                 }
             }
         }
 
         $orderedCells = [];
+        $hasError = false;
         foreach ($rowIds as $rowId) {
             $r = $rowPositions[$rowId];
             foreach ($columnIds as $colId) {
                 $c = $colPositions[$colId];
-                $cellVars = $cellLookup[$r.':'.$c] ?? throw new WorkbookProblem('runtime_failed', 503);
+                $cell = $cellLookup[$r.':'.$c] ?? throw new WorkbookProblem('runtime_failed', 503);
+                $hasError = $hasError || ($cell->calc_error ?? null) !== null;
+                $cellVars = array_intersect_key(get_object_vars($cell), $selectedFields);
                 $cellVars['row_id'] = $rowId;
                 $cellVars['column_id'] = $colId;
                 $orderedCells[] = (object) $cellVars;
@@ -465,6 +486,8 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
 
         return [
             'status' => 'resolved',
+            'calculated_position' => $marker->position,
+            'calculation_state' => $hasError ? 'error' : 'calculated',
             'pinned' => $pinned,
             'revision_id' => $revisionId,
             'node_id' => $node,

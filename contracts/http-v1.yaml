@@ -231,7 +231,12 @@ paths:
       - $ref: '#/components/parameters/node'
     get:
       operationId: resolveWorkbookReference
+      description: Resolved references include calculated_position and calculation_state. Missing identities return stale without cells.
       parameters:
+        - in: query
+          name: sheet_id
+          description: Require the semantic table to be on this sheet. A mismatch returns sheet_changed.
+          schema: {type: string, minLength: 1, maxLength: 255}
         - in: query
           name: table_id
           required: true

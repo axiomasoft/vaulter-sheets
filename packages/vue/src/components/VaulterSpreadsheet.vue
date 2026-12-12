@@ -20,6 +20,7 @@ import type { MountedWorkbook } from '../editor/mountWorkbook'
 
 export interface WorkbookSemanticReferenceSelection {
   kind: 'semantic'
+  sheetId?: string
   nodeId: string
   tableId: string
   rowIds: string[]
@@ -310,6 +311,7 @@ function getSemanticReference(): WorkbookSemanticReferenceSelection | undefined 
   if (!table || table.row_ids.length === 0 || table.column_ids.length === 0) return undefined
   return {
     kind: 'semantic',
+    sheetId: sel?.sheet_id,
     nodeId: props.node.id,
     tableId: table.table_id,
     rowIds: [...table.row_ids],

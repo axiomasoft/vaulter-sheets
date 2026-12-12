@@ -17,6 +17,8 @@ use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Operations\WorkbookReviewSource;
+use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Testing\Fixtures\TestUser;
 
 beforeEach(function (): void {
@@ -132,6 +134,12 @@ it('resolves semantic references across row inserts and sorts, and returns stale
         ->and($live->json('data.cells.2.row_id'))->toBe('r_beta')
         ->and($live->json('data.cells.2.value'))->toBe('Beta')
         ->and((float) $live->json('data.cells.3.value'))->toBe(50.0);
+
+    $this->getJson($url.'/references?sheet_id=wrong&table_id=expenses&rows=r_alpha&columns=amount')
+        ->assertOk()->assertJsonPath('data.stale_reason', 'sheet_changed')->assertJsonPath('data.cells', [])
+        ->assertJsonPath('data.ranges', []);
+    expect($live->json('data.calculation_state'))->toBe('calculated')
+        ->and($live->json('data.calculated_position'))->toBe($live->json('data.marker.position'));
 
     // Delete Beta's row at row 3 (shifted down from header at row 2: Beta is row 3, Alpha is row 4).
     $after = $this->getJson($url)->assertOk();
@@ -254,6 +262,20 @@ it('isolates foreign revisions and enforces double-auth ACL and snapshot digests
         ->and($snap['pinned'])->toBeTrue()
         ->and($snap['revision_id'])->toBe($revNode1)
         ->and($snap['digest'])->toBeString()->toHaveLength(64);
+
+    $source = app(WorkbookReviewSource::class);
+    $frozen = $source->freeze($ctx, $node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']);
+    $selector = ['sheet_id' => $sheet1, 'table_id' => 'expenses', 'row_ids' => ['r_alpha'], 'column_ids' => ['amount']];
+    expect($frozen['sourceKind'])->toBe('sheets.workbook_revision')
+        ->and($frozen['sourceSelector'])->toBe($selector)
+        ->and($frozen['sourceRevisionId'])->toBe($revNode1)
+        ->and($frozen['resolvedValue']['calculated_position'])->toBe($snap['marker']->position)
+        ->and($frozen['resolvedValue']['cells'][0]['number_format'])->toBe('$#,##0.00')
+        ->and($frozen['valueSha256'])->toBe(CanonicalJson::sha256((object) [
+            'selector' => (object) $selector, 'cells' => [(object) $frozen['resolvedValue']['cells'][0]],
+        ]))->toBe($snap['value_digest']);
+    expect(static fn () => $source->freeze($ctx, $node1, $revNode1, 'different', 'expenses', ['r_alpha'], ['amount']))
+        ->toThrow(WorkbookProblem::class, 'unknown_target');
 
     // Downgrade to PREVIEWER (View without Download): preview works, export & snapshotReference fail closed (404).
     $access->revoke($node1, $readerGrant);

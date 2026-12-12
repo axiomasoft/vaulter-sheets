@@ -13,6 +13,7 @@ export interface WorkbookRangeTarget {
 
 export interface WorkbookSemanticTarget {
   kind: 'semantic'
+  sheetId?: string
   nodeId: string
   tableId: string
   rowIds: string[]
@@ -42,10 +43,10 @@ export type WorkbookRangeRequest = WorkbookReferenceTarget & {
   purpose: 'preview' | 'export'
 }
 
-export type WorkbookStaleReason = 'table_deleted' | 'row_deleted' | 'column_deleted'
+export type WorkbookStaleReason = 'sheet_changed' | 'table_deleted' | 'row_deleted' | 'column_deleted'
 
 export type WorkbookRangeResult =
-  | {status: 'ready'; cells: WorkbookCell[]; title?: string; pinned?: boolean; revisionId?: string}
+  | {status: 'ready'; cells: WorkbookCell[]; calculatedPosition?: number; calculationState?: 'calculated' | 'error'; title?: string; pinned?: boolean; revisionId?: string}
   | {status: 'stale'; staleReason?: WorkbookStaleReason; missingRowIds?: string[]; missingColumnIds?: string[]; pinned?: boolean; revisionId?: string}
   | {status: 'unavailable'}
 
@@ -110,6 +111,7 @@ export function buildWorkbookReferenceUrl(location: WorkbookReferenceLocation, t
   if (origin === null) return null
 
   if (isSemanticTarget(target)) {
+    if (target.sheetId !== undefined && !ID.test(target.sheetId)) return null
     if (!ID.test(target.tableId) || target.rowIds.length === 0 || target.columnIds.length === 0) return null
     if (target.rowIds.some(id => !MEMBER_ID.test(id)) || target.columnIds.some(id => !MEMBER_ID.test(id))) return null
     const path = `${pathPrefixOf(location)}/${encodeURIComponent(target.nodeId)}/tables/${encodeURIComponent(target.tableId)}`
@@ -117,6 +119,7 @@ export function buildWorkbookReferenceUrl(location: WorkbookReferenceLocation, t
       rows: target.rowIds.join(','),
       cols: target.columnIds.join(','),
     })
+    if (target.sheetId !== undefined) params.set('sheet', target.sheetId)
     if (target.revisionId !== undefined) params.set('rev', target.revisionId)
     return `${origin.origin}${path}?${params}`
   }
@@ -165,10 +168,12 @@ export function classifyWorkbookReference(href: string, location: WorkbookRefere
   if (segmentKind === 'tables') {
     if (!ID.test(nodeId) || !ID.test(targetId)) return {kind: 'invalid'}
     const keys = [...url.searchParams.keys()]
-    const allowedKeys = new Set(['rows', 'cols', 'rev'])
+    const allowedKeys = new Set(['rows', 'cols', 'sheet', 'rev'])
     if (!keys.includes('rows') || !keys.includes('cols') || keys.some(k => !allowedKeys.has(k)) || new Set(keys).size !== keys.length) {
       return {kind: 'invalid'}
     }
+    const sheetId = url.searchParams.get('sheet')
+    if (sheetId !== null && !ID.test(sheetId)) return {kind: 'invalid'}
     const rowIds = (url.searchParams.get('rows') ?? '').split(',').filter(v => v !== '')
     const columnIds = (url.searchParams.get('cols') ?? '').split(',').filter(v => v !== '')
     if (rowIds.length === 0 || columnIds.length === 0 || rowIds.some(id => !MEMBER_ID.test(id)) || columnIds.some(id => !MEMBER_ID.test(id))) {
@@ -182,6 +187,7 @@ export function classifyWorkbookReference(href: string, location: WorkbookRefere
         kind: 'semantic',
         nodeId,
         tableId: targetId,
+        ...(sheetId === null ? {} : {sheetId}),
         rowIds,
         columnIds,
         ...(rev !== null ? {revisionId: rev} : {}),
@@ -213,6 +219,8 @@ export function settleRange(result: WorkbookRangeResult): WorkbookRangeResult {
   return {
     status: 'ready',
     title: result.title,
+    ...(result.calculatedPosition !== undefined ? {calculatedPosition: result.calculatedPosition} : {}),
+    ...(result.calculationState !== undefined ? {calculationState: result.calculationState} : {}),
     ...(result.pinned !== undefined ? {pinned: result.pinned} : {}),
     ...(result.revisionId !== undefined ? {revisionId: result.revisionId} : {}),
     cells: result.cells.map(cell => ({
@@ -250,6 +258,7 @@ export async function exportWorkbookReferences(doc: JsonContent, location: Workb
       ? {
           nodeId: parsed.target.nodeId,
           tableId: parsed.target.tableId,
+          ...(parsed.target.sheetId === undefined ? {} : {sheetId: parsed.target.sheetId}),
           rowIds: [...parsed.target.rowIds],
           columnIds: [...parsed.target.columnIds],
           ...(parsed.target.revisionId !== undefined ? {revisionId: parsed.target.revisionId} : {}),
@@ -276,7 +285,8 @@ export async function exportWorkbookReferences(doc: JsonContent, location: Workb
       })
       continue
     }
-    if (settled.status !== 'ready') {
+    if (settled.status !== 'ready' || (isSemanticTarget(parsed.target) && parsed.target.sheetId && parsed.target.revisionId
+      && (settled.pinned !== true || settled.revisionId !== parsed.target.revisionId))) {
       exported.push({href: item.href, text: item.text, status: 'unavailable', ...baseMeta})
       continue
     }
@@ -340,6 +350,7 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
           fields: 'value,display_text,number_format',
           purpose: request.purpose,
         })
+    if (semantic && request.sheetId !== undefined) params.set('sheet_id', request.sheetId)
     if (request.revisionId !== undefined) params.set('revision_id', request.revisionId)
 
     const endpoint = semantic ? 'references' : 'ranges'
@@ -384,16 +395,25 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
         }
       }
       if (d.status !== 'resolved' || !Array.isArray(d.cells)) return {status: 'unavailable'}
+      if (request.revisionId !== undefined && (d.revision_id !== request.revisionId || d.pinned !== true)) return {status: 'unavailable'}
+      if (request.revisionId === undefined && (d.pinned === true || d.revision_id != null)) return {status: 'unavailable'}
+      if (request.sheetId !== undefined && (d.sheet_id !== request.sheetId || d.table_id !== request.tableId || String(d.node_id) !== request.nodeId)) {
+        return {status: 'unavailable'}
+      }
       const cells: WorkbookCell[] = []
       for (const rawCell of d.cells) {
         const entry = parseCellRecord(rawCell)
         if (entry) cells.push(entry)
       }
+      if (request.sheetId !== undefined && (cells.length !== request.rowIds.length * request.columnIds.length
+        || cells.some((cell, index) => cell.rowId !== request.rowIds[Math.floor(index / request.columnIds.length)]
+          || cell.columnId !== request.columnIds[index % request.columnIds.length]))) return {status: 'unavailable'}
       let title: string | undefined = typeof d.title === 'string' && d.title !== '' ? d.title : undefined
       if (title === undefined && options.readTitle) {
         try {
           const resolved = await options.readTitle(request.nodeId, request)
-          if (!await fetchEndpoint()) return {status: 'unavailable'}
+          const checked = await fetchEndpoint()
+          if (!checked || JSON.stringify(checked.data) !== JSON.stringify(data)) return {status: 'unavailable'}
           if (typeof resolved === 'string' && resolved !== '') title = resolved
         } catch {
           return {status: 'unavailable'}
@@ -401,6 +421,8 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
       }
       return {
         status: 'ready',
+        ...(typeof d.calculated_position === 'number' ? {calculatedPosition: d.calculated_position} : {}),
+        ...(d.calculation_state === 'calculated' || d.calculation_state === 'error' ? {calculationState: d.calculation_state} : {}),
         cells,
         ...(title !== undefined ? {title} : {}),
         ...(pinned ? {pinned: true} : {}),
@@ -450,5 +472,21 @@ function safeDecode(value: string): string {
     return decodeURIComponent(value)
   } catch {
     return ''
+  }
+}
+
+/** Resolve again on navigation so neither a stale coordinate nor a previous preview grants access. */
+export async function resolveWorkbookNavigation(href: string, location: WorkbookReferenceLocation, read: WorkbookRangeReader) {
+  const target = parseWorkbookReference(href, location)
+  if (!target) return null
+  try {
+    const current = await read({...target, purpose: 'preview'})
+    if (current.status !== 'ready' || !current.cells.length) return null
+    if (target.revisionId && (!current.pinned || current.revisionId !== target.revisionId)) return null
+    if (isSemanticTarget(target) && (!target.sheetId || current.cells[0].rowId !== target.rowIds[0]
+      || current.cells[0].columnId !== target.columnIds[0])) return null
+    return {target, focus: current.cells[0].a1}
+  } catch {
+    return null
   }
 }
