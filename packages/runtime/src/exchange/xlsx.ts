@@ -1055,6 +1055,8 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         let sheetFormulaCount = 0;
         const sheetStyledKeys = new Set<string>();
 
+        let inHeaderFooter = false;
+        let hasHeaderFooter = false;
         let currentCellRef: string | null = null;
         let currentCellType = 'n';
         let currentCellStyleIdx = 0;
@@ -1291,7 +1293,10 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             } else if (name === 'tablePart') {
                 const rId = attrVal(tag, 'r:id') ?? attrVal(tag, 'id');
                 if (rId) tablePartRIds.push(rId);
-            } else if (name === 'drawing' || name === 'legacyDrawing' || name === 'oleObjects' || name === 'controls' || name === 'sparklineGroups' || name === 'headerFooter') {
+            } else if (name === 'headerFooter') {
+                inHeaderFooter = true;
+                hasHeaderFooter = Object.keys(tag.attributes).length > 0;
+            } else if (name === 'drawing' || name === 'legacyDrawing' || name === 'oleObjects' || name === 'controls' || name === 'sparklineGroups') {
                 losses.push({
                     scope: 'object',
                     target: `${meta.name}:${name}`,
@@ -1301,7 +1306,11 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                 });
             }
         });
+        parser.on('cdata', text => {
+            if (inHeaderFooter && text.trim() !== '') hasHeaderFooter = true;
+        });
         parser.on('text', text => {
+            if (inHeaderFooter && text.trim() !== '') hasHeaderFooter = true;
             if (inV) vText += text;
             else if (inF) fText += text;
             else if (inIsT) isText += text;
@@ -1314,7 +1323,15 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         });
         parser.on('closetag', tag => {
             const name = tag.local;
-            if (name === 'filterColumn' && currentFilterCol && filterBySheet[sheetId]) {
+            if (name === 'headerFooter') {
+                inHeaderFooter = false;
+                if (hasHeaderFooter) {
+                    losses.push({
+                        scope: 'object', target: `${meta.name}:headerFooter`, property: name,
+                        status: 'lost', reason: 'unsupported_ooxml_sheet_object',
+                    });
+                }
+            } else if (name === 'filterColumn' && currentFilterCol && filterBySheet[sheetId]) {
                 (filterBySheet[sheetId].filterColumns as JsonObject[]).push(currentFilterCol);
                 currentFilterCol = null;
             } else if (name === 'v') inV = false;

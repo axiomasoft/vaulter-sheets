@@ -119,10 +119,9 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
         }
         if (i < len && text[i] === delimiter) {
             i++;
-            if (i === len) {
-                row.push({raw: '', quoted: false});
-            }
-            continue;
+            if (i < len) continue;
+            // A final empty field still belongs to the row checked against MAX_CSV_ROWS.
+            row.push({raw: '', quoted: false});
         }
         if (i < len && text[i] === '\r') {
             i++;
@@ -135,9 +134,6 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
             throw new ExchangeError('limit_exceeded', `CSV row count exceeds ${MAX_CSV_ROWS}`);
         }
         row = [];
-    }
-    if (row.length > 0) {
-        rows.push(row);
     }
     return rows;
 }

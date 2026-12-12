@@ -1030,3 +1030,16 @@ test('refuses truncated quoted CSV, invalid UTF-8 and a final empty column over 
     }
     await assert.rejects(() => importCsv(Buffer.from(','.repeat(1000)), {}), {code: 'limit_exceeded'});
 });
+
+test('counts the final CSV row ending in a delimiter against the row quota', async () => {
+    const input = Buffer.from('\n'.repeat(100_000) + 'last,');
+    await assert.rejects(() => importCsv(input, {}), {code: 'limit_exceeded'});
+    assert.equal((await importCsv(Buffer.from('last,'), {})).report.sheets[0].columns, 2);
+});
+
+test('accepts empty header/footer markup in strict XLSX and reports actual print content', async () => {
+    const load = (markup: string) => importXlsx(makeMinimalXlsx({}, `<worksheet><sheetData/>${markup}</worksheet>`), {strict_profile: true});
+    assert.deepEqual((await load('<headerFooter/>')).report.losses, []);
+    assert.deepEqual((await load('<headerFooter>\n<oddHeader/></headerFooter>')).report.losses, []);
+    await assert.rejects(() => load('<headerFooter><oddFooter>Page &amp;P</oddFooter></headerFooter>'), {code: 'unsupported_content'});
+});
