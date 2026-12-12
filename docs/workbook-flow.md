@@ -9,3 +9,31 @@ In the sample workbook, changing `Detail!C3` from 5 to 7 increases `Detail!D3` f
 5. Insert a row before the data row, save and reopen. The native workbook updates the addresses and formulas. Stable table row IDs continue to identify the intended members across supported structural edits. A restore advances generation, invalidating reads and pending work tied to the former generation.
 
 Journal-mode clients submit edits through the room owner and recover from the confirmed journal head. The CLI and HTTP calculation runtimes require no database credentials. [Calculation wire](runtime-wire-v1.md) · [Storage](database.md) · [Package architecture](concepts/architecture.md)
+
+## Realtime edits across structural changes
+
+Use the `univer-sheets/1` room and WebSocket subprotocol `univer-sheets.v1`.
+Send one-based coordinates and the original ETag. Retry a lost response with
+the same intent, ID and ETag, or read `GET .../commands/{command_id}` during
+the configured replay period. The receipt acknowledges its original version.
+It never moves the current room position backwards.
+
+For an edit covering an inclusive interval `[start, end]`, the owner applies
+each committed operation in journal order, independently on each axis of
+the same sheet. A cell has `start = end`. The table also applies to a rectangular
+paste or format change.
+
+| Prior operation at p, length n | When | Result |
+| --- | --- | --- |
+| Insert row or column | p ≤ start | Shift both ends by +n |
+| Insert row or column | start < p ≤ end | Conflict |
+| Delete row or column | p + n ≤ start | Shift both ends by −n |
+| Delete row or column | p ≤ end and p + n > start | Conflict |
+| Either | p > end | Keep coordinates |
+
+Formula edits require review across axis changes, including changes to another
+sheet. Sorts, replaced sheets, different generations, missing or contradictory
+records, and gaps over 64 operations require fresh review. The mounted editor
+keeps a local copy of a conflicting input when available. Copy it, reload the
+room, inspect the target and enter a fresh change. Disconnects retain pending
+IDs and never switch the editor to snapshot writes.

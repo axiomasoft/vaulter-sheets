@@ -526,8 +526,11 @@ describe('VaulterSpreadsheet', () => {
     expect(rtWrapper.vm.lastSavedMarker).toEqual(rtMarker2)
     expect(rtWrapper.vm.pendingCount).toBe(0)
 
-    rt?.onDraftConflict?.()
+    rt?.onDraftConflict?.('7')
+    rt?.onState?.(snapshot.workbook, {marker: rtMarker2, pendingCount: 0})
     await flushPromises()
+    expect(rtWrapper.get<HTMLTextAreaElement>('[data-recovery-draft] textarea').element.value).toBe('7')
+    expect(rtWrapper.text()).toContain('Load current workbook')
     expect(rtWrapper.vm.saveStatus).toBe('conflict')
     expect(rtWrapper.emitted('draftConflict')).toEqual([[]])
     rtWrapper.unmount()

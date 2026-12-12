@@ -5,7 +5,7 @@ import {expect, test, type APIRequestContext, type Page} from '@playwright/test'
 import type {Command} from '../../packages/runtime/src/browser.ts';
 
 const insert: Command = {kind: 'insert_row_before', sheet_id: 'detail', row: 3, count: 1};
-const price: Command = {kind: 'set_number', sheet_id: 'detail', row: 3, column: 3, value: 8, expected: {number: 5}};
+const price: Command = {kind: 'set_number', sheet_id: 'detail', row: 3, column: 3, value: 7, expected: {number: 5}};
 const processes: ChildProcess[] = [];
 
 async function startRoomProcess(request: APIRequestContext): Promise<{url: string; stop: () => Promise<void>}> {
@@ -111,13 +111,14 @@ for (const order of ['insert-first', 'price-first']) {
         const converged = await workbook(a);
         expect(await workbook(b)).toEqual(converged);
         expect(converged.tables[0].rows.find(row => row.row_id === 'pears')?.row).toBe(4);
-        expect(converged.native.sheets).toMatchObject({detail: {cellData: {3: {2: {v: 8}, 3: {f: '=B4*C4', v: 24}}}}});
+        expect(converged.native.sheets).toMatchObject({detail: {cellData: {3: {2: {v: 7}, 3: {f: '=B4*C4', v: 21}}}}, summary: {cellData: {1: {1: {v: 41}}}}});
 
         const doc = `/api/vaulter/v1/documents/${node}`;
         const named = await request.post(`${doc}/revisions`, {data: {label: 'Converged workbook'}});
         expect(named.status()).toBe(201);
         const {data: revision} = await named.json();
         const session = (await (await request.post(`${book}/realtime/session`)).json()).data;
+        expect(session.version).toBe('univer-sheets/1');
         const directOwner = process.env.SHEETS_REALTIME_OWNER_URL!;
         const ownerHeaders = {
             Authorization: `Bearer ${session.token}`,
@@ -127,7 +128,7 @@ for (const order of ['insert-first', 'price-first']) {
         expect((await request.post(`${directOwner}/acquire`, {headers: ownerHeaders, data: port})).status()).toBe(409);
         await open(b, node, 2, standby.url);
         await expect(b.locator('#room')).toHaveAttribute('data-seq', '2');
-        await submit(b, 'handoff', {...price, row: 4, value: 9, expected: {number: 8}});
+        await submit(b, 'handoff', {...price, row: 4, value: 9, expected: {number: 7}});
         await leader.stop();
         await expect.poll(() => receipt(b, 'handoff'), {timeout: 22_000, intervals: [500]}).toMatch(/^[\da-f-]{36}$/);
         await expect(b.locator('#room')).toHaveAttribute('data-seq', '3');
@@ -145,7 +146,7 @@ for (const order of ['insert-first', 'price-first']) {
         const append = await request.post(`${directOwner}/append`, {headers, data: {
             ...restoredPort, owner_fence: lease.owner_fence, base_seq: lease.head_seq, if_match: lease.etag,
             intent: {command_id: 'owner-edit', expected_generation: restored.generation, policy: 'exact_base', commands: [
-                {kind: 'set_number', sheet_id: 'detail', row: 4, column: 3, expected: {number: 8}, value: 8},
+                {kind: 'set_number', sheet_id: 'detail', row: 4, column: 3, expected: {number: 7}, value: 7},
             ]},
         }});
         expect(append.ok()).toBe(true);
@@ -154,7 +155,7 @@ for (const order of ['insert-first', 'price-first']) {
         await expect(c.locator('#room')).toHaveAttribute('data-generation', String(session.generation + 1));
         expect(await workbook(c)).toEqual(converged);
         const ranges = await request.get(`${book}/ranges?sheet_id=detail&range=C4:D4`);
-        expect((await ranges.json()).data[0].cells.map(({value}: {value: number}) => value)).toEqual([8, 24]);
+        expect((await ranges.json()).data[0].cells.map(({value}: {value: number}) => value)).toEqual([7, 21]);
         await Promise.all([a.close(), b.close(), c.close()]);
     });
 }

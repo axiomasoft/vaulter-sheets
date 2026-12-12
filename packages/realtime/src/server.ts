@@ -766,11 +766,12 @@ export function createRealtimeServer(options: Options) {
                         }
                     }
                     if (!record(receipt) || receipt.state !== 'committed' || receipt.command_id !== commandId || !position(receipt.seq)) throw new Error('Invalid workbook receipt');
-                    if (room.lease && room.lease.fence === lease.fence) room.lease.headSeq = receipt.seq;
+                    // A replay can return a much earlier sequence after a lost response.
+                    if (room.lease && room.lease.fence === lease.fence) room.lease.headSeq = Math.max(room.lease.headSeq, receipt.seq);
                     send(peer, {type: 'ack', receipt: receipt as unknown as WorkbookReceipt});
 
                     const update = record(receipt.update) ? receipt.update : null;
-                    if (update && room.state && receipt.seq === room.state.seq + 1
+                    if (update && update.seq === receipt.seq && room.state && receipt.seq === room.state.seq + 1
                         && record(receipt.marker) && receipt.marker.generation === room.state.generation
                         && typeof receipt.etag === 'string' && Array.isArray(update.commands) && record(update.delta) && typeof update.update_id === 'string') {
                         const deltaEntry: WorkbookDeltaUpdate = {

@@ -200,6 +200,8 @@ export interface RegisterExchangeRequest {
 }
 
 export interface WorkbookRoomSession {
+  protocol?: string
+  version?: string
   endpoint: string
   token: string
   generation: number

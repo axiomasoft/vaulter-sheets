@@ -208,8 +208,10 @@ it('rebases a journal cell through an ordered row and column history', function 
         DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($receipt, JSON_THROW_ON_ERROR)]);
     }
 
+    expect($session['version'])->toBe('univer-sheets/1');
     $point = ['kind' => 'set_number', 'sheet_id' => 'summary', 'row' => 8, 'column' => 8, 'expected' => null, 'value' => 42];
-    $append('point', 1, 'rebase_cells', [$point])->assertOk()
+    $original = $point;
+    $accepted = $append('point', 1, 'rebase_cells', [$point])->assertOk()
         ->assertJsonPath('update.commands.0.row', 7)->assertJsonPath('update.commands.0.column', 11);
     $append('split', 2, 'rebase_cells', [[
         'kind' => 'set_values', 'sheet_id' => 'summary', 'row' => 10, 'column' => 6,
@@ -218,9 +220,24 @@ it('rebases a journal cell through an ordered row and column history', function 
     $point['column'] = 5;
     $append('deleted', 2, 'rebase_cells', [$point])->assertConflict()->assertJsonPath('code', 'version_conflict');
 
-    if ($legacy) {
-        DB::table('v_collaboration_updates')->where('seq', 1)->delete();
-        $point['column'] = 9;
-        $append('compacted', 2, 'rebase_cells', [$point])->assertConflict()->assertJsonPath('code', 'version_conflict');
+    if (!$legacy) {
+        $scrambled = $receipt;
+        $scrambled['axis_changes'] = array_reverse($scrambled['axis_changes']);
+        DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($scrambled, JSON_THROW_ON_ERROR)]);
+        $append('inconsistent', 2, 'rebase_cells', [$original])->assertConflict()->assertJsonPath('detail.reason', 'history_mismatch');
+        DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($receipt, JSON_THROW_ON_ERROR)]);
     }
+    $this->postJson($port.'append', $owner + [
+        'owner_fence' => $load['owner_fence'], 'base_seq' => 2, 'if_match' => $accepted->json('etag'),
+        'intent' => [
+            'command_id' => 'remove-target', 'expected_generation' => $session['generation'], 'policy' => 'exact_base',
+            'commands' => [['kind' => 'delete_column', 'sheet_id' => 'summary', 'column' => 11, 'count' => 1]],
+        ],
+    ], $headers)->assertOk();
+    DB::table('v_collaboration_updates')->where('seq', 1)->delete();
+    $append('compacted', 3, 'rebase_cells', [$original])->assertConflict()->assertJsonPath('code', 'version_conflict');
+    $append('point', 1, 'rebase_cells', [$original])->assertOk()->assertJsonPath('receipt_id', $accepted->json('receipt_id'));
+    $this->getJson($url.'/commands/point')->assertOk()->assertJsonPath('data.receipt_id', $accepted->json('receipt_id'));
+    $this->getJson($url.'/ranges?sheet_id=summary&range=K7')->assertOk()->assertJsonPath('data.0.cells.0.value', null);
+    expect(DB::table('v_sheets_realtime_links')->count())->toBe(3);
 })->with([false, true]);

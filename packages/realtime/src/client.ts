@@ -1,6 +1,6 @@
 import type {Command} from '@vaulter/sheets-runtime/browser';
 import {
-    WEBSOCKET_SUBPROTOCOL, applyRoomDelta, isAxisChange, record, type ClientMessage, type ServerMessage,
+    PROTOCOL, WEBSOCKET_SUBPROTOCOL, applyRoomDelta, isAxisChange, record, type ClientMessage, type ServerMessage,
     type WorkbookIntent, type WorkbookPresence, type WorkbookPresenceSelection, type WorkbookReceipt, type WorkbookRoomDelta, type WorkbookRoomSession, type WorkbookRoomState,
 } from './protocol.ts';
 
@@ -87,6 +87,12 @@ export class WorkbookRoomClient {
         try {
             const session = await this.options.session();
             if (this.#closed) return;
+            if ((session.version !== undefined && session.version !== PROTOCOL)
+                || (session.protocol !== undefined && session.protocol !== 'univer-sheets')) {
+                for (const {intent} of this.#pending.splice(0)) this.options.onConflict?.(intent, 'incompatible_binding');
+                this.close();
+                return;
+            }
             this.#session = session;
             const socket = this.#socket = new WebSocket(session.endpoint, WEBSOCKET_SUBPROTOCOL);
             const after = this.#state?.generation === session.generation ? this.#state.seq : undefined;
@@ -119,10 +125,16 @@ export class WorkbookRoomClient {
                     this.#socket?.close();
                     return;
                 }
-                nextState = applyRoomDelta(this.#state, message.delta);
+                try { nextState = applyRoomDelta(this.#state, message.delta); }
+                catch { this.#socket?.close(); return; }
                 lastDelta = message.delta;
             } else {
                 nextState = message.state;
+            }
+            if (nextState.marker.generation !== nextState.generation ||
+                (this.#state?.generation === nextState.generation && nextState.seq < this.#state.seq)) {
+                this.#socket?.close();
+                return;
             }
             if (nextState.generation !== this.#session?.generation) { this.#socket?.close(4409); return; }
             if (this.#state && this.#state.generation !== nextState.generation) {

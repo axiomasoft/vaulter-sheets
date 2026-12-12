@@ -39,6 +39,7 @@ export function replay(log: unknown, baseState?: WorkbookRoomState): WorkbookRoo
         if (!record(update) || update.seq !== cursor + 1 || typeof update.payload !== 'string') throw new Error('Journal gap');
         const decoded = decode(update.payload);
         if (decoded.digest !== update.sha256 || !record(decoded.value) || decoded.value.update_id !== update.update_id
+            || (decoded.value.seq !== undefined && decoded.value.seq !== update.seq)
             || !Array.isArray(decoded.value.commands)) throw new Error('Journal update identity mismatch');
         if (record(decoded.value.delta)) {
             current = applyDeltaPayload(current, decoded.value.commands as Command[], decoded.value.delta as WorkbookDeltaPayload);

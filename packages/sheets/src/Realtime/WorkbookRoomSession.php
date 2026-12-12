@@ -159,6 +159,11 @@ final readonly class WorkbookRoomSession
         if ($document->writeMode !== 'journal' || $document->collabState === null || $document->binding === null) {
             throw new WorkbookProblem('room_not_active', 409);
         }
+        if ($document->binding->protocol !== SpreadsheetDocumentType::COLLABORATION_PROTOCOL
+            || $document->binding->stateFormat !== SpreadsheetDocumentType::COLLABORATION_FORMAT
+            || $document->schemaVersion !== 2) {
+            throw new WorkbookProblem('incompatible_binding', 412);
+        }
     }
 
     /** @return array<string, mixed> */
@@ -253,7 +258,7 @@ final readonly class WorkbookRoomSession
             ->where('seq', '>', $after)
             ->where('seq', '<=', $head)
             ->orderBy('seq')
-            ->get(['seq', 'update_id', 'payload', 'sha256']);
+            ->get(['seq', 'update_id', 'payload', 'payload_raw', 'sha256']);
         if ($rows->count() !== $head - $after) {
             return null;
         }
@@ -263,7 +268,9 @@ final readonly class WorkbookRoomSession
             $tail[] = [
                 'seq' => is_int($row->seq) ? $row->seq : (is_numeric($row->seq) ? (int) $row->seq : 0),
                 'update_id' => Identity::stringify($row->update_id),
-                'payload' => is_string($payload) ? $payload : '',
+                'payload' => is_string($payload)
+                    ? (in_array($row->payload_raw ?? false, [true, 1, '1', 't'], true) ? base64_encode($payload) : $payload)
+                    : '',
                 'sha256' => Identity::stringify($row->sha256),
             ];
         }

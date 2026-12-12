@@ -83,6 +83,7 @@ const realtimeWorkbook = shallowRef<Workbook>()
 const realtimeMarker = shallowRef<WorkbookMarker>()
 const realtimePendingCount = ref(0)
 const realtimeConflict = ref(false)
+const recoveryDrafts = ref<string[]>([])
 const latestSelection = ref<WorkbookSelectionPayload>()
 
 const lastSavedMarker = computed(() => (realtimeEnabled.value ? (realtimeMarker.value ?? snapshotMarker.value) : snapshotMarker.value))
@@ -191,7 +192,7 @@ async function mount() {
       element.value,
       head.value.workbook,
       () => !isReadonly.value && (realtimeEnabled.value || !pending.value),
-      commands => { void reportSave(submit(commands, true)) },
+      commands => { if (!realtimeEnabled.value) void reportSave(submit(commands, true)) },
       () => { void mount().then(() => { error.value = 'This edit is outside the workbook profile.' }) },
       {
         showToolbar: props.showToolbar,
@@ -213,7 +214,6 @@ async function mount() {
               if (meta) {
                 realtimeMarker.value = meta.marker
                 realtimePendingCount.value = meta.pendingCount
-                if (meta.pendingCount === 0) realtimeConflict.value = false
               }
               notifyWorkbookChanged()
             },
@@ -226,12 +226,14 @@ async function mount() {
               renderer.value?.setPeerSelections?.(peers)
               emit('awarenessChange', peers)
             },
-            onDraftConflict: () => {
+            onDraftConflict: text => {
+              if (text) recoveryDrafts.value.push(text)
               realtimeConflict.value = true
               error.value = 'Realtime draft conflict.'
               emit('draftConflict')
             },
-            onConflict: code => {
+            onConflict: (code, draft) => {
+              if (draft) recoveryDrafts.value.push(draft)
               realtimeConflict.value = true
               error.value = `Realtime conflict: ${code}`
             },
@@ -271,7 +273,7 @@ onBeforeUnmount(() => {
 })
 
 async function persist(commands?: Command[]) {
-  if (isReadonly.value) return
+  if (isReadonly.value || realtimeEnabled.value) return
   await reportSave(commands ? submit(commands) : save())
 }
 
@@ -289,9 +291,13 @@ async function insertRow() {
 }
 
 async function reload() {
-  realtimeConflict.value = false
+  if (realtimeEnabled.value && pendingCount.value) return
   await loadCurrent()
   await nextTick()
+  if (realtimeEnabled.value && !error.value && !pendingCount.value) {
+    await mount()
+    realtimeConflict.value = false
+  }
 }
 
 function getSelection(): WorkbookSelectionPayload | undefined {
@@ -553,7 +559,7 @@ defineExpose({
       :connection-state="connectionState"
     >
       <div ref="element" class="vaulter-spreadsheet__editor" aria-label="Spreadsheet"></div>
-      <button v-if="!isReadonly && head.commands.includes('insert_row_before')" type="button" :disabled="!!pending" @click="insertRow">Insert row above</button>
+      <button v-if="!realtimeEnabled && !isReadonly && head.commands.includes('insert_row_before')" type="button" :disabled="!!pending" @click="insertRow">Insert row above</button>
     </slot>
 
     <div v-if="showExchange && head" class="vaulter-spreadsheet__exchange" data-exchange-panel>
@@ -680,7 +686,12 @@ defineExpose({
 
     <span v-if="saving" role="status">Saving…</span>
     <button v-else-if="pending && !conflict" type="button" @click="persist()">Retry save</button>
-    <button v-if="conflict" type="button" @click="reload">Load current workbook</button>
+    <p v-if="realtimeConflict" role="alert">The original target could not be confirmed. Reload and select the intended cell before editing.</p>
+    <div v-for="(draft, index) in recoveryDrafts" :key="index" data-recovery-draft>
+      <label>Unsent change <textarea readonly :value="draft" /></label>
+      <button type="button" @click="recoveryDrafts.splice(index, 1)">Dismiss copy</button>
+    </div>
+    <button v-if="conflict || realtimeConflict" :disabled="realtimeEnabled && pendingCount > 0" type="button" @click="reload">Load current workbook</button>
   </div>
 </template>
 

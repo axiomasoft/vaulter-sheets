@@ -190,8 +190,8 @@ export interface MountedRealtimeOptions {
   onState?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
   onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void
   onAwareness?: (peers: readonly WorkbookPresence[]) => void
-  onDraftConflict?: () => void
-  onConflict?: (code: string) => void
+  onDraftConflict?: (text?: string) => void
+  onConflict?: (code: string, draft?: string) => void
 }
 
 export interface MountWorkbookOptions {
@@ -656,7 +656,8 @@ export function mountWorkbook(
               syncing = true
               try {
                 if (workbook.isCellEditing()) {
-                  rt.onDraftConflict?.()
+                  rt.onDraftConflict?.(editorBridge.getEditLocation()?.documentLayoutObject?.documentModel
+                    ?.getBody()?.dataStream?.replace(/\r\n$/, ''))
                   rt.onConflict?.('draft_conflict')
                   await workbook.abortEditingAsync()
                   if (disposed) return
@@ -672,8 +673,8 @@ export function mountWorkbook(
               }
             }
           },
-          onDraftConflict: () => {
-            rt.onDraftConflict?.()
+          onDraftConflict: text => {
+            rt.onDraftConflict?.(text)
             rt.onConflict?.('draft_conflict')
           },
           onUnsupportedMutation: () => unsupported(),
@@ -687,7 +688,8 @@ export function mountWorkbook(
           },
           onConnection: rt.onConnection,
           onAwareness: rt.onAwareness,
-          onConflict: (_intent, code) => rt.onConflict?.(code),
+          onConflict: (intent, code) => rt.onConflict?.(code,
+            JSON.stringify(intent, (key, value: unknown) => key === 'expected' ? undefined : value, 2)),
         })
         if (rt.user) realtimeBinding.updateAwareness({user: rt.user, selection: null})
       })
