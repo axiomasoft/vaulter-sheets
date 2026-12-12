@@ -36,7 +36,7 @@ final class WorkbookRecoveryScope
         $resolver->run($tenant, $project, $type, $subject, $node,
             static function (DriveContext $context) use ($tenant, $project, $type, $subject, $operation): void {
                 $restore = app(RestoreTenantContext::class);
-                $host = method_exists($restore, 'hostResolver') ? $restore->hostResolver() : null;
+                $host = $restore->hostResolver();
                 if ($host !== null) {
                     try {
                         if (!HostKeyIdentity::matchesTenant($host->current(), $tenant)) {
