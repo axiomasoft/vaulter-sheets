@@ -52,11 +52,34 @@ When the runtime has the optional IronCalc package installed, a boolean `ironcal
 
 Compute SHA-256 over the RFC 8785 canonical encoding of the **entire workbook envelope**, including profile and table bindings. Use lowercase hex. Sort object keys by UTF-16 code units, print numbers using ECMAScript rules and preserve the difference between an empty object and an empty array. PHP represents objects as `stdClass`. The workbook supports fractional and large double values in cell content. Its digest uses that numeric profile independently of Office proposal digests.
 
-The owner independently verifies that the echoed base digest matches the supplied workbook, the candidate digest matches its own encoding of the returned workbook, and the calculation source digest matches the candidate. It also checks the profile and the document size limit before publishing. Some Univer operations generate new style IDs. Equivalent workbooks produced in separate runs can therefore have different candidate digests. Bind idempotency to the command fingerprint, policy, preconditions and saved receipt. Return the recorded outcome on replay and use the stored journal material to recover the acknowledged version.
+The owner compares the echoed base digest with the input marker, recomputes the candidate digest and checks that `calculation.source_sha256` matches it. Publication also requires the `ready` state, the original profile including engine and plugin versions, and a document within the configured size limit. A mismatch in any of the three digests, the profile or the calculation state in a success response yields HTTP 503 `runtime_failed`. The current head and ETag stay unchanged.
+
+For a read, the calculation source is the base digest. A dense result must contain every requested rectangle, in order, and all its cells in row-major order. The owner checks each sheet, address, coordinate and `calculated_position` against the request, including for nonadjacent table columns and semantic references. A missing `formula` or `value` field differs from an explicit null. Incomplete or stale results return HTTP 503 `runtime_failed` without partial data. Sparse projection builds use a separate selector.
+
+### Reproducing the calculation contract
+
+The [input frame](../packages/runtime/tests/fixtures/apply-request.json) follows the [budget example](../examples/workbook.json). The [shared calculation case](../packages/runtime/tests/fixtures/calculation-contract.json) supplies a table binding, a stale cached total of 999 in Summary!B2 and six typed cells in Detail!A5:F5. A read returns 35. Changing Detail!C3 from 5 to 7 produces 21 in Detail!D3 and 41 in Summary!B2, both formatted with `0.00`. The fixture pins the base digest and separate candidate digests for a price edit alone and for the editor's additional font-color command. Equal totals can belong to different workbook envelopes.
+
+A batch first changes the price and then checks number `5`, text `"5"`, formula `=2+3`, an empty cell, empty text and Boolean false. A single mistyped precondition anywhere in the second command rejects the entire batch. The CLI and HTTP runtime return `precondition_failed` without a candidate. The owner returns HTTP 409 `version_conflict` with the original workbook intact.
+
+During a keyboard edit or paste, Univer may expose the old calculated value as a temporary literal while removing a formula. The snapshot editor discards that intermediate write only when the final edit targets the same cell with the same formula precondition in the same batch. It keeps formatting commands and checks the host's supported commands against the final batch. Replacing `=2+3` with the number `5` still changes the stored type.
+
+Run these from a checkout with the [test prerequisites](guides/testing-and-ci.md) installed. The two shell scripts create disposable PostgreSQL instances through Docker.
+
+```sh
+node --test packages/runtime/tests/calculation-contract.test.ts
+APP_ENV=testing DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Contract/CalculationContractTest.php
+bash scripts/ci/workbook-contract.sh
+bash scripts/ci/workbook-browser.sh
+```
+
+If a profile upgrade breaks verification, suspend publication, restore the compatible owner and runtime pair, and rerun the case. Recompute from the current input before resuming publication.
 
 ### Changes to the head during calculation
 
 Calculate outside the transaction. Lock the document before publication and compare generation, position and digest with the base that was calculated.
+
+For an exact edit send `expected_generation` from the workbook marker and `If-Match` from the same GET. Retry the identical request with its original `command_id` after a lost response. The recorded `receipt_id` and result marker still identify that edit even when another command has advanced the head. A fresh GET supplies the current marker and ETag. Check changed inputs again before submitting a new intent.
 
 | Policy | Owner behavior |
 | --- | --- |

@@ -175,6 +175,7 @@ import {
   cellCommands,
   cellContent,
   clipboardValues,
+  coalesceFormulaEdits,
   numfmtMutationToCommands,
   resolveTableSelection,
   setFormatCommandsFromCellValues,
@@ -399,11 +400,6 @@ export function mountWorkbook(
     let batchScheduled = false
     const enqueueCommands = (commands: Command[]) => {
       if (commands.length === 0) return
-      const allowed = options.allowedCommands?.()
-      if (allowed && commands.some(cmd => !allowed.includes(cmd.kind))) {
-        unsupported()
-        return
-      }
       pendingBatch.push(...commands)
       if (!batchScheduled) {
         batchScheduled = true
@@ -413,8 +409,13 @@ export function mountWorkbook(
             pendingBatch = []
             return
           }
-          const batch = pendingBatch
+          const batch = coalesceFormulaEdits(pendingBatch)
           pendingBatch = []
+          const allowed = options.allowedCommands?.()
+          if (allowed && batch.some(cmd => !allowed.includes(cmd.kind))) {
+            unsupported()
+            return
+          }
           changed(batch)
         })
       }

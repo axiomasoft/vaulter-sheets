@@ -18,7 +18,7 @@ use Vaulter\Drive\Data\UploadSource;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\VaulterDriveServiceProvider;
 use Vaulter\Media\VaulterMediaServiceProvider;
-use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Tests\CalculationFixture;
 use Vaulter\Sheets\VaulterSheetsServiceProvider;
 use Vaulter\Testing\Fixtures\TestUser;
 use Vaulter\Testing\Support\SuiteDatabaseConnection;
@@ -128,8 +128,9 @@ Auth::guard('sanctum')->setUser($fixtureActor);
 Route::get('/api/test/ready', static fn () => response()->json(['ready' => true]));
 Route::post('/api/test/workbooks', static function (Request $request) use ($realtime) {
     $handle = DriveTestHelpers::drive();
-    $fixture = json_decode(file_get_contents(dirname(__DIR__, 2).'/packages/runtime/tests/fixtures/apply-request.json'), true)['workbook'];
-    $fixture['profile'] = WorkbookCodec::profile();
+    $fixture = $request->boolean('calculation_fixture')
+        ? CalculationFixture::load()['book']
+        : json_decode(file_get_contents(dirname(__DIR__, 2).'/packages/runtime/tests/fixtures/apply-request.json'), true)['workbook'];
     $rowCount = $request->integer('row_count');
     $columnCount = $request->integer('column_count');
     if ($rowCount > 0 && isset($fixture['native']['sheets']['detail'])) {
