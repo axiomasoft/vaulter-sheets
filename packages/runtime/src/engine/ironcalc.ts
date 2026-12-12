@@ -1,7 +1,7 @@
 import {createRequire} from 'node:module';
 import {ERROR_TYPE_SET, type ErrorType} from '@univerjs/engine-formula';
 import {toA1} from '../coordinates.ts';
-import type {JsonObject, WorkbookV2} from '../protocol.ts';
+import {WireError, type JsonObject, type WorkbookV2} from '../protocol.ts';
 
 export interface IronCalcDiscrepancy {
     sheet_id: string;
@@ -60,7 +60,13 @@ function defineNames(model: IronCalcModel, workbook: WorkbookV2, sheetOrder: str
     for (const resource of resources) {
         if (!resource || typeof resource !== 'object' || Array.isArray(resource)
             || resource.name !== 'SHEET_DEFINED_NAME_PLUGIN' || typeof resource.data !== 'string') continue;
-        const names: unknown = JSON.parse(resource.data);
+        if (resource.data.trim() === '') continue;
+        let names: unknown;
+        try {
+            names = JSON.parse(resource.data);
+        } catch {
+            throw new WireError('unsupported_content', 'Malformed defined names in the workbook');
+        }
         if (!names || typeof names !== 'object') continue;
         for (const entry of Object.values(names) as JsonObject[]) {
             if (!entry || typeof entry.name !== 'string' || typeof entry.formulaOrRefString !== 'string') continue;

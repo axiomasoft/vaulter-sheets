@@ -198,3 +198,11 @@ test('changing one input refreshes a name, an absolute reference and a dependent
         session.dispose();
     }
 });
+
+test('empty defined-name resources are valid while malformed ones give a workbook refusal', async () => {
+    const book = makeFormulaWorkbook('=A1+B1', 30);
+    book.native.resources = [{name: 'SHEET_DEFINED_NAME_PLUGIN', data: ''}];
+    assert.equal((await verifyWorkbookWithIronCalc(book)).matched, 1);
+    book.native.resources = [{name: 'SHEET_DEFINED_NAME_PLUGIN', data: '{'}];
+    await assert.rejects(() => verifyWorkbookWithIronCalc(book), {code: 'unsupported_content'});
+});
