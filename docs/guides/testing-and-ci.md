@@ -98,15 +98,19 @@ containers, end-to-end lanes, and the image job).
 
 ## Verify the Composer consumer
 
-From a Sheets checkout with the sibling Vaulter and Packman repositories and Node
-dependencies installed, run the following command.
+Use Git checkouts of Sheets, Vaulter and Packman with Node dependencies installed.
+Set `VAULTER_DIR` and `PACKMAN_DIR` if these are outside the sibling layout.
+The Vaulter checkout must include `scripts/release/build-artifacts.php`.
+The command writes to `TMPDIR`, `ARCHIVE_DIR` and `packages/runtime/dist`. The full
+run also builds `packages/vue/dist` in the Vaulter checkout.
 
 ```bash
 bash scripts/ci/package-consumers.sh --php-only
 ```
 
-The check packages tracked files from the three checkouts and supplies test version
-labels on the same sources. This exercises Composer constraints and Laravel behavior.
+The check uses Vaulter’s release builder on its current commit and packages tracked
+files from the Sheets and Packman checkouts. It supplies test version labels on the
+same sources. This exercises Composer constraints and Laravel behavior.
 Qualify published releases separately against their actual archives. The builder keeps
 the Sheets dependencies as written and compares them with `release/packages.json`.
 Both success cases boot independent Testbench applications on in-memory SQLite

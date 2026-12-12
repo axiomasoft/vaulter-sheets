@@ -70,6 +70,9 @@ def check_consumer(folder, artifacts, versions, conflict):
             dist = package["dist"]
             if dist["type"] != "zip" or Path(dist["url"]).parent != artifacts:
                 sys.exit(f"{folder.name}: {name} did not come from the fixture ZIPs")
+            installed_manifest = read_json(folder / "vendor" / name / "composer.json")
+            if "repositories" in installed_manifest or "self.version" in installed_manifest["require"].values():
+                sys.exit(f"{folder.name}: {name}/composer.json contains local development constraints")
             actual[name] = package["version"]
     if {name: actual.get(name) for name in versions} != versions or "axiomasoft/vaulter-collaboration" in actual:
         sys.exit(f"{folder.name}: unexpected tree {actual}")
@@ -90,6 +93,9 @@ def check_consumer(folder, artifacts, versions, conflict):
 
 def main(vaulter, packman, output):
     os.environ.update(APP_ENV="testing", DB_CONNECTION="sqlite", DB_DATABASE=":memory:")
+    builder = vaulter / "scripts/release/build-artifacts.php"
+    if not builder.is_file():
+        sys.exit(f"Missing Vaulter release builder {builder}. Set VAULTER_DIR to the matching Git checkout.")
     output.mkdir(exist_ok=True, parents=True)
     report = output / "php-consumers.json"
     report.unlink(missing_ok=True)
@@ -111,9 +117,13 @@ def main(vaulter, packman, output):
         for module in ("core", "plugins", "schema"):
             source = packman / "packages" / module
             pack(source, pins[read_json(source / "composer.json")["name"]], artifacts)
+        # Vaulter publishes prepared archives with internal self.version constraints expanded.
         for version in ("1.0.0", "1.0.1", "2.0.0"):
+            build = Path(work) / f"base-{version}"
+            subprocess.run(["php", builder, f"--version={version}", f"--out={build}"],
+                           cwd=vaulter, check=True)
             for name in BASE:
-                pack(vaulter / "packages" / name.removeprefix("axiomasoft/vaulter-"), version, artifacts)
+                shutil.move(build / f"{name.replace('/', '-')}-{version}.zip", artifacts)
 
         results = {
             "commits": {
