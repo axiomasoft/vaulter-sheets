@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
@@ -18,15 +19,18 @@ use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Schema\ValueObjects\KeyColumnExpectation;
 use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Events\CellProjectionReady;
 use Vaulter\Sheets\Jobs\RunWorkbookCommand;
 use Vaulter\Sheets\Jobs\RunWorkbookExchange;
+use Vaulter\Sheets\Jobs\WorkbookRecoveryScope;
 use Vaulter\Sheets\Projections\PublishCellProjection;
 use Vaulter\Sheets\Schema\SheetsSchema;
 use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Tests\TestCase;
+use Vaulter\Tenancy\RestoreTenantContext;
 use Vaulter\Tenancy\Tenancy;
 use Vaulter\Testing\Fixtures\TestUser;
 use Vaulter\Testing\Tenancy\MutableTenantResolver;
@@ -239,4 +243,22 @@ it('persists UUID tenant_id and subject_id across commands, exchange jobs, and e
         'sheets_exchange_admissions.tenant_id:HK',
         'sheets_exchange_admissions.subject_id:HK',
     );
+});
+
+it('refuses incomplete or conflicting recovery keys before invoking the host', function (): void {
+    $host = Mockery::mock(WorkbookRecoveryContext::class);
+    $host->shouldNotReceive('run');
+    $row = ['tenant_id' => '0', 'project_scope' => 'drive:1', 'subject_type' => 'user', 'subject_id' => 42];
+    $unexpected = static fn () => throw new LogicException('Unexpected operation');
+    foreach (array_keys($row) as $key) {
+        WorkbookRecoveryScope::run((object) ([$key => ''] + $row), 'node', $host, $unexpected);
+    }
+    Context::scope(
+        fn () => WorkbookRecoveryScope::run((object) $row, 'node', $host, $unexpected),
+        [RestoreTenantContext::CONTEXT_KEY => 'another'],
+    );
+
+    $central = Mockery::mock(WorkbookRecoveryContext::class);
+    $central->shouldReceive('run')->once()->with('0', 'drive:1', 'user', '42', 'node', Mockery::type(Closure::class));
+    WorkbookRecoveryScope::run((object) $row, 'node', $central, $unexpected);
 });

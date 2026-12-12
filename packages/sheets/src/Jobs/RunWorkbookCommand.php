@@ -14,7 +14,6 @@ use Vaulter\Sheets\Actions\CommitWorkbookCommand;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Runtime\StrictJson;
-use Vaulter\Sheets\Support\HostKeyIdentity;
 
 final class RunWorkbookCommand implements ShouldBeUnique, ShouldQueue
 {
@@ -46,24 +45,13 @@ final class RunWorkbookCommand implements ShouldBeUnique, ShouldQueue
         if (!$intent instanceof stdClass) {
             return;
         }
-        $tenantId = is_string($row->tenant_id ?? null) || is_int($row->tenant_id ?? null) ? (string) $row->tenant_id : '';
-        $projectScope = is_string($row->project_scope ?? null) ? $row->project_scope : '';
-        $subjectType = is_string($row->subject_type ?? null) ? $row->subject_type : '';
-        $subjectId = is_string($row->subject_id ?? null) || is_int($row->subject_id ?? null) ? (string) $row->subject_id : '';
         $nodeId = is_string($intent->node_id ?? null) ? $intent->node_id : '';
         $ifMatch = is_string($intent->if_match ?? null) ? $intent->if_match : null;
         if ($nodeId === '') {
             return;
         }
-        $resolver->run($tenantId, $projectScope, $subjectType, $subjectId, $nodeId,
-            static function (DriveContext $context) use ($tenantId, $projectScope, $subjectType, $subjectId, $nodeId, $ifMatch, $intent, $commit): void {
-                $actor = $context->actor->ref();
-                if (!HostKeyIdentity::matches($context->operation->tenant->id, $tenantId)
-                    || $context->operation->scope->kind.':'.$context->operation->scope->id !== $projectScope
-                    || ($actor->type ?? '') !== $subjectType
-                    || !HostKeyIdentity::matches($actor->id, $subjectId)) {
-                    return;
-                }
+        WorkbookRecoveryScope::run($row, $nodeId, $resolver,
+            static function (DriveContext $context) use ($nodeId, $ifMatch, $intent, $commit): void {
                 $commit->execute($context, $nodeId, WorkbookCommand::fromWire($intent, $ifMatch));
             });
     }
