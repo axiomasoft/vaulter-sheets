@@ -324,3 +324,43 @@ it('checks realtime /readyz via vaulter-sheets:doctor-runtime when realtime is c
         ->expectsOutputToContain('realtime_unavailable')
         ->assertExitCode(1);
 });
+
+it('keeps the marker, calculated position and frozen value of each checkpoint after another edit', function (): void {
+    [$node, $sheet, $url] = createSemanticWorkbook($this);
+    $request = Request::create('/');
+    $request->setUserResolver(fn (): TestUser => $this->actor);
+    $context = app(NodeRequestContext::class)->resolve($request, $node);
+    $reader = app(WorkbookSemanticReferenceReader::class);
+    $source = app(WorkbookReviewSource::class);
+    $snapshots = [];
+    foreach ([200, 201] as $value) {
+        $head = $this->getJson($url)->assertOk();
+        $revision = (string) $this->postJson(V1::url('documents/'.$node.'/revisions'), [
+            'label' => 'Amount '.$value,
+        ], ['Idempotency-Key' => (string) Str::uuid()])->assertCreated()->json('data.id');
+        $snapshots[] = [$revision, $head->json('data.marker'), $source->freeze(
+            $context, $node, $revision, $sheet, 'expenses', ['r_alpha'], ['amount'],
+        )];
+        $this->postJson($url.'/commands', [
+            'command_id' => 'advance-'.$value,
+            'expected_generation' => $head->json('data.marker.generation'),
+            'policy' => 'exact_base',
+            'commands' => [[
+                'kind' => 'set_number', 'sheet_id' => $sheet, 'row' => 2, 'column' => 2,
+                'expected' => ['number' => $value], 'value' => $value + 1,
+            ]],
+        ], ['If-Match' => $head->headers->get('ETag')])->assertOk();
+    }
+    expect($snapshots[0][1]['position'])->toBeLessThan($snapshots[1][1]['position']);
+    foreach ($snapshots as [$revision, $marker, $expected]) {
+        $semantic = $reader->snapshotReference($context, $node, 'expenses', ['r_alpha'], ['amount'], $revision);
+        $range = $reader->readRangeAtRevision($context, $node, $sheet, 'B2', 1, ['value'], $revision);
+        foreach ([$semantic, $range] as $result) {
+            expect($result['marker']->position)->toBe($marker['position'])
+                ->and($result['marker']->generation)->toBe($marker['generation'])
+                ->and($result['marker']->sha256)->toBe($marker['sha256']);
+        }
+        expect($semantic['calculated_position'])->toBe($marker['position'])
+            ->and($source->freeze($context, $node, $revision, $sheet, 'expenses', ['r_alpha'], ['amount']))->toEqual($expected);
+    }
+});

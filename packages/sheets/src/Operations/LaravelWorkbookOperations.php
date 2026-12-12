@@ -193,7 +193,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             throw new WorkbookProblem('resource_unavailable', 404);
         }
 
-        $marker = self::marker($state);
+        $marker = self::revisionMarker($state, $revisionId);
         $cachedHead = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
         if ($cachedHead !== null) {
             $ranges = $this->projections->ranges($cachedHead, $sheet, [$range => $bounds], $maxCells);
@@ -251,7 +251,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             } catch (NodeNotFoundException|NotADocumentException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
                 throw new WorkbookProblem('resource_unavailable', 404);
             }
-            $marker = self::marker($state);
+            $marker = self::revisionMarker($state, $revisionId);
             $snapshot = $this->codec->snapshot($state->content);
             $cached = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
 
@@ -812,6 +812,19 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         }
 
         return $state;
+    }
+
+    private static function revisionMarker(DocumentSnapshot $state, string $revisionId): WorkbookMarker
+    {
+        // Documents exposes the live epoch and position on the outer snapshot even for historical reads.
+        $revision = $state->revision;
+        if ($revision === null || $revision->id !== $revisionId || $revision->nodeId !== $state->nodeId
+            || $revision->documentId !== $state->documentId || $revision->type !== SpreadsheetDocumentType::KEY
+            || $revision->epoch < 0 || $revision->stateVersion < 0) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
+
+        return new WorkbookMarker($revision->epoch, $revision->stateVersion, $state->content->contentHash());
     }
 
     private static function marker(DocumentSnapshot $state): WorkbookMarker
