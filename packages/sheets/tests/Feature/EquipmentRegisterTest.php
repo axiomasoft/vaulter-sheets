@@ -39,8 +39,8 @@ beforeEach(function () use ($examples, $exchange): void {
     $this->docs = Documents::in($this->drive);
     $this->database = app(VaulterDatabase::class);
     $this->register = new EquipmentRegister($this->database, 'https://office.example');
-    Gate::define('draft-equipment-act', fn ($user) => $user === $this->user);
-    Gate::define('issue-equipment-act', fn ($user) => $user === $this->user);
+    Gate::define('draft-equipment-act', fn ($user): bool => $user === $this->user);
+    Gate::define('issue-equipment-act', fn ($user): bool => $user === $this->user);
     if ($exchange) {
         app()->instance(EmbeddedSourceResolver::class, new WorkbookReleaseSources(
             app(WorkbookReviewSource::class)->freeze(...), 'https://office.example',
@@ -113,7 +113,7 @@ it('binds ten acts exactly once and preserves the pinned row after a reordered i
             fclose($download->stream);
         }
     }
-    Gate::define('draft-equipment-act', static fn () => false);
+    Gate::define('draft-equipment-act', static fn (): false => false);
     expect(fn () => ($this->draft)($source, 2))->toThrow(AuthorizationException::class);
 })->group('office-sheets');
 
@@ -140,7 +140,7 @@ if ($exchange) {
             ->and($releases->list($act['node']))->toHaveCount(1)
             ->and($this->database->connection()->table('equipment_acts')->value('release_id'))->toBeNull();
 
-        Gate::define('issue-equipment-act', fn ($user) => $user === $this->user);
+        Gate::define('issue-equipment-act', fn ($user): bool => $user === $this->user);
         $actual = $this->register->issue($this->drive, 'request-1');
         expect($actual->id)->not->toBe($other->id)
             ->and($this->register->issue($this->drive, 'request-1')->id)->toBe($actual->id)

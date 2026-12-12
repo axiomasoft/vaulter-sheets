@@ -10,6 +10,7 @@ use Illuminate\Support\Str;
 use JsonException;
 use PDOException;
 use stdClass;
+use Throwable;
 use Vaulter\Database\VaulterDatabase;
 use Vaulter\Documents\Contracts\AtomicDocumentMutation;
 use Vaulter\Documents\Contracts\LockedDocumentMutation;
@@ -569,7 +570,7 @@ final readonly class WorkbookExchange
         try {
             // The blob store may have blocked since the first permission check.
             $this->assertResultAccess($context, $row);
-        } catch (\Throwable $error) {
+        } catch (Throwable $error) {
             fclose($stream);
 
             throw $error;

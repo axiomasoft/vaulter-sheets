@@ -46,7 +46,7 @@ final readonly class WorkbookReviewSource
             || !is_array($cells) || count($cells) !== count($rowIds) * count($columnIds)) {
             throw new WorkbookProblem('unknown_target', 422);
         }
-        $values = array_map(static fn (stdClass $value): array => get_object_vars($value), self::values($cells));
+        $values = array_map(get_object_vars(...), self::values($cells));
 
         return [
             'sourceKind' => 'sheets.workbook_revision', 'sourceNodeId' => $node, 'sourceRevisionId' => $revisionId,
