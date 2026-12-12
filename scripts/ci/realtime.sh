@@ -34,10 +34,18 @@ export SHEETS_REALTIME_OWNER_TOKEN_FILE="$work/owner.key"
 
 npm run build --workspace @vaulter/sheets-runtime
 npm run build --workspace @vaulter/sheets-realtime
-node --test packages/realtime/tests/restart.test.ts
-php vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Feature/WorkbookRealtimeTest.php
+owner_options=()
+if [[ -n ${SHEETS_BENCH_REPORT:-} ]]; then
+    export SHEETS_BENCH_DIR="$work" SHEETS_BENCH_CONTAINER="$db"
+    unset SHEETS_RUNTIME_URL PHP_CLI_SERVER_WORKERS
+    owner_options=(-d memory_limit=1536M)
+    mkdir -p "$work/media"
+else
+    node --test packages/realtime/tests/restart.test.ts
+    php vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Feature/WorkbookRealtimeTest.php
+fi
 php tests/e2e/owner.php > "$work/migrate.log" 2>&1
-php -S "127.0.0.1:${SHEETS_OWNER_PORT:-18086}" tests/e2e/owner.php > "$work/owner.log" 2>&1 &
+php "${owner_options[@]}" -S "127.0.0.1:${SHEETS_OWNER_PORT:-18086}" tests/e2e/owner.php > "$work/owner.log" 2>&1 &
 owner=$!
 node node_modules/vite/bin/vite.js --config tests/e2e/vite.config.mjs --host 127.0.0.1 --port "${SHEETS_BROWSER_PORT:-15176}" --strictPort > "$work/vite.log" 2>&1 &
 browser=$!
@@ -46,4 +54,9 @@ for elapsed in {1..40}; do
     sleep 1
 done
 curl -fsS "$SHEETS_BROWSER_URL/api/test/ready" >/dev/null
-TMPDIR="$work" node node_modules/@playwright/test/cli.js test --config tests/e2e/realtime.playwright.config.mjs
+if [[ -n ${SHEETS_BENCH_REPORT:-} ]]; then
+    kill -0 "$owner" "$browser"
+    TMPDIR="$work" node bench/probes/office/run.mjs
+else
+    TMPDIR="$work" node node_modules/@playwright/test/cli.js test --config tests/e2e/realtime.playwright.config.mjs
+fi
