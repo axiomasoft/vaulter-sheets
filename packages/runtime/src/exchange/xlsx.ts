@@ -17,45 +17,8 @@ import {
     type ImportResult,
     type SheetExchangeSummary,
 } from './types.ts';
+import {BUILTIN_NUMFMTS, builtinFormatIds, exportNumber, importIsoDate, importNumber, isCalendarNumFmt} from './xlsx-formats.ts';
 import {inspectAndReadXlsxZip} from './zip-guard.ts';
-
-const EXCEL_1904_OFFSET_DAYS = 1462;
-const SERIAL_60_LEAP_BUG = 60;
-
-const BUILTIN_NUMFMTS: Readonly<Record<number, string>> = {
-    0: 'General',
-    1: '0',
-    2: '0.00',
-    3: '#,##0',
-    4: '#,##0.00',
-    9: '0%',
-    10: '0.00%',
-    11: '0.00E+00',
-    12: '# ?/?',
-    13: '# ??/??',
-    14: 'yyyy-mm-dd',
-    15: 'd-mmm-yy',
-    16: 'd-mmm',
-    17: 'mmm-yy',
-    18: 'h:mm AM/PM',
-    19: 'h:mm:ss AM/PM',
-    20: 'h:mm',
-    21: 'h:mm:ss',
-    22: 'm/d/yy h:mm',
-    37: '#,##0 ;(#,##0)',
-    38: '#,##0 ;[Red](#,##0)',
-    39: '#,##0.00;(#,##0.00)',
-    40: '#,##0.00;[Red](#,##0.00)',
-    45: 'mm:ss',
-    46: '[h]:mm:ss',
-    47: 'mmss.0',
-    48: '##0.0E+0',
-    49: '@',
-};
-
-const BUILTIN_CALENDAR_NUMFMT_IDS = new Set([
-    14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 36, 50, 51, 54, 57, 58,
-]);
 
 const BORDER_SIDES = new Map<string, string>([['left', 'l'], ['right', 'r'], ['top', 't'], ['bottom', 'b']]);
 const BORDER_STYLES = new Map<string, BorderStyleTypes>([
@@ -163,24 +126,6 @@ function formatRangeA1(range: {startRow: number; startColumn: number; endRow: nu
     const start = `${columnLetters(range.startColumn + 1)}${range.startRow + 1}`;
     const end = `${columnLetters(range.endColumn + 1)}${range.endRow + 1}`;
     return start === end ? start : `${start}:${end}`;
-}
-
-function isCalendarNumFmt(numFmtId: number, pattern?: string): boolean {
-    if (!pattern) return BUILTIN_CALENDAR_NUMFMT_IDS.has(numFmtId);
-    const stripped = pattern
-        .replace(/"[^"]*"|[\\_*].|\[(?![hms]+\])[^\]]*\]/gi, '')
-        .replace(/AM\/PM|A\/P/gi, '')
-        .toLowerCase();
-    return stripped.split(';').some(section => {
-        const tokens = section.match(/\[[hms]+\]|y+|d+|m+|h+|s+/g) ?? [];
-        return tokens.some((token, i) => {
-            if (/^[yd]|^mmm/.test(token)) return true;
-            // A short m token means minutes after hours or before seconds.
-            return /^m{1,2}$/.test(token)
-                && !/^\[?h/.test(tokens[i - 1] ?? '')
-                && !/^\[?s/.test(tokens[i + 1] ?? '');
-        });
-    });
 }
 
 const DEFAULT_THEME_PALETTE: Record<string, string> = {
@@ -1656,40 +1601,19 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                             cellObj.t = 1;
                             cellObj.v = vText;
                         } else if (currentCellType === 'd') {
-                            const parsedMs = Date.parse(vText);
-                            if (Number.isFinite(parsedMs)) {
-                                // Convert ISO-8601 date to Excel 1900 serial (epoch 1899-12-30 UTC accounts for Lotus 1900 leap bug).
-                                const excelEpochMs = Date.UTC(1899, 11, 30);
-                                cellObj.t = 2;
-                                cellObj.v = (parsedMs - excelEpochMs) / 86_400_000;
-                            } else {
-                                cellObj.t = 1;
-                                cellObj.v = vText;
-                            }
+                            const date = importIsoDate(vText);
+                            cellObj.t = date.t;
+                            cellObj.v = date.v;
                         } else if (vText !== '') {
-                            const num = Number(vText);
-                            if (Number.isFinite(num)) {
-                                const numFmtId = parsedStyles.numFmtIds[currentCellStyleIdx] ?? 0;
-                                const numFmtPat = parsedStyles.numFmtPatterns[currentCellStyleIdx];
-                                let adjusted = num;
-                                if (isCalendarNumFmt(numFmtId, numFmtPat)) {
-                                    if (wbMeta.date1904) {
-                                        adjusted = num + EXCEL_1904_OFFSET_DAYS;
-                                        diagnostics.push({
-                                            code: 'date1904_shifted',
-                                            message: `Shifted 1904 date serial (${num}) by +1462 to 1900 epoch (${adjusted}); 1900 leap-year serial 60 boundary accounted for`,
-                                            target: `${meta.name}!${currentCellRef}`,
-                                        });
-                                    } else if (Math.trunc(num) === SERIAL_60_LEAP_BUG) {
-                                        diagnostics.push({
-                                            code: 'serial_60_leap_bug',
-                                            message: 'Preserved Excel 1900 serial 60 (1900-02-29 Lotus compatibility date)',
-                                            target: `${meta.name}!${currentCellRef}`,
-                                        });
-                                    }
-                                }
+                            const number = importNumber(
+                                vText, parsedStyles.numFmtIds[currentCellStyleIdx] ?? 0,
+                                parsedStyles.numFmtPatterns[currentCellStyleIdx], wbMeta.date1904,
+                                `${meta.name}!${currentCellRef}`,
+                            );
+                            if (number) {
+                                if (number.warning) diagnostics.push(number.warning);
                                 cellObj.t = 2;
-                                cellObj.v = adjusted;
+                                cellObj.v = number.value;
                             }
                         }
                     } else {
@@ -2059,11 +1983,7 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
     };
 
     const numFmtsList: {id: number; code: string}[] = [];
-    const numFmtIdByCode = new Map<string, number>();
-    for (const [idStr, code] of Object.entries(BUILTIN_NUMFMTS)) {
-        // Built-in 14 is locale-dependent. Preserve the explicit yyyy-mm-dd pattern.
-        if (idStr !== '14') numFmtIdByCode.set(code, Number(idStr));
-    }
+    const numFmtIdByCode = builtinFormatIds();
     let nextCustomNumFmtId = 164;
     const ensureNumFmt = (pattern: string | undefined): number => {
         if (!pattern || pattern === 'General') return 0;
@@ -2265,10 +2185,7 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
                         cellTypeAttr = ' t="b"';
                         valXml = `<v>${cell.v === 1 || cell.v === true ? '1' : '0'}</v>`;
                     } else if (typeof cell.v === 'number' && Number.isFinite(cell.v)) {
-                        let outNum = cell.v;
-                        if (dateSystem === '1904' && isDate && !formulaRaw) {
-                            outNum = cell.v - EXCEL_1904_OFFSET_DAYS;
-                        }
+                        const outNum = exportNumber(cell.v, dateSystem, isDate, Boolean(formulaRaw));
                         valXml = `<v>${String(outNum)}</v>`;
                     } else if (typeof cell.v === 'string') {
                         if (formulaRaw) {

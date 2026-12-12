@@ -7,6 +7,7 @@ import {test} from 'node:test';
 import {deflateRawSync} from 'node:zlib';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import {unzipSync, zipSync} from 'fflate';
+import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {runOperation} from '../src/operation.ts';
 import {WIRE_PROFILE} from '../src/profile.ts';
 import {canonicalize, sha256Canonical, type JsonObject, type WorkbookV2} from '../src/protocol.ts';
@@ -1106,5 +1107,36 @@ test('CLI and HTTP count empty CSV fields against the same physical cell budget'
         }
     } finally {
         handler.close();
+    }
+});
+
+test('keeps serial fractions, percentage, hidden display and ordered date warnings through XLSX', async () => {
+    const styles = '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<numFmts count="1"><numFmt numFmtId="164" formatCode=";;;"/></numFmts>' +
+        '<cellXfs count="4"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="9"/><xf numFmtId="164"/></cellXfs></styleSheet>';
+    const sheet = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<sheetData><row r="1"><c r="A1" s="1"><v>60.25</v></c><c r="B1" s="2"><v>0.5</v></c>' +
+        '<c r="C1" s="3"><v>41</v></c><c r="D1" s="1"><v>60.75</v></c>' +
+        '<c r="E1" t="d"><v>2025-01-02T12:00:00Z</v></c></row></sheetData></worksheet>';
+    for (const date_system of ['1900', '1904'] as const) {
+        const shift = date_system === '1904' ? 1462 : 0;
+        const code = shift ? 'date1904_shifted' : 'serial_60_leap_bug';
+        const bytes = makeMinimalXlsx({'xl/styles.xml': styles}, sheet, `<workbookPr date1904="${shift ? 1 : 0}"/>`);
+        const first = await importXlsx(bytes, {});
+        const second = await importXlsx((await exportXlsx(first.workbook, {date_system})).bytes, {});
+        for (const result of [first, second]) {
+            const warnings = result.report.diagnostics.filter(item => item.code === code);
+            assert.deepEqual(warnings.map(w => w.target), ['Sheet1!A1', 'Sheet1!D1']);
+            const rows = (result.workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>;
+            assert.deepEqual(Object.values(rows['0']).map(cell => [cell.t, cell.v]),
+                [[2, 60.25 + shift], [2, 0.5], [2, 41], [2, 60.75 + shift], [2, 45659.5]]);
+            const session = UniverWorkbookSession.open(result.workbook.native);
+            try {
+                assert.equal(session.readback('sheet_1', {row: 1, column: 2}).display_text, '50%');
+                assert.equal(session.readback('sheet_1', {row: 1, column: 3}).display_text, '');
+            } finally {
+                session.dispose();
+            }
+        }
     }
 });
