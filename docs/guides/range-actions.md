@@ -20,3 +20,7 @@ selection to return. A new snapshot clears the list. At most 10,000 rows are
 searched. The filter text and results stay in memory. A failed check leaves
 all destinations unchanged. Workbook permissions and owner command checks
 remain authoritative.
+
+Sorting moves the bound cells and IDs of one table together. If another
+table uses any of those cells for a header or record, the owner refuses
+the sort. Tables in separate columns can still be sorted independently.

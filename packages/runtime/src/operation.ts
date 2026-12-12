@@ -904,6 +904,7 @@ async function applyCommand(session: UniverWorkbookSession, bindings: TableBindi
         case 'sort_table': {
             const table = bindings.table(cmd.sheet_id, cmd.table_id);
             const keyColumn = bindings.columnOf(table, cmd.column_id);
+            bindings.assertIndependentSort(table);
             const result = await session.sortTableRows(cmd.sheet_id, table, keyColumn, cmd.direction ?? 'asc', limits.calculation_timeout_ms);
             if (result !== null) {
                 bindings.reorderRows(cmd.sheet_id, cmd.table_id, result.ordered);

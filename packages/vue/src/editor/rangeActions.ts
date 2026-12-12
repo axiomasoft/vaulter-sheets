@@ -14,9 +14,10 @@ export function parseAddress(address: string) {
 }
 
 export function selectionTable(tables: readonly TableBinding[], range: WorkbookSelectionRange) {
-  return tables.find(table => table.sheet_id === range.sheet_id
+  const candidates = tables.filter(table => table.sheet_id === range.sheet_id
     && table.columns.some(c => c.column === range.start_column)
     && (table.header_row === range.start_row || table.rows.some(r => r.row === range.start_row)))
+  return candidates.length === 1 ? candidates[0] : undefined
 }
 
 export function fillDownCommands(

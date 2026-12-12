@@ -1032,6 +1032,38 @@ test('supports define_table, append_table_row, and sort_table while refusing uns
     }
 });
 
+test('sorting refuses shared table members and headers but permits side-by-side records', async () => {
+    for (const [column, header, row, shared] of [[2, 1, 3, true], [2, 3, 4, true], [3, 1, 3, false]] as const) {
+        const input = request('apply');
+        const workbook = input.workbook as JsonObject;
+        workbook.tables = [
+            {
+                sheet_id: 'detail', table_id: 'items', header_row: 1,
+                columns: [{column_id: 'qty', column: 2}],
+                rows: [{row_id: 'first', row: 2}, {row_id: 'second', row: 3}],
+            },
+            {
+                sheet_id: 'detail', table_id: 'other', header_row: header,
+                columns: [{column_id: 'other-qty', column}],
+                rows: [{row_id: 'stationary', row}],
+            },
+        ];
+        (input.base as JsonObject).sha256 = sha256Canonical(workbook);
+        input.commands = [{kind: 'sort_table', sheet_id: 'detail', table_id: 'items', column_id: 'qty', direction: 'desc'}];
+        const result = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+        if (shared) {
+            if (result.ok) assert.fail('an overlapping sort must not return a candidate');
+            assert.equal(result.error.code, 'unsupported_content');
+            assert.equal((result.error.detail as {reason?: string})?.reason, 'overlapping_table_bindings');
+        } else {
+            if (!result.ok || result.operation !== 'apply') assert.fail(JSON.stringify(result));
+            const bindings = result.workbook.tables;
+            assert.equal(bindings.find(t => t.table_id === 'items')?.rows[0].row_id, 'second');
+            assert.deepEqual(bindings.find(t => t.table_id === 'other')?.rows, [{row_id: 'stationary', row: 3}]);
+        }
+    }
+});
+
 test('sort_table preserves raw numeric values and numfmt display_text across styled cells', async () => {
     const base = request('apply');
     base.commands = [

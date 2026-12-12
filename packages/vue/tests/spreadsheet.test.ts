@@ -550,6 +550,13 @@ describe('VaulterSpreadsheet', () => {
 describe('range actions', () => {
   const selected = {sheet_id: 'detail', start_row: 2, start_column: 3, end_row: 4, end_column: 3, a1: 'C2:C4'}
 
+  it('does not choose a table by array order when two bindings claim the same cell', () => {
+    const table = {sheet_id: 'detail', table_id: 'items', header_row: 1, rows: [{row: 2, row_id: 'r'}],
+      columns: [{column: 3, column_id: 'price'}]}
+    expect(selectionTable([table], selected)).toBe(table)
+    expect(selectionTable([table, {...table, table_id: 'other'}], selected)).toBeUndefined()
+  })
+
   it('rejects a protected cell in the rectangle before any optimistic edit', () => {
     const write = vi.fn()
     expect(() => {
