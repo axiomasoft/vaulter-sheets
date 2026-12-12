@@ -442,3 +442,56 @@ for (const [row, expected] of [[2, { formula: '=B2*C2' }], [5, null]] as const) 
     expect(cell).toMatchObject({ value: 11, formula: '=3+8' })
   })
 }
+
+test('navigates and filters locally, rejects a partial paste and restores the active range', async ({page}) => {
+  const id = await createWorkbook(page, {column_count: 10, reconcile_fixture: true})
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
+  const requests: string[] = []
+  page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/commands')) requests.push(req.postData() ?? '') })
+  async function go(range: string) {
+    await page.locator('[data-range-address]').fill(range)
+    await page.locator('[data-range-address]').press('Enter')
+    await expect(page.locator('[data-range-status]')).toContainText('detail!' + range)
+  }
+  await go('A2:A3')
+  await page.locator('[data-range-filter]').fill('Гру')
+  await page.locator('[data-range-filter]').press('Enter')
+  const result = page.locator('[data-filter-results]').getByRole('button', {name: /A3.*Груши/})
+  await result.press('Enter')
+  await expect(page.locator('[data-range-status]')).toContainText('detail!A3')
+  await page.getByRole('button', {name: 'Back to selection'}).press('Enter')
+  await expect(page.locator('[data-range-status]')).toContainText('detail!A2:A3')
+  await go('J2')
+  await dispatchPaste(page, {plain: '8\t9'})
+  await expect(page.locator('[data-range-error]')).toContainText('fit the sheet')
+  expect(requests).toEqual([])
+  expect((await readRange(page, id, 'detail', 'J2'))[0]?.value ?? null).toBeNull()
+  await go('I2')
+  const saved = page.waitForResponse(r => r.url().endsWith('/commands') && r.request().method() === 'POST')
+  await dispatchPaste(page, {plain: '8\t9'})
+  expect((await saved).ok()).toBeTruthy()
+  expect(requests).toHaveLength(1)
+  expect(JSON.parse(requests[0]).commands).toMatchObject([{kind: 'set_values', row: 2, column: 9}])
+  await go('I2:J2')
+  await page.reload()
+  await expect(page.locator('[data-range-status]')).toContainText('detail!I2:J2', {timeout: 20_000})
+  expect((await readRange(page, id, 'detail', 'I2:J2')).map(c => c.value)).toEqual([8, 9])
+})
+
+test('sorts the shared table by price and keeps the selected record', async ({page}) => {
+  const id = await createWorkbook(page, {reconcile_fixture: true})
+  await page.goto(`/?node=${id}`)
+  await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
+  await page.locator('[data-range-address]').fill('C2')
+  await page.locator('[data-range-address]').press('Enter')
+  const saved = page.waitForResponse(r => r.url().endsWith('/commands') && r.request().method() === 'POST')
+  await page.getByRole('button', {name: 'Sort table ascending'}).press('Enter')
+  const response = await saved
+  expect(response.ok()).toBeTruthy()
+  expect(response.request().postDataJSON().commands).toEqual([
+    {kind: 'sort_table', sheet_id: 'detail', table_id: 'items', column_id: 'price', direction: 'asc'},
+  ])
+  await expect(page.locator('[data-range-status]')).toContainText('detail!C3')
+  expect((await readRange(page, id, 'detail', 'C3'))[0]?.value).toBe(10)
+})

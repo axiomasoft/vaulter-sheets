@@ -4,7 +4,7 @@ import '@univerjs/docs-ui/lib/index.css'
 import '@univerjs/sheets-ui/lib/index.css'
 import '@univerjs/sheets-formula-ui/lib/index.css'
 import '@univerjs/sheets-numfmt-ui/lib/index.css'
-import { htmlClipboardValues } from './cellCommands'
+import { checkRectangle, fillDownCommands, parseAddress, selectionTable, type LocalMatch } from './rangeActions'
 import {
   CanceledError,
   CellValueType,
@@ -23,7 +23,7 @@ import {
 import { FUniver } from '@univerjs/core/facade'
 import { UniverDocsPlugin } from '@univerjs/docs'
 import { UniverDocsUIPlugin } from '@univerjs/docs-ui'
-import { UniverFormulaEnginePlugin } from '@univerjs/engine-formula'
+import { FormulaDataModel, UniverFormulaEnginePlugin } from '@univerjs/engine-formula'
 import { UniverRenderEnginePlugin } from '@univerjs/engine-render'
 import {
   AddWorksheetMergeAllCommand,
@@ -173,11 +173,13 @@ import type {
   WorkbookPresenceSelection,
   WorkbookRoomSession,
   WorkbookSelectionPayload,
+  WorkbookSelectionRange,
 } from '../api/workbooks'
 import {
   cellCommands,
   cellContent,
   clipboardValues,
+  htmlClipboardValues,
   numfmtMutationToCommands,
   resolveTableSelection,
   setFormatCommandsFromCellValues,
@@ -201,6 +203,7 @@ export interface MountWorkbookOptions {
   locale?: WorkbookLocale
   allowedCommands?: () => readonly string[]
   onSelectionChange?: (payload: WorkbookSelectionPayload) => void
+  onEditFeedback?: (reason: string) => void
   pendingCellKeys?: () => ReadonlySet<string>
   realtime?: MountedRealtimeOptions
 }
@@ -211,6 +214,10 @@ export interface MountedWorkbook {
   dispose(): void
   selectedRow(): {sheet_id: string; row: number} | undefined
   getSelection?(): WorkbookSelectionPayload | undefined
+  navigate?(sheetId: string | undefined, address: string, focus?: boolean): boolean
+  fillDown?(): Command[]
+  filterRows?(text: string): LocalMatch[]
+  sortTable?(direction: 'asc' | 'desc'): Command
   setPeerSelections?(peers: readonly WorkbookPresence[]): void
 }
 
@@ -517,6 +524,91 @@ export function mountWorkbook(
       }
     })
 
+    function navigate(sheetId: string | undefined, address: string, focus = true): boolean {
+      const bounds = parseAddress(address)
+      const sheet = sheetId ? workbook.getSheetBySheetId(sheetId) : workbook.getActiveSheet()
+      if (!sheet || !bounds || workbook.isCellEditing()
+        || bounds.endRow > sheet.getMaxRows() || bounds.endColumn > sheet.getMaxColumns()) return false
+      if (workbook.getActiveSheet().getSheetId() !== sheet.getSheetId()) workbook.setActiveSheet(sheet)
+      const row = bounds.startRow - 1
+      const column = bounds.startColumn - 1
+      sheet.setActiveRange(sheet.getRange(row, column,
+        bounds.endRow - row, bounds.endColumn - column))
+      sheet.scrollToCell(row, column)
+      if (focus) element.focus({preventScroll: true})
+      emitSelection()
+      return true
+    }
+
+    function selectedRange(): WorkbookSelectionRange {
+      const selection = getSelectionPayload()
+      if (!selection?.range || selection.ranges.length !== 1) throw new Error('Select a single range first.')
+      return selection.range
+    }
+
+    function writable(row: number, column: number, height: number, width: number) {
+      if (!editable() || workbook.isCellEditing()) throw new Error('Finish the current edit before changing a range.')
+      const sheet = workbook.getActiveSheet()
+      const permission = sheet.getWorksheetPermission()
+      const spills = injector.get(FormulaDataModel).getArrayFormulaCellData()[workbook.getId()]?.[sheet.getSheetId()]
+      checkRectangle(row, column, height, width, sheet.getMaxRows(), sheet.getMaxColumns(), (r, c) =>
+        permission.canEditCell(r, c) && sheet.getSheet().getRowVisible(r)
+        && (spills?.[r]?.[c] == null || !!sheet.getRange(r, c).getFormula()))
+      if (sheet.getMergeData().some(merge => {
+        const bounds = merge.getRange()
+        return bounds.startRow < row + height && bounds.endRow >= row
+          && bounds.startColumn < column + width && bounds.endColumn >= column
+      })) throw new Error('Unmerge the target range before changing its values.')
+    }
+
+    function fillDown(): Command[] {
+      const range = selectedRange()
+      if (options.realtime) throw new Error('Fill down requires snapshot editing.')
+      const sheet = workbook.getActiveSheet()
+      writable(range.start_row, range.start_column - 1, range.end_row - range.start_row, 1)
+      return fillDownCommands(range, (r, c) => cellContent(sheet.getRange(r - 1, c - 1).getCellData()),
+        (formula, offset) => api.getFormula().moveFormulaRefOffset(formula, 0, offset))
+    }
+
+    // Display a local result list. Do not write hidden-row metadata into shared snapshots.
+    function filterRows(text: string): LocalMatch[] {
+      const range = selectedRange()
+      const table = selectionTable(currentSnapshot.tables, range)
+      const sheet = workbook.getActiveSheet()
+      if (table ? table.rows.length > 10_000 : range.end_row - range.start_row >= 10_000) {
+        throw new Error('Select up to 10,000 rows to filter.')
+      }
+      const rows = table ? table.rows.map(item => item.row).sort((a, b) => a - b)
+        : Array.from({length: range.end_row - range.start_row + 1}, (_, i) => range.start_row + i)
+      const matches: LocalMatch[] = []
+      const needle = text.trim().toLocaleLowerCase()
+      const letters = range.a1.match(/^[A-Z]+/)?.[0]
+      if (!letters) throw new Error('Select a column to filter.')
+      for (const row of rows) {
+        if (!sheet.getSheet().getRowVisible(row - 1)) continue
+        const display = sheet.getRange(row - 1, range.start_column - 1).getDisplayValue()
+        if (display.toLocaleLowerCase().includes(needle)) {
+          matches.push({sheetId: range.sheet_id, address: letters + row, display})
+        }
+      }
+      return matches
+    }
+
+    function sortTable(direction: 'asc' | 'desc'): Command {
+      const range = selectedRange()
+      const table = selectionTable(currentSnapshot.tables, range)
+      const column = table?.columns.find(c => c.column === range.start_column)
+      if (!editable() || options.realtime || !table || !column) throw new Error('Select a column of an editable table.')
+      const sheet = workbook.getActiveSheet()
+      const permission = sheet.getWorksheetPermission()
+      for (const {row} of table.rows) {
+        if (!sheet.getSheet().getRowVisible(row - 1) || table.columns.some(c => !permission.canEditCell(row - 1, c.column - 1))) {
+          throw new Error('The table contains hidden or protected cells. The row order was left unchanged.')
+        }
+      }
+      return {kind: 'sort_table', sheet_id: table.sheet_id, table_id: table.table_id, column_id: column.column_id, direction}
+    }
+
     const paste = (event: ClipboardEvent) => {
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target.tagName))) return
@@ -536,14 +628,19 @@ export function mountWorkbook(
           ? clipboardValues(plain)
           : (htmlClipboardValues(html) ?? (plain ? clipboardValues(plain) : null))
         if (!values) return
+        writable(row, column, values.length, values[0].length)
+        if (!options.realtime && options.allowedCommands && (values.length > 1 || values[0].length > 1)
+          && !options.allowedCommands().includes('set_values')) throw new Error('This workbook does not allow a rectangular paste.')
         const cells = values.map(items => items.map(value => ({
           v: value === null ? null : 'number' in value ? value.number : 'boolean' in value ? (value.boolean ? 1 : 0) : value.text,
           t: value === null ? null : 'number' in value ? CellValueType.NUMBER : 'boolean' in value ? CellValueType.BOOLEAN : CellValueType.STRING,
           f: null, si: null, p: null,
         })))
         sheet.getRange(row, column, cells.length, cells[0].length).setValues(cells)
-      } catch {
-        unsupported()
+        options.onEditFeedback?.('')
+      } catch (reason) {
+        if (options.onEditFeedback) options.onEditFeedback(reason instanceof Error ? reason.message : 'The paste was refused.')
+        else unsupported()
       }
     }
     element.addEventListener('paste', paste, {capture: true})
@@ -662,12 +759,15 @@ export function mountWorkbook(
                   await workbook.abortEditingAsync()
                   if (disposed) return
                 }
+                const selected = getSelectionPayload()?.range
+                const hadFocus = element.contains(document.activeElement)
                 api.disposeUnit(workbook.getId())
                 workbook.dispose()
                 currentSnapshot = nextWb
                 native = nextWb.native as unknown as IWorkbookData
                 workbook = api.createWorkbook(structuredClone(native))
                 workbook.setEditable(editable())
+                if (selected) navigate(selected.sheet_id, selected.a1, hadFocus)
               } finally {
                 syncing = false
               }
@@ -697,6 +797,10 @@ export function mountWorkbook(
 
     // Engine recalculation can update only cached formula values; these are never command inputs.
     return {
+      navigate,
+      fillDown,
+      filterRows,
+      sortTable,
       accept(accepted) {
         currentSnapshot = accepted
         native = accepted.native as unknown as IWorkbookData

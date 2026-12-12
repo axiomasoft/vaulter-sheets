@@ -13,6 +13,7 @@ import {
   structuralMutationToCommands,
   styleToFormatSpec,
 } from '../src/editor/cellCommands'
+import { checkRectangle, fillDownCommands, parseAddress, selectionTable } from '../src/editor/rangeActions'
 import { mountWorkbook } from '../src/editor/mountWorkbook'
 
 vi.mock('../src/editor/mountWorkbook', () => ({mountWorkbook: vi.fn()}))
@@ -543,5 +544,62 @@ describe('VaulterSpreadsheet', () => {
       [{ number: 15 }, null],
     ])
     expect(htmlClipboardValues('<p>plain</p>')).toBeNull()
+  })
+})
+
+describe('range actions', () => {
+  const selected = {sheet_id: 'detail', start_row: 2, start_column: 3, end_row: 4, end_column: 3, a1: 'C2:C4'}
+
+  it('rejects a protected cell in the rectangle before any optimistic edit', () => {
+    const write = vi.fn()
+    expect(() => {
+      checkRectangle(1, 1, 2, 2, 100, 26, (r, c) => !(r === 2 && c === 2))
+      write()
+    }).toThrow('Row 3, column 3')
+    expect(write).not.toHaveBeenCalled()
+    checkRectangle(1, 1, 2, 2, 100, 26, () => true)
+    expect(parseAddress('aa2:ab4')).toEqual({startRow: 2, startColumn: 27, endRow: 4, endColumn: 28})
+    expect(parseAddress('A2:A1')).toBeUndefined()
+    expect(parseAddress('Z0')).toBeUndefined()
+  })
+
+  it('fills one exact-base request with typed expected values and shifted formulas', () => {
+    const literal = fillDownCommands(selected, row => row === 2 ? {text: '001'} : null, vi.fn())
+    expect(literal).toEqual([{kind: 'set_values', sheet_id: 'detail', row: 3, column: 3,
+      expected: [[null], [null]], values: [[{text: '001'}], [{text: '001'}]]}])
+    const formulas = fillDownCommands(selected, row => row === 2 ? {formula: '=A2*$B$1'} : {number: row},
+      (_, offset) => `=A${offset + 2}*$B$1`)
+    expect(formulas).toEqual([3, 4].map(row => ({
+      kind: 'set_formula', sheet_id: 'detail', row, column: 3, expected: {number: row}, formula: `=A${row}*$B$1`,
+    })))
+    expect(() => fillDownCommands({...selected, end_row: 67}, () => ({formula: '=A2'}), vi.fn())).toThrow('64')
+    expect(selectionTable([{sheet_id: 'other', table_id: 'items', header_row: 1, rows: [{row: 2, row_id: 'r'}],
+      columns: [{column: 3, column_id: 'price'}]}], selected)).toBeUndefined()
+  })
+
+  it('keeps filtering local and submits one exact-base fill command', async () => {
+    const workbooks = client()
+    const navigate = vi.fn().mockReturnValue(true)
+    const fillDown = vi.fn(() => fillDownCommands(selected, row => row === 2 ? {number: 7} : null, vi.fn()))
+    const selection = {sheet_id: 'detail', range: selected, ranges: [selected]}
+    const mountEditor = vi.mocked(mountWorkbook).mockClear().mockReturnValue({
+      dispose: vi.fn(), accept: vi.fn(), sync: vi.fn().mockReturnValue(true), selectedRow: vi.fn(), navigate,
+      getSelection: () => selection, fillDown, sortTable: vi.fn(),
+      filterRows: () => [{sheetId: 'detail', address: 'C2', display: '7'}],
+    })
+    const wrapper = mount(VaulterSpreadsheet, {props: {node: makeSheetNode({id: 'ranges'}), workbookClient: workbooks}})
+    await flushPromises()
+    mountEditor.mock.calls[0][5]?.onSelectionChange?.(selection)
+    await wrapper.get('[data-range-filter]').setValue('7')
+    await wrapper.get('[data-range-filter]').trigger('keydown.enter')
+    await wrapper.get('[data-filter-results] button').trigger('click')
+    expect(navigate).toHaveBeenCalledWith('detail', 'C2', true)
+    expect(workbooks.submit).not.toHaveBeenCalled()
+    await wrapper.get('[data-fill-down]').trigger('click')
+    await flushPromises()
+    expect(workbooks.submit).toHaveBeenCalledTimes(1)
+    expect(workbooks.submit.mock.calls[0][1].policy).toBe('exact_base')
+    expect(workbooks.submit.mock.calls[0][1].commands).toHaveLength(1)
+    wrapper.unmount()
   })
 })
