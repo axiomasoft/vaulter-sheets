@@ -282,7 +282,7 @@ export async function importCsv(bytes: Buffer, options: JsonObject): Promise<Imp
             editable_published: true,
         },
     };
-    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options) : result;
+    return options.reconcile !== undefined ? reconcileImportedWorkbook(result, options, parsedRows) : result;
 }
 
 function escapeCsvText(value: string, delimiter: string, quote: string, forceQuote = false): string {

@@ -45,6 +45,7 @@ use Vaulter\Sheets\Runtime\WireException;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 use Vaulter\Support\CheckedStream;
+use Vaulter\Support\Identity;
 
 final readonly class WorkbookExchange
 {
@@ -613,8 +614,17 @@ final readonly class WorkbookExchange
         }
     }
 
-    private function assertImportFileCurrent(DriveContext $context, stdClass $source): void
+    private function assertImportFileCurrent(DriveContext $context, stdClass $source, ?Connection $db = null): void
     {
+        if ($db !== null) {
+            // Drive serializes revision changes on this file row. Hold the
+            // current head stable across the final authorization and replace.
+            $current = $db->table($this->schema->table('files'))->where('node_id', $source->node)
+                ->sharedLock()->value('current_revision_id');
+            if ($current === null || ($source->head && Identity::stringify($current) !== $source->revision)) {
+                throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
+            }
+        }
         try {
             $file = $this->driveHandle($context, self::str($source->drive))->files()->read(
                 self::str($source->node), $source->head ? null : self::str($source->revision),
@@ -825,6 +835,7 @@ final readonly class WorkbookExchange
         $evidenceSeconds = $this->intConfig('vaulter-sheets.evidence_seconds', 86_400);
 
         $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use (
+            $context,
             $job,
             $jobId,
             $token,
@@ -877,6 +888,9 @@ final readonly class WorkbookExchange
                 : [];
             $structuralSheets = array_values(array_unique([...$oldSheets, ...$newSheets]));
 
+            if (($storedOptions->_file ?? null) instanceof stdClass) {
+                $this->assertImportFileCurrent($context, $storedOptions->_file, $db);
+            }
             $next = $locked->replace($prepared, $expectedPosition);
             if ($next->generation !== $expectedGen) {
                 throw new WorkbookProblem('generation_changed', 409);

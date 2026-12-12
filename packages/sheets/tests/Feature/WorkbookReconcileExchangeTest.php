@@ -5,8 +5,10 @@ declare(strict_types=1);
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Vaulter\Documents\Contracts\AtomicDocumentMutation;
 use Vaulter\Drive\Data\UploadSource;
 use Vaulter\Drive\Facades\Vaulter;
+use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Sheets\Content\WorkbookCodec;
@@ -184,8 +186,29 @@ it('supports import_preview without mutating the workbook, preserves row_ids on 
     ] + $apply)->assertStatus(202)->json('data.exchange_id');
     $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
     expect($this->getJson($url.'/exchanges/'.$new)->assertOk()->json('data.report.reconciliation.unchanged'))->toHaveCount(3);
-    $this->driveHandle->files()->addRevision($fileGood, UploadSource::fromString($csvGood."REQ-X,444\n", 'reconcile-good.csv'));
     $apply['options']['preview_id'] = $new;
+    $queued = $this->postJson($url.'/exchanges', ['request_key' => 'moved-while-preparing'] + $apply)
+        ->assertStatus(202)->json('data.exchange_id');
+    $mutations = app(AtomicDocumentMutation::class);
+    $replaceSource = fn () => $this->driveHandle->files()->addRevision($fileGood, UploadSource::fromString($csvGood."REQ-X,444\n", 'reconcile-good.csv'));
+    app()->instance(AtomicDocumentMutation::class, new class($mutations, $replaceSource) implements AtomicDocumentMutation
+    {
+        public function __construct(private AtomicDocumentMutation $mutations, private Closure $replaceSource) {}
+
+        public function run(DriveContext $context, int|string $nodeId, Closure $operation): mixed
+        {
+            ($this->replaceSource)();
+
+            return $this->mutations->run($context, $nodeId, $operation);
+        }
+    });
+    try {
+        $this->artisan('queue:work', ['connection' => 'sheets-exchange', '--once' => true])->assertSuccessful();
+    } finally {
+        app()->instance(AtomicDocumentMutation::class, $mutations);
+    }
+    $this->getJson($url.'/exchanges/'.$queued)->assertOk()->assertJsonPath('data.error_code', 'version_conflict');
+    $this->getJson($url)->assertOk()->assertJsonPath('data.marker.sha256', $shaAfterApply);
     $this->postJson($url.'/exchanges', ['request_key' => 'old-file'] + $apply)
         ->assertStatus(409)->assertJsonPath('code', 'version_conflict');
 

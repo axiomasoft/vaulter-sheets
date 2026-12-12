@@ -1063,9 +1063,9 @@ test('key identity trims edges only, keeps text codes and never duplicates IDs o
     const replay = await importCsv(file, {reconcile, existing_workbook: first.workbook as unknown as JsonObject});
     assert.deepEqual(replay.workbook.tables, first.workbook.tables);
     assert.deepEqual(replay.report.reconciliation?.added, []);
-    const bad = await importCsv(Buffer.from('id,label\n0012,A\n 0012 ,B\n ,C\n1234567890123456,D\n'), {
+    const bad = await importCsv(Buffer.from('id,label\n0012,A\n 0012 ,B\n ,C\n1234567890123456,D\n1.00000000000000001,E\n1e-500,F\n'), {
         reconcile: {...reconcile, mode: 'preview'}, existing_workbook: workbook as unknown as JsonObject,
     });
     assert.equal(bad.report.reconciliation?.can_apply, false);
-    assert.deepEqual(bad.report.reconciliation?.disputed.map(r => r.row).sort(), [2, 3, 4, 5]);
+    assert.deepEqual(bad.report.reconciliation?.disputed.map(r => r.row).sort(), [2, 3, 4, 5, 6, 7]);
 });

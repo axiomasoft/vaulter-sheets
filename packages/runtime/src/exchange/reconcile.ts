@@ -135,7 +135,11 @@ function ensureColumnId(base: string, taken: Set<string>): string {
     return candidate;
 }
 
-export function reconcileImportedWorkbook(imported: ImportResult, options: JsonObject): ImportResult {
+export function reconcileImportedWorkbook(
+    imported: ImportResult,
+    options: JsonObject,
+    csvRows?: {raw: string; quoted: boolean}[][],
+): ImportResult {
     const reconcile = parseReconcileOptions(options.reconcile);
     const rawExisting = options.existing_workbook;
     if (!isPlainObject(rawExisting) || rawExisting.format_version !== 2 || !isPlainObject(rawExisting.native) || !Array.isArray(rawExisting.tables)) {
@@ -315,6 +319,15 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
         })
         .sort((a, b) => a - b);
 
+    function incomingKey(rowNo: number): string | null {
+        const cell = targetCells[String(rowNo - 1)]?.[String(importedKeyCol! - 1)];
+        const source = csvRows?.[rowNo - 1]?.[importedKeyCol! - 1];
+        // Inspect the CSV token before relying on its (possibly rounded) Number.
+        if (source && !source.quoted && isPlainObject(cell) && typeof cell.v === 'number'
+            && !/^-?(?:0|[1-9]\d{0,14})$/.test(source.raw)) return null;
+        return businessKey(cell);
+    }
+
     const matched: ReconciliationMatchedRow[] = [];
     const added: ReconciliationAddedRow[] = [];
     const missing: ReconciliationMissingRow[] = [];
@@ -327,8 +340,7 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     const reconciledRows: TableRowBinding[] = [];
 
     for (const rowNo of rowNumbers) {
-        const rowCells = targetCells[String(rowNo - 1)] ?? {};
-        const keyVal = businessKey(rowCells[String(importedKeyCol - 1)]);
+        const keyVal = incomingKey(rowNo);
         if (!keyVal) {
             if (keyVal === '') missingKeys.push(rowNo);
             disputed.push({source: 'import', row: rowNo, reason: keyVal === null ? 'ambiguous_key' : 'missing_key'});
@@ -341,7 +353,7 @@ export function reconcileImportedWorkbook(imported: ImportResult, options: JsonO
     const extraCols = headerCols.filter(col => !usedDestinations.has(col));
     for (const rowNo of rowNumbers) {
         const rowCells = targetCells[String(rowNo - 1)] ?? {};
-        const keyVal = businessKey(rowCells[String(importedKeyCol - 1)]);
+        const keyVal = incomingKey(rowNo);
         if (!keyVal) continue;
         if (duplicateKeys.has(keyVal)) {
             disputed.push({source: 'import', row: rowNo, reason: 'duplicate_key', key: keyVal});
