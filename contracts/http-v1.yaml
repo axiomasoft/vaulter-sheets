@@ -290,8 +290,12 @@ paths:
                 request_key: {type: string, minLength: 1, maxLength: 255}
                 kind: {enum: [import, import_preview, export]}
                 format: {enum: [csv, xlsx]}
-                source: {type: object}
-                options: {type: object}
+                source:
+                  type: object
+                  description: For imports pin node_id and revision_id to review and publish the same file.
+                options:
+                  type: object
+                  description: For XLSX import and import_preview, strict_profile accepts a boolean. True fails the job on reported losses. Preview never publishes. Use another request_key to confirm with import.
       responses:
         '200': {description: Replayed terminal exchange job (including import_preview reconciliation report)}
         '202': {description: Exchange job accepted or running}

@@ -76,6 +76,7 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
         let quoted = false;
         if (text[i] === quote) {
             quoted = true;
+            let closed = false;
             i++;
             while (i < len) {
                 const ch = text[i];
@@ -84,6 +85,7 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
                         cell += quote;
                         i += 2;
                     } else {
+                        closed = true;
                         i++;
                         break;
                     }
@@ -91,6 +93,9 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
                     cell += ch;
                     i++;
                 }
+            }
+            if (!closed) {
+                throw new ExchangeError('unsupported_content', 'Unterminated quoted CSV field', {reason: 'malformed_csv_quote'});
             }
             while (i < len && text[i] !== delimiter && text[i] !== '\n' && text[i] !== '\r') {
                 if (text[i] !== ' ' && text[i] !== '\t') {
@@ -109,7 +114,7 @@ function parseCsvRows(text: string, delimiter: string, quote: string): ParsedCsv
             }
         }
         row.push({raw: cell, quoted});
-        if (row.length > MAX_CSV_COLUMNS) {
+        if (row.length > MAX_CSV_COLUMNS || (row.length === MAX_CSV_COLUMNS && text[i] === delimiter)) {
             throw new ExchangeError('limit_exceeded', `CSV column count exceeds ${MAX_CSV_COLUMNS}`);
         }
         if (i < len && text[i] === delimiter) {

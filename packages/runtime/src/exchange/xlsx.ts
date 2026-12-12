@@ -347,6 +347,12 @@ function attrVal(tag: SaxesTagNS, localName: string): string | undefined {
     return undefined;
 }
 
+// SpreadsheetML booleans occur both as 0/1 (Excel) and false/true (Calc).
+function flag(tag: SaxesTagNS, name: string, fallback = false): boolean {
+    const value = attrVal(tag, name);
+    return value === undefined ? fallback : value === '1' || value === 'true';
+}
+
 function normalizeZipPath(baseDir: string, target: string): string {
     if (target.startsWith('/')) return target.slice(1);
     const parts = (baseDir ? `${baseDir}/${target}` : target).split('/');
@@ -372,6 +378,14 @@ function parseRelsXml(xmlText: string): Map<string, {type: string; target: strin
     });
     parser.write(xmlText).close();
     return rels;
+}
+
+// Excel and Calc expect _xlfn.IFS in OOXML. Leave quoted text, sheet names,
+// already-prefixed calls and functions such as COUNTIFS alone.
+function cellFormulaXml(formula: string): string {
+    const expression = formula.startsWith('=') ? formula.slice(1) : formula;
+    const token = /"(?:[^"]|"")*"|'(?:[^']|'')*'|(?<![\p{L}\p{N}_.])IFS(?=\()/giu;
+    return escapeXml(expression.replace(token, part => part.toUpperCase() === 'IFS' ? '_xlfn.IFS' : part));
 }
 
 function stripXlfn(formula: string): {formula: string; stripped: boolean} {
@@ -675,10 +689,10 @@ function parseStylesXml(xmlText: string | undefined, losses: ExchangeLossEntry[]
         } else if (section === 'fonts') {
             if (name === 'font') currentFont = {};
             else if (currentFont) {
-                if (name === 'b') currentFont.bl = attrVal(tag, 'val') === '0' ? 0 : 1;
-                else if (name === 'i') currentFont.it = attrVal(tag, 'val') === '0' ? 0 : 1;
+                if (name === 'b') currentFont.bl = flag(tag, 'val', true) ? 1 : 0;
+                else if (name === 'i') currentFont.it = flag(tag, 'val', true) ? 1 : 0;
                 else if (name === 'u') currentFont.ul = {s: attrVal(tag, 'val') === 'none' ? 0 : 1};
-                else if (name === 'strike') currentFont.st = {s: attrVal(tag, 'val') === '0' ? 0 : 1};
+                else if (name === 'strike') currentFont.st = {s: flag(tag, 'val', true) ? 1 : 0};
                 else if (name === 'sz') {
                     const sz = Number(attrVal(tag, 'val'));
                     if (Number.isFinite(sz)) currentFont.fs = sz;
@@ -734,7 +748,7 @@ function parseStylesXml(xmlText: string | undefined, losses: ExchangeLossEntry[]
                 const vt = alignVt(attrVal(tag, 'vertical'));
                 if (ht !== undefined) currentXf.ht = ht;
                 if (vt !== undefined) currentXf.vt = vt;
-                if (attrVal(tag, 'wrapText') === '1') currentXf.tb = 3;
+                if (flag(tag, 'wrapText')) currentXf.tb = 3;
             }
         } else if (section === 'dxfs') {
             if (name === 'dxf') {
@@ -745,8 +759,8 @@ function parseStylesXml(xmlText: string | undefined, losses: ExchangeLossEntry[]
                 else if (name === 'fill') dxfSub = 'fill';
                 else if (name === 'border') dxfSub = 'border';
                 else if (dxfSub === 'font') {
-                    if (name === 'b') currentDxf.bl = attrVal(tag, 'val') === '0' ? 0 : 1;
-                    else if (name === 'i') currentDxf.it = attrVal(tag, 'val') === '0' ? 0 : 1;
+                    if (name === 'b') currentDxf.bl = flag(tag, 'val', true) ? 1 : 0;
+                    else if (name === 'i') currentDxf.it = flag(tag, 'val', true) ? 1 : 0;
                     else if (name === 'u') currentDxf.ul = {s: 1};
                     else if (name === 'strike') currentDxf.st = {s: 1};
                     else if (name === 'color') {
@@ -837,8 +851,7 @@ function parseWorkbookXml(xmlText: string): ParsedWorkbookXml {
     const parser = new SaxesParser({xmlns: true, position: false});
     parser.on('opentag', tag => {
         if (tag.local === 'workbookPr') {
-            const flag = attrVal(tag, 'date1904');
-            if (flag === '1' || flag === 'true') date1904 = true;
+            date1904 = flag(tag, 'date1904');
         } else if (tag.local === 'sheet') {
             const name = attrVal(tag, 'name') ?? 'Sheet';
             const sheetId = attrVal(tag, 'sheetId') ?? String(sheets.length + 1);
@@ -947,6 +960,9 @@ function parseTableXml(xmlText: string, sheetId: string, usedTableIds: Set<strin
 }
 
 export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<ImportResult> {
+    if (options.strict_profile !== undefined && typeof options.strict_profile !== 'boolean') {
+        throw new ExchangeError('invalid_message', 'XLSX strict_profile must be boolean');
+    }
     const sourceSha = createHash('sha256').update(bytes).digest('hex');
     const archive = await inspectAndReadXlsxZip(bytes);
 
@@ -1077,7 +1093,10 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         parser.on('opentag', tag => {
             const name = tag.local;
             if (name === 'sheetView') {
-                if (attrVal(tag, 'showGridLines') === '0') showGridlines = 0;
+                if (!flag(tag, 'showGridLines', true)) showGridlines = 0;
+                if (!flag(tag, 'showZeros', true)) {
+                    losses.push({scope: 'sheet', target: meta.name, property: 'showZeros', status: 'lost', reason: 'unsupported_hide_zeros'});
+                }
             } else if (name === 'pane' && attrVal(tag, 'state') === 'frozen') {
                 const x = Number(attrVal(tag, 'xSplit') ?? '0');
                 const y = Number(attrVal(tag, 'ySplit') ?? '0');
@@ -1093,7 +1112,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                 const min = Number(attrVal(tag, 'min') ?? '0');
                 const max = Number(attrVal(tag, 'max') ?? '0');
                 const width = Number(attrVal(tag, 'width') ?? '0');
-                const hidden = attrVal(tag, 'hidden') === '1' ? 1 : 0;
+                const hidden = flag(tag, 'hidden') ? 1 : 0;
                 if (min >= 1 && max >= min && max - min < 200) {
                     for (let c = min; c <= max; c++) {
                         const colInfo: JsonObject = {};
@@ -1105,7 +1124,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             } else if (name === 'row') {
                 const r = Number(attrVal(tag, 'r') ?? '0');
                 const ht = Number(attrVal(tag, 'ht') ?? '0');
-                const hidden = attrVal(tag, 'hidden') === '1' ? 1 : 0;
+                const hidden = flag(tag, 'hidden') ? 1 : 0;
                 if (r >= 1 && (ht > 0 || hidden)) {
                     const rowInfo: JsonObject = {};
                     if (ht > 0) rowInfo.h = Math.round(ht * 1.333);
@@ -1153,7 +1172,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                     formula1: '',
                     formula2: '',
                     sqref: '',
-                    showDropDown: attrVal(tag, 'showDropDown') !== '1',
+                    showDropDown: !flag(tag, 'showDropDown'),
                 };
             } else if (name === 'dataValidation') {
                 inX14Dv = false;
@@ -1163,7 +1182,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                     formula1: '',
                     formula2: '',
                     sqref: attrVal(tag, 'sqref') ?? '',
-                    showDropDown: attrVal(tag, 'showDropDown') !== '1',
+                    showDropDown: !flag(tag, 'showDropDown'),
                 };
             } else if (currentDv) {
                 if (inX14Dv) {
@@ -1183,20 +1202,20 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                     type: attrVal(tag, 'type') ?? 'cellIs',
                     operator: attrVal(tag, 'operator'),
                     ...(dxfRaw !== undefined ? {dxfId: Number(dxfRaw)} : {}),
-                    stopIfTrue: attrVal(tag, 'stopIfTrue') === '1',
+                    stopIfTrue: flag(tag, 'stopIfTrue'),
                     formulas: [],
                     text: attrVal(tag, 'text'),
                     cfvos: [],
                     colors: [],
                     ...(rankRaw !== undefined ? {rank: Number(rankRaw)} : {}),
-                    bottom: attrVal(tag, 'bottom') === '1',
-                    percent: attrVal(tag, 'percent') === '1',
-                    aboveAverage: attrVal(tag, 'aboveAverage') !== '0',
-                    equalAverage: attrVal(tag, 'equalAverage') === '1',
+                    bottom: flag(tag, 'bottom'),
+                    percent: flag(tag, 'percent'),
+                    aboveAverage: flag(tag, 'aboveAverage', true),
+                    equalAverage: flag(tag, 'equalAverage'),
                     showValue: true,
                 };
             } else if (currentCfRule && name === 'dataBar') {
-                if (attrVal(tag, 'showValue') === '0') {
+                if (!flag(tag, 'showValue', true)) {
                     currentCfRule.showValue = false;
                 }
             } else if (currentCfRule && name === 'cfvo') {
@@ -1236,7 +1255,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                 }
             } else if (name === 'customFilters' && currentFilterCol) {
                 currentFilterCol.customFilters = {
-                    and: attrVal(tag, 'and') === '1' ? 1 : 0,
+                    and: flag(tag, 'and') ? 1 : 0,
                     customFilters: [],
                 };
             } else if (name === 'customFilter' && currentFilterCol && currentFilterCol.customFilters) {
@@ -1272,7 +1291,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             } else if (name === 'tablePart') {
                 const rId = attrVal(tag, 'r:id') ?? attrVal(tag, 'id');
                 if (rId) tablePartRIds.push(rId);
-            } else if (name === 'drawing' || name === 'legacyDrawing' || name === 'oleObjects' || name === 'controls' || name === 'sparklineGroups') {
+            } else if (name === 'drawing' || name === 'legacyDrawing' || name === 'oleObjects' || name === 'controls' || name === 'sparklineGroups' || name === 'headerFooter') {
                 losses.push({
                     scope: 'object',
                     target: `${meta.name}:${name}`,
@@ -1351,6 +1370,11 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                         ...(currentDv.type === 'list' ? {showDropDown: currentDv.showDropDown} : {}),
                     };
                     validations.push(dvEntry);
+                    diagnostics.push({
+                        code: 'validation_metadata_only',
+                        target: `${meta.name}!${currentDv.sqref}`,
+                        message: 'Validation rule metadata imported. Commands do not enforce it. Excel prompts and error messages are not retained.',
+                    });
                 }
                 currentDv = null;
                 inX14Dv = false;
@@ -1536,7 +1560,13 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                     }
 
                     let resolvedFormula: string | undefined;
-                    if (fAttrs.type === 'shared' && fAttrs.si !== undefined) {
+                    if (fAttrs.type === 'dataTable') {
+                        // A what-if table stores cached results, not ordinary cell formulas.
+                        losses.push({
+                            scope: 'object', target: `${meta.name}!${fAttrs.ref || currentCellRef}`,
+                            property: 'data_table', status: 'lost', reason: 'unsupported_data_table_formula',
+                        });
+                    } else if (fAttrs.type === 'shared' && fAttrs.si !== undefined) {
                         if (fText !== '') {
                             const {formula, stripped} = stripXlfn(fText);
                             if (stripped) {
@@ -1590,6 +1620,11 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                                 cellObj.v = str.text;
                                 if (str.runs && str.runs.length > 0) {
                                     cellObj.p = buildUniverRichTextDoc(str.text, str.runs);
+                                    diagnostics.push({
+                                        code: 'rich_text_export_loss',
+                                        target: `${meta.name}!${currentCellRef}`,
+                                        message: 'Text runs retained on import. XLSX export writes plain text.',
+                                    });
                                 }
                             }
                         } else if (currentCellType === 'inlineStr') {
@@ -2010,7 +2045,8 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
     const numFmtsList: {id: number; code: string}[] = [];
     const numFmtIdByCode = new Map<string, number>();
     for (const [idStr, code] of Object.entries(BUILTIN_NUMFMTS)) {
-        numFmtIdByCode.set(code, Number(idStr));
+        // Built-in 14 is locale-dependent. Preserve the explicit yyyy-mm-dd pattern.
+        if (idStr !== '14') numFmtIdByCode.set(code, Number(idStr));
     }
     let nextCustomNumFmtId = 164;
     const ensureNumFmt = (pattern: string | undefined): number => {
@@ -2171,7 +2207,11 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
         const cellData = (sheet.cellData && typeof sheet.cellData === 'object' && !Array.isArray(sheet.cellData))
             ? sheet.cellData as Record<string, Record<string, JsonObject>>
             : {};
-        const rowIndices = Object.keys(cellData).map(Number).filter(n => Number.isSafeInteger(n) && n >= 0).sort((a, b) => a - b);
+        const rowMeta = (sheet.rowData && typeof sheet.rowData === 'object' && !Array.isArray(sheet.rowData))
+            ? sheet.rowData as Record<string, JsonObject>
+            : {};
+        const rowKeys = new Set([...Object.keys(cellData), ...Object.keys(rowMeta)]);
+        const rowIndices = [...rowKeys].map(Number).filter(n => Number.isSafeInteger(n) && n >= 0).sort((a, b) => a - b);
 
         let maxRowSeen = 0;
         let maxColSeen = 0;
@@ -2180,12 +2220,8 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
         const styledKeys = new Set<string>();
         const rowsXml: string[] = [];
 
-        const rowMeta = (sheet.rowData && typeof sheet.rowData === 'object' && !Array.isArray(sheet.rowData))
-            ? sheet.rowData as Record<string, JsonObject>
-            : {};
-
         for (const r of rowIndices) {
-            const rowObj = cellData[String(r)];
+            const rowObj = cellData[String(r)] ?? {};
             if (!rowObj || typeof rowObj !== 'object') continue;
             const colIndices = Object.keys(rowObj).map(Number).filter(n => Number.isSafeInteger(n) && n >= 0).sort((a, b) => a - b);
             const cellsXml: string[] = [];
@@ -2203,7 +2239,7 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
 
                 const formulaText = typeof cell.f === 'string' && cell.f !== '' ? cell.f : undefined;
                 const formulaRaw = formulaText !== undefined && !refuseFormula([formulaText], 'cell', `${sheetName}!${coordRef}`, 'formula') ? formulaText : undefined;
-                const formulaXml = formulaRaw ? `<f>${escapeXml(formulaRaw.startsWith('=') ? formulaRaw.slice(1) : formulaRaw)}</f>` : '';
+                const formulaXml = formulaRaw ? `<f>${cellFormulaXml(formulaRaw)}</f>` : '';
                 if (formulaRaw) sheetFormulaCount++;
 
                 let cellTypeAttr = '';
@@ -2223,6 +2259,13 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
                             cellTypeAttr = ' t="str"';
                             valXml = `<v>${escapeXml(cell.v)}</v>`;
                         } else {
+                            const body = (cell.p as JsonObject | undefined)?.body as JsonObject | undefined;
+                            if (Array.isArray(body?.textRuns) && body.textRuns.length > 0) {
+                                losses.push({
+                                    scope: 'cell', target: `${sheetName}!${coordRef}`, property: 'rich_text',
+                                    status: 'lost', reason: 'rich_text_flattened',
+                                });
+                            }
                             const sIdxStr = internString(cell.v);
                             cellTypeAttr = ' t="s"';
                             valXml = `<v>${sIdxStr}</v>`;
@@ -2233,8 +2276,8 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
                 sheetCellCount++;
                 cellsXml.push(`<c r="${coordRef}"${sAttr}${cellTypeAttr}>${formulaXml}${valXml}</c>`);
             }
-            if (cellsXml.length > 0) {
-                const rm = rowMeta[String(r)];
+            const rm = rowMeta[String(r)];
+            if (cellsXml.length > 0 || rm?.hd === 1 || (typeof rm?.h === 'number' && rm.h > 0)) {
                 const htAttr = typeof rm?.h === 'number' && rm.h > 0 ? ` ht="${(rm.h / 1.333).toFixed(2)}" customHeight="1"` : '';
                 const hdAttr = rm?.hd === 1 ? ' hidden="1"' : '';
                 rowsXml.push(`<row r="${r + 1}"${htAttr}${hdAttr}>${cellsXml.join('')}</row>`);
@@ -2331,6 +2374,8 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
             if (!sqref) continue;
             const dvType = String(dv.type ?? 'any');
             const opAttr = dv.operator ? ` operator="${escapeXml(String(dv.operator))}"` : '';
+            // In SpreadsheetML true means to hide the drop-down arrow.
+            const dropDownAttr = dvType === 'list' && dv.showDropDown === false ? ' showDropDown="1"' : '';
             let f1 = typeof dv.formula1 === 'string' ? dv.formula1 : '';
             if (dvType === 'list' && f1.startsWith('[')) {
                 try {
@@ -2350,11 +2395,11 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
             const isCrossSheetRange = dvType === 'list' && f1.includes('!') && !f1.startsWith('"');
             if (isCrossSheetRange) {
                 x14DvXml.push(
-                    `<x14:dataValidation type="${escapeXml(dvType)}"${opAttr}><x14:formula1><xm:f>${escapeXml(f1)}</xm:f></x14:formula1>${f2 ? `<x14:formula2><xm:f>${escapeXml(f2)}</xm:f></x14:formula2>` : ''}<xm:sqref>${escapeXml(sqref)}</xm:sqref></x14:dataValidation>`,
+                    `<x14:dataValidation type="${escapeXml(dvType)}"${opAttr}${dropDownAttr}><x14:formula1><xm:f>${escapeXml(f1)}</xm:f></x14:formula1>${f2 ? `<x14:formula2><xm:f>${escapeXml(f2)}</xm:f></x14:formula2>` : ''}<xm:sqref>${escapeXml(sqref)}</xm:sqref></x14:dataValidation>`,
                 );
             } else {
                 stdDvXml.push(
-                    `<dataValidation type="${escapeXml(dvType)}"${opAttr} sqref="${escapeXml(sqref)}">${f1 ? `<formula1>${escapeXml(f1)}</formula1>` : ''}${f2 ? `<formula2>${escapeXml(f2)}</formula2>` : ''}</dataValidation>`,
+                    `<dataValidation type="${escapeXml(dvType)}"${opAttr}${dropDownAttr} sqref="${escapeXml(sqref)}">${f1 ? `<formula1>${escapeXml(f1)}</formula1>` : ''}${f2 ? `<formula2>${escapeXml(f2)}</formula2>` : ''}</dataValidation>`,
                 );
             }
         }

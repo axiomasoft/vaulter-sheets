@@ -275,13 +275,14 @@ test('round-trips XLSX list formulas separately from inline options', async () =
         '<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>' +
         '</sheetData><dataValidations count="3">' +
         '<dataValidation type="list" sqref="B1"><formula1>A1:A3</formula1></dataValidation>' +
-        '<dataValidation type="list" sqref="B2"><formula1>"open,closed"</formula1></dataValidation>' +
+        '<dataValidation type="list" showDropDown="true" sqref="B2"><formula1>"open,closed"</formula1></dataValidation>' +
         '<dataValidation type="list" sqref="B3"><formula1>Sheet1!$A$1:$A$3</formula1></dataValidation>' +
         '</dataValidations></worksheet>');
     const {workbook} = await importXlsx(input, {});
     const readFormulas = (value: WorkbookV2): string[] => {
         const validation = (value.native.resources as JsonObject[]).find(resource => resource.name === 'SHEET_DATA_VALIDATION_PLUGIN');
-        const rules = JSON.parse(String(validation?.data)).sheet_1 as {formula1: string}[];
+        const rules = JSON.parse(String(validation?.data)).sheet_1 as {formula1: string; showDropDown: boolean}[];
+        assert.deepEqual(rules.map(rule => rule.showDropDown), [true, false, true]);
         return rules.map(rule => rule.formula1);
     };
     assert.deepEqual(readFormulas(workbook), ['=A1:A3', '["open","closed"]', '=Sheet1!$A$1:$A$3']);
@@ -439,7 +440,7 @@ test('round-trips XLSX features, handles 1900/1904 dates, reports losses/unknown
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Revenue</t></si></sst>';
 
-    // 1904 epoch: serial 44197 == 2025-01-01? Wait: 44197 + 1462 = 45659 (2025-01-01 in 1900 epoch). Also test serial 60 on 1900 book separately.
+    // 1904 epoch: serial 44197 + 1462 = 45659 (2025-01-02 in the 1900 epoch). Also test serial 60 on 1900 book separately.
     const workbookXml1904 =
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
@@ -709,7 +710,7 @@ test('exchange worker and HTTP handler enforce format gates and SHA-256 verifica
     }
 });
 
-test('round-trips theme1.xml colors, rich-text runs, filterColumns, extended CF, Print_Area, sheetProtection, and tables', async () => {
+test('imports theme colours, rich text, filters, extended CF, Print_Area, protection and tables and reports flattened text', async () => {
     const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
     const rels = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
     const themeXml =
@@ -767,14 +768,23 @@ test('round-trips theme1.xml colors, rich-text runs, filterColumns, extended CF,
     assert.equal(report.losses.length, 0);
     assert.equal(workbook.tables.length, 1);
     assert.equal(workbook.tables[0].columns[0].column_id, 'Item');
+    assert.ok(report.diagnostics.some(d => d.code === 'rich_text_export_loss' && d.target === 'Sheet1!A1'));
     const styles = workbook.native.styles as Record<string, JsonObject>;
     const cellA1 = ((workbook.native.sheets as Record<string, JsonObject>).sheet_1.cellData as Record<string, Record<string, JsonObject>>)['0']['0'];
     assert.equal((styles[String(cellA1.s)].cl as JsonObject).rgb, '#ff3366');
     assert.equal((((cellA1.p as JsonObject).body as JsonObject).textRuns as JsonObject[]).length, 2);
 
     const exported = await exportXlsx(workbook, {});
-    assert.equal(exported.report.losses.length, 0);
+    assert.deepEqual(exported.report.losses, [{
+        scope: 'cell', target: 'Sheet1!A1', property: 'rich_text', status: 'lost', reason: 'rich_text_flattened',
+    }]);
     const reimported = await importXlsx(exported.bytes, {strict_profile: true});
+    const sheet = (reimported.workbook.native.sheets as Record<string, JsonObject>).sheet_1;
+    const runsCell = (sheet.cellData as Record<string, Record<string, JsonObject>>)['0']['0'];
+    assert.equal(runsCell.v, 'BoldItalic');
+    assert.equal(runsCell.p, undefined);
+    assert.equal(reimported.report.sheets[0].conditional_formatting, 5);
+    assert.equal(reimported.report.defined_names.preserved, 1);
     assert.equal(reimported.workbook.tables.length, 1);
 });
 
@@ -984,4 +994,39 @@ test('reconciles CSV and XLSX imports by business key, preserving row_ids across
         assert.equal(rep?.editable_published, false);
         assert.equal(rep?.reconciliation?.can_apply, false);
     }
+});
+
+test('exports IFS with its OOXML prefix without rewriting text literals or other function names', async () => {
+    const input = makeMinimalXlsx({}, '<worksheet><sheetData><row r="1">' +
+        '<c r="A1"><f>_xlfn.IFS(1=1,"IFS(""ok"")")</f><v>999</v></c>' +
+        '<c r="B1"><f>COUNTIFS(A1,"IFS(""ok"")")</f><v>0</v></c>' +
+        '</row></sheetData></worksheet>');
+    const {workbook} = await importXlsx(input, {});
+    const {bytes} = await exportXlsx(workbook, {});
+    const xml = Buffer.from(unzipSync(bytes)['xl/worksheets/sheet1.xml']).toString();
+    assert.match(xml, /<f>_xlfn\.IFS\(1=1,&quot;IFS\(&quot;&quot;ok&quot;&quot;\)&quot;\)<\/f>/);
+    assert.match(xml, /<f>COUNTIFS\(/);
+    assert.doesNotMatch(xml, /&quot;_xlfn\./);
+});
+
+test('reports unsupported display and what-if tables before publication and rejects invalid profile flags', async () => {
+    const input = makeMinimalXlsx({}, '<worksheet><sheetViews><sheetView showZeros="false"/></sheetViews>' +
+        '<sheetData><row r="1"><c r="A1"><f t="dataTable" ref="A1:A2" r1="B1"/><v>123</v></c></row></sheetData></worksheet>');
+    await assert.rejects(() => importXlsx(input, {strict_profile: 'true'}), {code: 'invalid_message'});
+    await assert.rejects(() => importXlsx(input, {strict_profile: true}), {code: 'unsupported_content'});
+    const {report} = await importXlsx(input, {strict_profile: false});
+    assert.deepEqual(report.losses.map(l => [l.target, l.reason]), [
+        ['Sheet1', 'unsupported_hide_zeros'],
+        ['Sheet1!A1:A2', 'unsupported_data_table_formula'],
+    ]);
+});
+
+test('refuses truncated quoted CSV, invalid UTF-8 and a final empty column over the quota', async () => {
+    for (const [bytes, reason] of [
+        [Buffer.from('x,"unterminated\nfield'), 'malformed_csv_quote'],
+        [Buffer.from([0xff, 0x61]), 'invalid_utf8'],
+    ] as const) {
+        await assert.rejects(() => importCsv(bytes, {}), {code: 'unsupported_content', detail: {reason}});
+    }
+    await assert.rejects(() => importCsv(Buffer.from(','.repeat(1000)), {}), {code: 'limit_exceeded'});
 });

@@ -25,6 +25,21 @@
         "input_b64": {"type": "string"},
         "input_sha256": {"$ref": "#/$defs/sha256"},
         "options": {"type": "object"}
+      },
+      "if": {"properties": {"format": {"const": "xlsx"}, "operation": {"const": "import"}}},
+      "then": {
+        "properties": {
+          "options": {
+            "type": "object",
+            "properties": {
+              "strict_profile": {
+                "type": "boolean",
+                "default": false,
+                "description": "Refuse any known lost item with unsupported_content, detail.reason strict_profile_loss and detail.report. The owner uses import_preview to review losses before a separate import."
+              }
+            }
+          }
+        }
       }
     },
     "sheetReport": {
@@ -100,7 +115,7 @@
           }
         },
         "losses": {"type": "array", "items": {"$ref": "#/$defs/lossEntry"}},
-        "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
+        "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}, "description": "Targeted normalizations and warnings. validation_metadata_only identifies imported validation rules whose enforcement is outside the command contract."},
         "unknown_parts": {"type": "array", "items": {"type": "string"}},
         "editable_published": {"type": "boolean"},
         "reconciliation": {"$ref": "#/$defs/reconciliationReport"}
