@@ -87,10 +87,10 @@ export const WorkbookReference = Extension.create<WorkbookReferenceOptions>({
               target: parsed.kind === 'reference' ? parsed.target : null,
               invalid: parsed.kind === 'invalid',
               readRange: location.readRange,
-              navigate: location.onOpenReference && location.readRange ? async () => {
+              navigate: location.onOpenReference && location.readRange ? async (current: () => boolean) => {
                 if (!location.readRange || !location.onOpenReference) return false
                 const resolved = await resolveWorkbookNavigation(href, location, location.readRange)
-                if (!resolved) return false
+                if (!resolved || !current()) return false
                 location.onOpenReference(resolved.target, resolved.focus)
                 return true
               } : undefined,

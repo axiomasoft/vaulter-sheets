@@ -170,7 +170,7 @@ final readonly class WorkbookController
                 throw new WorkbookProblem('resource_unavailable', 404);
             }
 
-            if (is_string($requiredSheet) && ($data['sheet_id'] ?? null) !== $requiredSheet) {
+            if (($data['status'] ?? null) === 'resolved' && is_string($requiredSheet) && ($data['sheet_id'] ?? null) !== $requiredSheet) {
                 $data = [
                     'status' => 'stale', 'stale_reason' => 'sheet_changed',
                     'pinned' => $revisionId !== null, 'revision_id' => $revisionId,

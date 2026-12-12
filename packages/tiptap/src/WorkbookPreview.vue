@@ -6,7 +6,7 @@ const props = defineProps({
   target: {type: Object as () => WorkbookReferenceTarget | null, default: null},
   invalid: {type: Boolean, default: false},
   readRange: {type: Function as unknown as () => WorkbookRangeReader | undefined, default: undefined},
-  navigate: {type: Function as unknown as () => (() => Promise<boolean>) | undefined, default: undefined},
+  navigate: {type: Function as unknown as () => ((current: () => boolean) => Promise<boolean>) | undefined, default: undefined},
   refreshIntervalMs: {type: Number, default: 0},
   refreshTrigger: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
   accessRevision: {type: [Number, String] as unknown as () => number | string | undefined, default: undefined},
@@ -130,8 +130,13 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
 
 async function openSource() {
   const request = ++requestVersion
-  const allowed = await props.navigate?.()
-  if (!allowed && request === requestVersion) clearPreview('unavailable')
+  const current = () => request === requestVersion
+  try {
+    const allowed = await props.navigate?.(current)
+    if (!allowed && current()) clearPreview('unavailable')
+  } catch {
+    if (current()) clearPreview('unavailable')
+  }
 }
 
 function setupPolling() {

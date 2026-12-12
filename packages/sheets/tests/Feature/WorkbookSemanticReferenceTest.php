@@ -17,6 +17,7 @@ use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Operations\DriveWorkbookReviewSource;
 use Vaulter\Sheets\Operations\WorkbookReviewSource;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Testing\Fixtures\TestUser;
@@ -265,6 +266,8 @@ it('isolates foreign revisions and enforces double-auth ACL and snapshot digests
 
     $source = app(WorkbookReviewSource::class);
     $frozen = $source->freeze($ctx, $node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']);
+    $driveSource = $this->driveHandle->actingAs($this->reader)->extension(DriveWorkbookReviewSource::class);
+    expect($driveSource->freeze($node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']))->toEqual($frozen);
     $selector = ['sheet_id' => $sheet1, 'table_id' => 'expenses', 'row_ids' => ['r_alpha'], 'column_ids' => ['amount']];
     expect($frozen['sourceKind'])->toBe('sheets.workbook_revision')
         ->and($frozen['sourceSelector'])->toBe($selector)
@@ -289,6 +292,8 @@ it('isolates foreign revisions and enforces double-auth ACL and snapshot digests
         ->assertJsonMissingPath('data');
     expect($deniedExport->headers->hasCacheControlDirective('no-store'))->toBeTrue();
 
+    expect(static fn () => $driveSource->freeze($node1, $revNode1, $sheet1, 'expenses', ['r_alpha'], ['amount']))
+        ->toThrow(WorkbookProblem::class, 'resource_unavailable');
     $deniedCtx = app(NodeRequestContext::class)->resolve($req, $node1);
     expect(static fn () => $readerService->snapshotReference($deniedCtx, $node1, 'expenses', ['r_alpha'], ['amount'], $revNode1))
         ->toThrow(WorkbookProblem::class, 'resource_unavailable');

@@ -563,3 +563,26 @@ it('rechecks the exact semantic checkpoint for navigation and never substitutes 
   }}))})
   expect(await wrong({...pinned, purpose: 'preview'})).toEqual({status: 'unavailable'})
 })
+
+it('cancels a pending source opening when the access revision changes', async () => {
+  let complete!: () => void
+  const opened = vi.fn()
+  const navigate = async (current: () => boolean) => {
+    await new Promise<void>(resolve => { complete = resolve })
+    if (!current()) return false
+    opened()
+    return true
+  }
+  const preview = mountVue(WorkbookPreview, {props: {
+    target, navigate,
+    readRange: reader(async () => ({status: 'ready', cells: cells([41])})),
+  }})
+  await flushPromises()
+  await preview.get('[data-workbook-open]').trigger('click')
+  await preview.setProps({accessRevision: 2, readRange: reader(async () => ({status: 'unavailable'}))})
+  complete()
+  await flushPromises()
+  expect(opened).not.toHaveBeenCalled()
+  expect(preview.attributes('data-state')).toBe('unavailable')
+  preview.unmount()
+})

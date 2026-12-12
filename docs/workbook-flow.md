@@ -67,8 +67,8 @@ Bind Review on the server under the acting subject. The following example
 uses Editor Pro's optional Review package and its named constructor arguments.
 
 ```php
-$frozen = app(\Vaulter\Sheets\Operations\WorkbookReviewSource::class)->freeze(
-    $context, $nodeId, $revisionId, 'summary', 'budget', ['total'], ['amount'],
+$frozen = $drive->extension(\Vaulter\Sheets\Operations\DriveWorkbookReviewSource::class)->freeze(
+    $nodeId, $revisionId, 'summary', 'budget', ['total'], ['amount'],
 );
 $source = new \Vaulter\EditorPro\Review\Data\ApprovalSourceInput(...$frozen);
 ```
