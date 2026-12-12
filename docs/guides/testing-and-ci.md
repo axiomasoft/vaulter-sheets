@@ -92,6 +92,36 @@ Node setup, Composer/npm caching, and workflow lint live in composite actions un
 
 Every job except `images` checks out the siblings with `scripts/ci/checkout-ecosystem.sh`
 (`vaulter` and `vaulter-collaboration` at `main`, Packman at the tag pinned in `composer.json`,
-currently `v0.1.1`). The secret `VAULTER_READ_TOKEN` is optional while those repositories are
+currently `v0.1.2`). The secret `VAULTER_READ_TOKEN` is optional while those repositories are
 public; when set, it is sent as an HTTP header, never in a URL. Runners need Docker (service
 containers, end-to-end lanes, and the image job).
+
+## Verify the Composer consumer
+
+From a Sheets checkout with the sibling Vaulter and Packman repositories and Node
+dependencies installed, run the following command.
+
+```bash
+bash scripts/ci/package-consumers.sh --php-only
+```
+
+The check packages tracked files from the three checkouts and supplies test version
+labels on the same sources. This exercises Composer constraints and Laravel behavior.
+Qualify published releases separately against their actual archives. The builder keeps
+the Sheets dependencies as written and compares them with `release/packages.json`.
+Both success cases boot independent Testbench applications on in-memory SQLite
+without path repositories or Collaboration. Each tests module activation, disabled
+and absent providers, text edits, snapshot creation and the built CLI calculator.
+
+| Sheets | Core, Documents, Drive and Media | Expected Composer result |
+| --- | --- | --- |
+| 1.0.0 | All 1.0.0 | Install and boot |
+| 1.0.0 | All 1.0.1 | Install and boot |
+| 1.0.0 | All 2.0.0 | Reject Sheets dependency on Core |
+| 1.0.0 | Drive 1.0.1, others 1.0.0 | Reject Drive dependency on Core |
+
+`build/archives/php-consumers.json` records checkout commits, ZIP hashes, requested and
+installed versions, Composer results and expected conflicts. `same.lock` and `patch.lock`
+record the resolved trees. Their local URLs refer to temporary fixtures, so regenerate
+the check to repeat it. Set `ARCHIVE_DIR` to isolate concurrent runs. Omit `--php-only`
+for the packed Vue check after building the Realtime workspace.

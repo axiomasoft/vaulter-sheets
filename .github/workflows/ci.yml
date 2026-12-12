@@ -67,6 +67,7 @@ jobs:
               - "rector.php"
               - "**/phpunit.xml*"
             node:
+              - "release/packages.json"
               - "package.json"
               - "package-lock.json"
               - "packages/**/package.json"
@@ -333,7 +334,7 @@ jobs:
         uses: $/.github/actions/setup-php
         with:
           php-version: "8.4"
-          extensions: mbstring, xml, xmlreader, zip, pdo_pgsql, pgsql
+          extensions: mbstring, xml, xmlreader, zip, pdo_pgsql, pgsql, pdo_sqlite, sqlite3
           coverage: none
 
       - name: Build sibling @vaulter/vue
@@ -354,6 +355,19 @@ jobs:
             npm run typecheck --workspace "$workspace"
             npm run build --workspace "$workspace"
           done
+
+      - name: Install Sheets ZIP against matching, different and incompatible base versions
+        run: bash scripts/ci/package-consumers.sh --php-only
+
+      - name: Save Composer matrix evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sheets-composer-matrix
+          path: |
+            build/archives/php-consumers.json
+            build/archives/*.lock
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Workbook contract
         run: bash scripts/ci/workbook-contract.sh
