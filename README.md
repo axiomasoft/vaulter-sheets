@@ -24,6 +24,8 @@ Set `SHEETS_RUNTIME_URL` and `SHEETS_RUNTIME_TOKEN_FILE` for the private HTTP ca
 
 Use `scripts/ci/workbook-contract.sh` for the PostgreSQL and HTTP command tests and `scripts/ci/workbook-browser.sh` for the Chromium cold reopen and heap checks.
 
+See [XLSX and CSV compatibility](docs/guides/exchange-compatibility.md) for preview, strict import, expected losses and external reopen checks.
+
 ### Workbook links in rich text
 
 Configure `WorkbookReference` with `createWorkbookRangeReader` to preview a saved physical range. Preview requires View, and export also requires Download. After a known access change, dispatch `vaulter-sheets:reference-access-changed` on `window` with `detail: {nodeId}` for one workbook or `detail: {}` for all links in that window. Hosts mounting `WorkbookPreview` directly can update its `accessRevision` prop. Use `scripts/ci/reference.sh` for the Chromium scenario, with `SHEETS_REFERENCE_AI_DIR` set to the Office source checkout when it lives outside `../vaulter-ai`.

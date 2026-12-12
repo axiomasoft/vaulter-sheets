@@ -79,10 +79,10 @@ is available.
 `POST /workbooks/{node}/exchanges` registers an import or export job and returns at once; a
 `RunWorkbookExchange` job streams the file to the runtime (HTTP or the `vaulter-sheets-exchange`
 CLI) and stores the result. PHP runs the archive guard on every XLSX before the runtime sees it
-(entry quotas, compression ratio, path traversal, XXE, external relationships). When an import
-would lose content the workbook profile cannot represent, the runtime reports it
-(`unsupported_content` with `detail.reason = strict_profile_loss` and a loss report) instead of
-dropping it silently.
+(entry quotas, compression ratio, path traversal, XXE, external relationships). The default profile permits
+reported losses. For XLSX imports, `options.strict_profile: true` rejects known losses with
+`unsupported_content` and `detail.reason = strict_profile_loss`. Use `kind: "import_preview"`
+to review the report without publishing. See [the compatibility matrix](../guides/exchange-compatibility.md).
 
 Formulas another spreadsheet application would act on when the file is opened never cross the
 exchange in either direction: a link into another workbook (`[Book.xlsx]Sheet!A1`), a DDE link
