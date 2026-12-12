@@ -123,3 +123,27 @@ it('returns both conflicting identities and never treats leading zeroes as optio
         ->and(($this->draft)($source, 1, '1'))->toBe(['status' => 'missing', 'rows' => []])
         ->and($this->database->connection()->table('equipment_acts')->count())->toBe(0);
 })->group('office-sheets');
+
+if ($exchange) {
+    it('rolls back a late refusal and never adopts another export of the same draft', function (): void {
+        $act = ($this->draft)(($this->seed)([1]), 1);
+        $releases = app(ExchangeManager::class)->releases($this->drive);
+        $other = $releases->create(
+            $act['node'], $act['revision'], new \Vaulter\EditorPro\Exchange\Data\CreateReleaseInput(title: 'Independent export'),
+        );
+        $checks = 0;
+        Gate::define('issue-equipment-act', static function () use (&$checks): bool {
+            return ++$checks === 1;
+        });
+        expect(fn () => $this->register->issue($this->drive, 'request-1'))->toThrow(AuthorizationException::class)
+            ->and($checks)->toBe(2)
+            ->and($releases->list($act['node']))->toHaveCount(1)
+            ->and($this->database->connection()->table('equipment_acts')->value('release_id'))->toBeNull();
+
+        Gate::define('issue-equipment-act', fn ($user) => $user === $this->user);
+        $actual = $this->register->issue($this->drive, 'request-1');
+        expect($actual->id)->not->toBe($other->id)
+            ->and($this->register->issue($this->drive, 'request-1')->id)->toBe($actual->id)
+            ->and($releases->list($act['node']))->toHaveCount(2);
+    })->group('office-sheets');
+}

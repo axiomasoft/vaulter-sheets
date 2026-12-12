@@ -151,27 +151,37 @@ final readonly class EquipmentRegister
         });
     }
 
-    /** Ordinary host-approved DOCX. Pass an existing release ID only for recovery after a lost response. */
-    public function issue(DriveHandle $drive, string $request, ?string $recover = null): DocumentReleaseData
+    /** One transaction covers the host receipt and the ordinary Exchange DOCX on the same connection. */
+    public function issue(DriveHandle $drive, string $request): DocumentReleaseData
     {
-        $db = $this->database->connection();
+        if ($this->database->connection()->transactionLevel() !== 0) {
+            throw new LogicException('Issue the act from the host worker outside a transaction.');
+        }
+
+        return $this->database->transaction(
+            fn (Connection $db): DocumentReleaseData => $this->issueLocked($db, $drive, $request),
+            attempts: 1,
+        );
+    }
+
+    private function issueLocked(Connection $db, DriveHandle $drive, string $request): DocumentReleaseData
+    {
         $identity = ['drive' => $drive->snapshot()->id, 'request_hash' => hash('sha256', $request)];
         $query = $db->table('equipment_acts')->where($identity)->useWritePdo();
-        $act = (clone $query)->first() ?? throw new LogicException('No draft.');
+        $act = (clone $query)->lockForUpdate()->first() ?? throw new LogicException('No draft.');
         $actor = $drive->actor()->authorizable() ?? throw new LogicException('Expected an employee.');
         Gate::forUser($actor)->authorize('issue-equipment-act', [$request, $act]);
         $this->requireDownload($drive, $act->workbook);
         $this->requireDownload($drive, $act->node);
         $exchange = app(ExchangeManager::class);
-        if ($act->release_id !== null || $recover !== null) {
-            $release = $exchange->releases($drive)->find($act->node, $act->release_id ?? $recover);
+        if ($act->release_id !== null) {
+            $release = $exchange->releases($drive)->find($act->node, $act->release_id);
         } else {
             $ref = $drive->actor()->ref();
             $subject = $ref->type.':'.$ref->id;
-            if ($db->transactionLevel() !== 0 || $ref->type === null || $ref->id === null || strlen($subject) > 255
-                || ! (app(EmbeddedSourceResolver::class) instanceof WorkbookReleaseSources)
-                || (clone $query)->whereNull('publisher')->whereNull('release_id')->update(['publisher' => $subject]) !== 1) {
-                throw new LogicException('Check configuration and reconcile the prior attempt before issuing.');
+            if ($act->publisher !== null || $ref->type === null || $ref->id === null || strlen($subject) > 255
+                || !(app(EmbeddedSourceResolver::class) instanceof WorkbookReleaseSources)) {
+                throw new LogicException('Check the publisher and source resolver before issuing.');
             }
             $act->publisher = $subject;
             $release = $exchange->releases($drive->withIdempotencyKey($act->intent))->create(
@@ -191,9 +201,14 @@ final readonly class EquipmentRegister
             || ($source->resolvedPayload['calculated_position'] ?? null) !== (int) $act->calculated_position) {
             throw new LogicException('Release does not match the accepted request.');
         }
-        $receipt = ['release_id' => $release->id, 'artifact_sha256' => $release->artifactSha256];
-        (clone $query)->whereNull('release_id')->where('publisher', $act->publisher)->update($receipt);
-        if (!$query->where($receipt)->exists()) {
+        Gate::forUser($actor)->authorize('issue-equipment-act', [$request, $act]);
+        if ($act->release_id === null) {
+            if ($query->whereNull('release_id')->update([
+                'publisher' => $act->publisher, 'release_id' => $release->id, 'artifact_sha256' => $release->artifactSha256,
+            ]) !== 1) {
+                throw new LogicException('Could not link the release.');
+            }
+        } elseif ($act->release_id !== $release->id || $act->artifact_sha256 !== $release->artifactSha256) {
             throw new LogicException('Conflicting receipt.');
         }
 

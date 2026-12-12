@@ -61,12 +61,12 @@ semantic link. Preserve that link so Exchange can reproduce the values.
 
 This example issues DOCX after host acceptance. For a separate formal
 review use the Review binding and approved-release flow instead. Run the
-publisher outside a transaction. The first claim blocks parallel issues.
-If a response is lost, look up the existing release with the reserved
-publisher and immutable revision and pass its ID as the third argument of
-`issue`. Never clear a pending reservation until publishing has stopped
-and the owner has ruled out an existing release. Reissuing a completed
-request reads its receipt. To disable the automation block both gates and
+publisher outside a transaction. The worker locks just the host request
+during bounded conversion and commits its receipt with the Exchange record
+on the same Vaulter connection. A failed operation rolls back both records.
+After an unknown outcome, repeat `issue` with the original request. A
+completed request reads its linked release, even if the same revision has
+other exports. Never attach a caller-supplied release ID. To disable the automation block both gates and
 retain the historical bindings, releases and source holds.
 
 [EquipmentRegisterTest](../../packages/sheets/tests/Feature/EquipmentRegisterTest.php)
