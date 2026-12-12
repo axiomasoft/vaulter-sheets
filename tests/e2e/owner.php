@@ -145,11 +145,20 @@ Route::post('/api/test/workbooks', static function (Request $request) use ($real
             'v' => str_repeat('large-cell ', 50_000),
         ];
     }
-    if ($request->boolean('reconcile_fixture')) {
+    if ($request->boolean('reconcile_fixture') || $request->boolean('range_fixture')) {
         $fixture['tables'] = [[
             'table_id' => 'items', 'sheet_id' => 'detail', 'header_row' => 1,
             'columns' => [['column_id' => 'item', 'column' => 1], ['column_id' => 'price', 'column' => 3]],
             'rows' => [['row_id' => 'apples', 'row' => 2], ['row_id' => 'pears', 'row' => 3]],
+        ]];
+    }
+    if ($request->boolean('range_fixture')) {
+        $fixture['tables'][0]['columns'] = [
+            ['column_id' => 'item', 'column' => 1], ['column_id' => 'quantity', 'column' => 2],
+            ['column_id' => 'price', 'column' => 3], ['column_id' => 'total', 'column' => 4],
+        ];
+        $fixture['native']['sheets']['detail']['mergeData'] = [[
+            'startRow' => 1, 'endRow' => 1, 'startColumn' => 5, 'endColumn' => 6,
         ]];
     }
     if ($realtime) {

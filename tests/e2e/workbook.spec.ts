@@ -444,7 +444,7 @@ for (const [row, expected] of [[2, { formula: '=B2*C2' }], [5, null]] as const) 
 }
 
 test('navigates and filters locally, rejects a partial paste and restores the active range', async ({page}) => {
-  const id = await createWorkbook(page, {column_count: 10, reconcile_fixture: true})
+  const id = await createWorkbook(page, {column_count: 10, range_fixture: true})
   await page.goto(`/?node=${id}`)
   await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
   const requests: string[] = []
@@ -462,6 +462,11 @@ test('navigates and filters locally, rejects a partial paste and restores the ac
   await expect(page.locator('[data-range-status]')).toContainText('detail!A3')
   await page.getByRole('button', {name: 'Back to selection'}).press('Enter')
   await expect(page.locator('[data-range-status]')).toContainText('detail!A2:A3')
+  await go('E2')
+  await dispatchPaste(page, {plain: '8\t9'})
+  await expect(page.locator('[data-range-error]')).toContainText('Unmerge')
+  expect(requests).toEqual([])
+  expect((await readRange(page, id, 'detail', 'E2'))[0]?.value ?? null).toBeNull()
   await go('J2')
   await dispatchPaste(page, {plain: '8\t9'})
   await expect(page.locator('[data-range-error]')).toContainText('fit the sheet')
@@ -480,7 +485,7 @@ test('navigates and filters locally, rejects a partial paste and restores the ac
 })
 
 test('sorts the shared table by price and keeps the selected record', async ({page}) => {
-  const id = await createWorkbook(page, {reconcile_fixture: true})
+  const id = await createWorkbook(page, {range_fixture: true})
   await page.goto(`/?node=${id}`)
   await expect(page.getByRole('tab', {name: 'Detail'})).toBeVisible({timeout: 20_000})
   await page.locator('[data-range-address]').fill('C2')
@@ -493,5 +498,9 @@ test('sorts the shared table by price and keeps the selected record', async ({pa
     {kind: 'sort_table', sheet_id: 'detail', table_id: 'items', column_id: 'price', direction: 'asc'},
   ])
   await expect(page.locator('[data-range-status]')).toContainText('detail!C3')
-  expect((await readRange(page, id, 'detail', 'C3'))[0]?.value).toBe(10)
+  const records = await readRange(page, id, 'detail', 'A2:D3')
+  expect(records.map(cell => cell.value)).toEqual(['Груши', 3, 5, 15, 'Яблоки', 2, 10, 20])
+  expect(records[3]?.formula).toBe('=B2*C2')
+  expect(records[7]?.formula).toBe('=B3*C3')
+  expect((await readRange(page, id, 'summary', 'B2'))[0]?.value).toBe(35)
 })
