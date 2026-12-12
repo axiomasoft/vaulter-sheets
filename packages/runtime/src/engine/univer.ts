@@ -449,6 +449,8 @@ export class UniverWorkbookSession {
             }
         }
 
+        // Sorting only a child or the anchor of a dynamic array would split its result.
+        const arrays = this.#univer.__getInjector().get(FormulaDataModel).getArrayFormulaCellData()[this.#book.getId()]?.[sheetId];
         const currentSheetName = sheet.getSheetName();
         const snapshots = new Map<string, {cellData: Record<string, unknown> | null; formula: string | null}>();
         const sortKeys = new Map<string, CellReadback['value']>();
@@ -458,6 +460,11 @@ export class UniverWorkbookSession {
             sortKeys.set(binding.row_id, keyRead.calc_error !== null ? null : keyRead.value);
             for (const col of cols) {
                 const coord = {row: binding.row, column: col};
+                if (arrays?.[engineIndex(binding.row)]?.[engineIndex(col)] != null) {
+                    throw new WireError('unsupported_content', 'cannot sort through an array formula', {
+                        reason: 'array_formula_in_table', sheet_id: sheetId, a1: toA1(coord),
+                    });
+                }
                 const range = this.cell(sheetId, coord);
                 const formula = range.getFormula();
                 if (formula !== '') {
@@ -663,7 +670,7 @@ export class UniverWorkbookSession {
             literal: formula === '' && direct != null ? value : null,
             display_text: displayText(range.getDisplayValue(), range.getNumberFormat() || null, value),
             number_format: range.getNumberFormat() || null,
-            calc_error: formula !== '' && type !== CellValueType.FORCE_STRING
+            calc_error: (formula !== '' || spill != null) && type !== CellValueType.FORCE_STRING
                 && typeof value === 'string' && ERROR_TYPE_SET.has(value as ErrorType) ? value : null,
             ...(calculatedPosition === undefined ? {} : {calculated_position: calculatedPosition}),
         };

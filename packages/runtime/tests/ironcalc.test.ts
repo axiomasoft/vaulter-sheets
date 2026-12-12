@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {verifyWorkbookWithIronCalc} from '../src/engine/ironcalc.ts';
 import {runOperation} from '../src/operation.ts';
 import {WIRE_PROFILE} from '../src/profile.ts';
-import {sha256Canonical, type WorkbookV2} from '../src/protocol.ts';
+import {sha256Canonical, type JsonObject, type WorkbookV2} from '../src/protocol.ts';
 
 function makeFormulaWorkbook(formula: string, settledValue: number): WorkbookV2 {
     return {
@@ -86,5 +88,113 @@ test('runOperation attaches ironcalc_verification only when opt-in flag is set',
         const ic = (resOptIn.checks as Record<string, unknown>).ironcalc_verification as {matched: number; mismatched: number};
         assert.equal(ic.matched, 1);
         assert.equal(ic.mismatched, 0);
+    }
+});
+
+test('profile candidates preserve value types and error codes in both engines', async () => {
+    const vector = JSON.parse(readFileSync(new URL('../../../bench/engines/formula-cases.json', import.meta.url), 'utf8')) as {
+        profile: string; inputs: number[][]; cases: [string, string, string, number | string][];
+    };
+    assert.equal(vector.profile, WIRE_PROFILE.id);
+    const book = makeFormulaWorkbook('=1', 1);
+    const rows: Record<string, JsonObject> = {};
+    for (const [i, [a, b]] of vector.inputs.entries()) rows[i] = {0: {v: a, t: 2}, 1: {v: b, t: 2}};
+    for (const [i, [, , f]] of vector.cases.entries()) (rows[i] ??= {})['2'] = {f};
+    (book.native.sheets as Record<string, JsonObject>).sheet_1.cellData = rows;
+    const session = UniverWorkbookSession.open(book.native);
+    try {
+        await session.settle(20_000);
+        for (const [i, [name, variant, , expected]] of vector.cases.entries()) {
+            const result = session.readback('sheet_1', {row: i + 1, column: 3});
+            assert.equal(result.calc_error, typeof expected === 'string' ? expected : null, name + ' ' + variant);
+            assert.equal(result.value, expected, name + ' ' + variant);
+            assert.equal(result.literal, null);
+        }
+        const comparison = await verifyWorkbookWithIronCalc({...book, native: session.save()});
+        assert.deepEqual(comparison.discrepancies, []);
+        assert.equal(comparison.skipped_unsupported, 0);
+        assert.equal(comparison.matched, vector.cases.length);
+    } finally {
+        session.dispose();
+    }
+});
+
+test('IronCalc keeps input text as text, reads absolute names on the first sheet and flags unknown names', async () => {
+    const book = makeFormulaWorkbook('=SUM(Amounts)', 30);
+    const sheet = (book.native.sheets as Record<string, JsonObject>).sheet_1;
+    sheet.name = 'Budget';
+    book.native.resources = [{name: 'SHEET_DEFINED_NAME_PLUGIN', data: JSON.stringify({
+        n1: {name: 'Amounts', id: 'n1', localSheetId: 'AllDefaultWorkbook', formulaOrRefString: '=Budget!$A$1:$B$1'},
+    })}];
+    const rows = sheet.cellData as Record<string, JsonObject>;
+    rows['1'] = {
+        0: {t: 1, v: '001'}, 1: {t: 1, v: '=1+2'}, 2: {f: '=LEN(A2)+LEN(B2)', t: 2, v: 7},
+        3: {f: '=Budget!$B$1', t: 2, v: 20}, 4: {f: '=MISSING_PILOT_FUNCTION(3)', t: 1, v: '#NAME?'},
+    };
+    const check = await verifyWorkbookWithIronCalc(book);
+    assert.deepEqual(check.discrepancies, []);
+    assert.equal(check.matched, 3);
+    assert.equal(check.skipped_unsupported, 1);
+    rows['0']['0'] = {v: 15, t: 2};
+    rows['0']['2'] = {f: '=SUM(Amounts)', t: 2, v: 35};
+    assert.equal((await verifyWorkbookWithIronCalc(book)).matched, 3);
+    // A cached text value that looks like a number must disagree with a computed number.
+    rows['1']['3'] = {f: '=Budget!$B$1', t: 1, v: '20'};
+    assert.equal((await verifyWorkbookWithIronCalc(book)).mismatched, 1);
+});
+
+test('absolute inputs stay fixed when sorting and arrays cannot be split into literals', async () => {
+    const book = makeFormulaWorkbook('=1', 1);
+    const sheet = (book.native.sheets as Record<string, JsonObject>).sheet_1;
+    sheet.cellData = {
+        0: {0: {v: 'Qty', t: 1}, 1: {v: 'Cost', t: 1}, 2: {v: 5, t: 2}},
+        1: {0: {v: 3, t: 2}, 1: {f: '=A2*$C$1'}},
+        2: {0: {v: 2, t: 2}, 1: {f: '=A3*$C$1'}},
+    };
+    const table = {
+        header_row: 1, columns: [{column_id: 'qty', column: 1}, {column_id: 'cost', column: 2}],
+        rows: [{row_id: 'r1', row: 2}, {row_id: 'r2', row: 3}],
+    };
+    const session = UniverWorkbookSession.open(book.native);
+    try {
+        const sorted = await session.sortTableRows('sheet_1', table, 1, 'asc', 20_000);
+        assert.equal(sorted?.ordered[0].row_id, 'r2');
+        await session.settle(20_000);
+        const first = session.readback('sheet_1', {row: 2, column: 2});
+        assert.equal(first.formula, '=A2*$C$1');
+        assert.equal(first.value, 10);
+        session.writeLiteral('sheet_1', {row: 3, column: 2}, null);
+        session.writeFormula('sheet_1', {row: 2, column: 2}, '=SEQUENCE(2)');
+        await session.settle(20_000);
+        const spill = session.readback('sheet_1', {row: 3, column: 2});
+        assert.equal(spill.value, 2);
+        assert.equal(spill.literal, null);
+        await assert.rejects(() => session.sortTableRows('sheet_1', table, 1, 'desc', 20_000), {code: 'unsupported_content'});
+        assert.equal(session.readback('sheet_1', {row: 3, column: 2}).literal, null);
+    } finally {
+        session.dispose();
+    }
+});
+
+test('changing one input refreshes a name, an absolute reference and a dependent IF', async () => {
+    const book = makeFormulaWorkbook('=SUM(Amounts)', 30);
+    const sheet = (book.native.sheets as Record<string, JsonObject>).sheet_1;
+    const rows = sheet.cellData as Record<string, JsonObject>;
+    rows['0']['3'] = {f: '=IF(C1>30,$A$1,0)'};
+    book.native.resources = [{name: 'SHEET_DEFINED_NAME_PLUGIN', data: JSON.stringify({
+        n1: {name: 'Amounts', id: 'n1', localSheetId: 'AllDefaultWorkbook', formulaOrRefString: '=Sheet1!$A$1:$B$1'},
+    })}];
+    const session = UniverWorkbookSession.open(book.native);
+    try {
+        const values = () => [3, 4].map(column => session.readback('sheet_1', {row: 1, column}).value);
+        await session.settle(20_000);
+        assert.deepEqual(values(), [30, 0]);
+        session.writeLiteral('sheet_1', {row: 1, column: 1}, {number: 15});
+        await session.settle(20_000);
+        assert.deepEqual(values(), [35, 15]);
+        const verification = await verifyWorkbookWithIronCalc({...book, native: session.save()});
+        assert.equal(verification.matched, 2);
+    } finally {
+        session.dispose();
     }
 });

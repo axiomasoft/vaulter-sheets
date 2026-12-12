@@ -26,3 +26,32 @@ export function summarize(samples) {
         max_ms: samples.length ? Math.max(...samples) : null,
     };
 }
+
+export function formulaCases() {
+    return JSON.parse(readFileSync(new URL('./formula-cases.json', import.meta.url), 'utf8'));
+}
+
+/** Only approved function/error labels leave this counter, including for user-defined names. */
+export function countFormulaUsage(workbooks) {
+    const allowed = new Set([...formulaCases().cases.map(([name]) => name), 'SEQUENCE']);
+    const errors = new Set(['#DIV/0!', '#N/A', '#REF!', '#VALUE!', '#NAME?', '#NUM!', '#NULL!', '#SPILL!']);
+    const counts = {formulas: 0, functions: {}, errors: {}};
+    const increment = (map, key) => { map[key] = (map[key] ?? 0) + 1; };
+    for (const book of workbooks) {
+        for (const sheet of Object.values(book.native.sheets)) {
+            for (const row of Object.values(sheet.cellData ?? {})) {
+                for (const cell of Object.values(row)) {
+                    if (typeof cell?.f !== 'string' || !cell.f.startsWith('=')) continue;
+                    counts.formulas++;
+                    const source = cell.f.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'/g, ' ');
+                    for (const match of source.matchAll(/([A-Z_][A-Z_0-9.]*)\s*\(/gi)) {
+                        const name = match[1].toUpperCase().replace(/^_XLFN\./, '');
+                        increment(counts.functions, allowed.has(name) ? name : 'other');
+                    }
+                    if (cell.t !== 4 && errors.has(cell.v)) increment(counts.errors, cell.v);
+                }
+            }
+        }
+    }
+    return counts;
+}
