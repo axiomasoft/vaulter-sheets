@@ -6,6 +6,7 @@ namespace Vaulter\Sheets\Jobs;
 
 use Closure;
 use Packman\Attributes\Internal;
+use Packman\Context\Exceptions\ScopeUnavailableException;
 use stdClass;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
@@ -34,6 +35,17 @@ final class WorkbookRecoveryScope
 
         $resolver->run($tenant, $project, $type, $subject, $node,
             static function (DriveContext $context) use ($tenant, $project, $type, $subject, $operation): void {
+                $restore = app(RestoreTenantContext::class);
+                $host = method_exists($restore, 'hostResolver') ? $restore->hostResolver() : null;
+                if ($host !== null) {
+                    try {
+                        if (!HostKeyIdentity::matchesTenant($host->current(), $tenant)) {
+                            return;
+                        }
+                    } catch (ScopeUnavailableException) {
+                        return;
+                    }
+                }
                 $actor = $context->actor->ref();
                 if (!HostKeyIdentity::matchesTenant($context->operation->tenant->id, $tenant)
                     || $context->operation->scope->kind.':'.$context->operation->scope->id !== $project

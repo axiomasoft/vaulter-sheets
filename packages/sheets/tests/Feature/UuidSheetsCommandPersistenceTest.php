@@ -10,10 +10,14 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Packman\Context\Contracts\ContextResolverInterface;
+use Packman\Context\Data\ScopeRef;
 use Vaulter\Configuration\IdsOptions;
 use Vaulter\Configuration\TenancyOptions;
 use Vaulter\Contracts\Tenancy\TenantResolver;
 use Vaulter\Drive\Facades\Vaulter;
+use Vaulter\Drive\Models\Drive;
+use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Schema\SchemaHelpers;
@@ -30,10 +34,12 @@ use Vaulter\Sheets\Schema\SheetsSchema;
 use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Tests\TestCase;
+use Vaulter\Tenancy\PackmanTenantResolver;
 use Vaulter\Tenancy\RestoreTenantContext;
 use Vaulter\Tenancy\Tenancy;
 use Vaulter\Testing\Fixtures\TestUser;
 use Vaulter\Testing\Tenancy\MutableTenantResolver;
+use Vaulter\ValueObjects\Access\Actor;
 
 uses(TestCase::class);
 
@@ -274,3 +280,48 @@ it('treats standalone placeholders as real host keys in strict recovery', functi
     expect(HostKeyIdentity::recoveryTenant($key))->toBeNull()
         ->and(HostKeyIdentity::matchesTenant(null, $key))->toBeTrue();
 })->with(['0', HostKeyIdentity::NIL_UUID, HostKeyIdentity::NIL_ULID]);
+
+it('verifies a live HostTenantResolver inside WorkbookRecoveryScope even for custom recovery resolvers', function (): void {
+    $host = new class implements ContextResolverInterface
+    {
+        public ?ScopeRef $scope = null;
+
+        public function current(): ?ScopeRef
+        {
+            return $this->scope;
+        }
+    };
+    app()->instance(TenantResolver::class, new PackmanTenantResolver($host));
+    app()->instance(TenancyOptions::class, new TenancyOptions(true, PackmanTenantResolver::class));
+    $drive = new Drive;
+    $drive->setRawAttributes(['id' => '1', 'tenant_id' => '0'], sync: true);
+    $drive->exists = true;
+    $user = new TestUser;
+    $user->id = 42;
+    $context = DriveContext::for($drive, Actor::user($user), 'corr-1');
+    $custom = new class($context) implements WorkbookRecoveryContext
+    {
+        public function __construct(private readonly DriveContext $context) {}
+
+        public function run(string $tenant, string $scope, string $actorType, string $actorId, string $node, Closure $operation): void
+        {
+            $operation($this->context);
+        }
+    };
+    $row = (object) ['tenant_id' => '0', 'project_scope' => 'drive:1', 'subject_type' => $context->actor->ref()->type, 'subject_id' => '42'];
+    $runs = 0;
+
+    foreach ([null, new ScopeRef('global'), new ScopeRef('other')] as $scope) {
+        $host->scope = $scope;
+        WorkbookRecoveryScope::run($row, 'node', $custom, static function () use (&$runs): void {
+            $runs++;
+        });
+    }
+    expect($runs)->toBe(0);
+
+    $host->scope = new ScopeRef('0');
+    WorkbookRecoveryScope::run($row, 'node', $custom, static function () use (&$runs): void {
+        $runs++;
+    });
+    expect($runs)->toBe(1);
+});
