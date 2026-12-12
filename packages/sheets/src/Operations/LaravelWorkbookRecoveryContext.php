@@ -10,6 +10,7 @@ use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeJobContext;
 use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Support\HostKeyIdentity;
+use Vaulter\Tenancy\RestoreTenantContext;
 use Vaulter\ValueObjects\Access\ActorRef;
 
 final readonly class LaravelWorkbookRecoveryContext implements WorkbookRecoveryContext
@@ -22,10 +23,10 @@ final readonly class LaravelWorkbookRecoveryContext implements WorkbookRecoveryC
         if (!str_starts_with($scope, 'drive:') || $actorType === ActorRef::SYSTEM_TYPE) {
             return;
         }
-        $normalizedTenant = HostKeyIdentity::toNullableTenant($tenant);
+        $normalizedTenant = HostKeyIdentity::recoveryTenant($tenant);
         Context::scope(
             fn () => $this->contexts->run(substr($scope, 6), $normalizedTenant, new ActorRef($actorType, $actorId), $node, $operation),
-            ['vaulter.tenant_id' => $normalizedTenant, 'vaulter.scope.kind' => 'drive'],
+            [RestoreTenantContext::CONTEXT_KEY => $normalizedTenant, 'vaulter.scope.kind' => 'drive'],
         );
     }
 }

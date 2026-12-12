@@ -262,3 +262,15 @@ it('refuses incomplete or conflicting recovery keys before invoking the host', f
     $central->shouldReceive('run')->once()->with('0', 'drive:1', 'user', '42', 'node', Mockery::type(Closure::class));
     WorkbookRecoveryScope::run((object) $row, 'node', $central, $unexpected);
 });
+
+it('treats standalone placeholders as real host keys in strict recovery', function (string $key): void {
+    app()->instance(TenancyOptions::class, new TenancyOptions(true, MutableTenantResolver::class));
+    expect(HostKeyIdentity::recoveryTenant($key))->toBe($key)
+        ->and(HostKeyIdentity::matchesTenant(null, $key))->toBeFalse()
+        ->and(HostKeyIdentity::matchesTenant($key, $key))->toBeTrue()
+        ->and(HostKeyIdentity::matchesTenant('007', '7'))->toBeFalse();
+
+    app()->instance(TenancyOptions::class, new TenancyOptions(false));
+    expect(HostKeyIdentity::recoveryTenant($key))->toBeNull()
+        ->and(HostKeyIdentity::matchesTenant(null, $key))->toBeTrue();
+})->with(['0', HostKeyIdentity::NIL_UUID, HostKeyIdentity::NIL_ULID]);

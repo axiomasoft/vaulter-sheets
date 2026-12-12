@@ -28,14 +28,14 @@ final class WorkbookRecoveryScope
         }
 
         $active = RestoreTenantContext::current();
-        if ($active !== null && !HostKeyIdentity::matches($active, $tenant)) {
+        if ($active !== null && !HostKeyIdentity::matchesTenant($active, $tenant)) {
             return;
         }
 
         $resolver->run($tenant, $project, $type, $subject, $node,
             static function (DriveContext $context) use ($tenant, $project, $type, $subject, $operation): void {
                 $actor = $context->actor->ref();
-                if (!HostKeyIdentity::matches($context->operation->tenant->id, $tenant)
+                if (!HostKeyIdentity::matchesTenant($context->operation->tenant->id, $tenant)
                     || $context->operation->scope->kind.':'.$context->operation->scope->id !== $project
                     || $actor->type !== $type
                     || !HostKeyIdentity::matches($actor->id, $subject)) {
