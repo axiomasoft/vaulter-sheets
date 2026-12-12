@@ -147,7 +147,6 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $failure = null;
             try {
                 $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-                self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
             } catch (WorkbookProblem $failure) {
                 $ranges = [];
             }
@@ -202,7 +201,6 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         } else {
             $snapshot = $this->codec->snapshot($state->content);
             $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-            self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
         }
 
         $this->authorizeDelivery($context, $node);
@@ -458,13 +456,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $r = $rowPositions[$rowId];
             foreach ($columnIds as $colId) {
                 $c = $colPositions[$colId];
-                $cellVars = $cellLookup[$r.':'.$c] ?? [
-                    'sheet_id' => $sheetId,
-                    'a1' => ReadCellProjection::address($c, $r),
-                    'row' => $r,
-                    'column' => $c,
-                    'value' => null,
-                ];
+                $cellVars = $cellLookup[$r.':'.$c] ?? throw new WorkbookProblem('runtime_failed', 503);
                 $cellVars['row_id'] = $rowId;
                 $cellVars['column_id'] = $colId;
                 $orderedCells[] = (object) $cellVars;
@@ -525,7 +517,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $column = $firstColumn + $index % $width;
             if (!$cell instanceof stdClass || ($cell->sheet_id ?? null) !== $sheet || ($cell->row ?? null) !== $row
                 || ($cell->column ?? null) !== $column || ($cell->a1 ?? null) !== ReadCellProjection::address($column, $row)
-                || ($cell->calculated_position ?? null) !== $position) {
+                || ($cell->calculated_position ?? null) !== $position
+                || !property_exists($cell, 'formula') || ($cell->formula !== null && !is_string($cell->formula))
+                || !property_exists($cell, 'value') || ($cell->value !== null && !is_scalar($cell->value))) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
         }
@@ -755,29 +749,31 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             throw new WorkbookProblem('limit_exceeded', 413);
         }
         if ($ranges === []) {
-            $result = [];
-        } else {
-            $exchange = $this->runtime->exchange((object) [
-                'version' => 1, 'request_id' => (string) Str::uuid(), 'operation' => 'read',
-                'base' => (object) get_object_vars($marker), 'profile_id' => WorkbookCodec::PROFILE,
-                'workbook' => $snapshot, 'selector' => (object) ['ranges' => array_map(
-                    static fn (string $range): stdClass => (object) ['sheet_id' => $sheet, 'range' => $range],
-                    array_keys($ranges),
-                )],
-                'limits' => (object) ['max_cells_per_command' => $limit],
-            ]);
-            $data = $exchange->data ?? null;
-            $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
-            if (!is_array($rawRanges) || !array_is_list($rawRanges)) {
+            return [];
+        }
+
+        $exchange = $this->runtime->exchange((object) [
+            'version' => 1, 'request_id' => (string) Str::uuid(), 'operation' => 'read',
+            'base' => (object) get_object_vars($marker), 'profile_id' => WorkbookCodec::PROFILE,
+            'workbook' => $snapshot, 'selector' => (object) ['ranges' => array_map(
+                static fn (string $range): stdClass => (object) ['sheet_id' => $sheet, 'range' => $range],
+                array_keys($ranges),
+            )],
+            'limits' => (object) ['max_cells_per_command' => $limit],
+        ]);
+        $data = $exchange->data ?? null;
+        $rawRanges = $data instanceof stdClass ? ($data->ranges ?? null) : null;
+        if (!is_array($rawRanges) || !array_is_list($rawRanges) || count($rawRanges) !== count($ranges)) {
+            throw new WorkbookProblem('runtime_failed', 503);
+        }
+        $result = [];
+        foreach ($ranges as $range => $bounds) {
+            $part = $rawRanges[count($result)];
+            if (!$part instanceof stdClass) {
                 throw new WorkbookProblem('runtime_failed', 503);
             }
-            $result = [];
-            foreach ($rawRanges as $part) {
-                if (!$part instanceof stdClass) {
-                    throw new WorkbookProblem('runtime_failed', 503);
-                }
-                $result[] = $part;
-            }
+            self::validateRangeReadback([$part], $sheet, $range, $bounds, $marker->position);
+            $result[] = $part;
         }
 
         return $result;

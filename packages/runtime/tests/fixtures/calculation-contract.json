@@ -1,0 +1,27 @@
+{
+  "base_sha256": "3fe4af41dbf8c163869986390e7dc9c9a6564235a254157cd69ebc3b5224f6e9",
+  "candidate_sha256": "ba096fd013dcf6906f19b345c5e3d81faeee361e61141d949920425aabc8b05e",
+  "formatted_sha256": "4045c39d115baec8a5b8f7488f8a223a14c0a8c84ca6b2cc9518a4bb428334cc",
+  "format_edit": {"kind":"set_format","sheet_id":"detail","start_row":3,"start_column":3,"end_row":3,"end_column":3,"format":{"font":{"color":"#1b1c1f"}}},
+  "stale_summary": 999,
+  "row5": {
+    "0": {"v": 5, "t": 2},
+    "1": {"v": "5", "t": 1},
+    "2": {"f": "=2+3", "v": 999, "t": 2},
+    "4": {"v": "", "t": 1},
+    "5": {"v": 0, "t": 3}
+  },
+  "table": {
+    "table_id": "items", "sheet_id": "detail", "header_row": 1,
+    "columns": [{"column_id": "quantity", "column": 2}, {"column_id": "price", "column": 3}, {"column_id": "total", "column": 4}],
+    "rows": [{"row_id": "apples", "row": 2}, {"row_id": "pears", "row": 3}]
+  },
+  "typed_edit": {
+    "kind": "set_values", "sheet_id": "detail", "row": 5, "column": 1,
+    "expected": [[{"number": 5}, {"text": "5"}, {"formula": "=2+3"}, null, {"text": ""}, {"boolean": false}]],
+    "values": [[{"text": "5"}, {"number": 5}, {"text": ""}, {"text": "added"}, null, {"boolean": true}]]
+  },
+  "mismatches": [{"text": "5"}, {"number": 5}, {"number": 5}, {"text": ""}, null, {"number": 0}],
+  "calculated": [5, "5", 5, null, "", false],
+  "expected": {"detail": 21, "summary": 41, "format": "0.00"}
+}

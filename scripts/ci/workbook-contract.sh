@@ -67,7 +67,8 @@ BEGIN
 END
 $$;
 SQL
-    php vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Feature/WorkbookCommandTest.php
+    php vendor/bin/pest -c packages/sheets/phpunit.xml --test-directory=packages/sheets/tests packages/sheets/tests/Feature/WorkbookCommandTest.php \
+        packages/sheets/tests/Contract/CalculationContractTest.php
     node packages/runtime/tests/cold-cycle-median.mjs
     cmp contracts/runtime-v1.schema.json packages/runtime/contracts/runtime-v1.schema.json
     cmp contracts/workbook-v2.schema.json packages/runtime/contracts/workbook-v2.schema.json
