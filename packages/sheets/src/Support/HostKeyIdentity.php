@@ -7,6 +7,7 @@ namespace Vaulter\Sheets\Support;
 use Illuminate\Support\Str;
 use Packman\Attributes\Internal;
 use Vaulter\Configuration\IdsOptions;
+use Vaulter\Configuration\TenancyOptions;
 use Vaulter\Support\Identity;
 
 /**
@@ -37,6 +38,19 @@ final class HostKeyIdentity
             'bigint' => 0,
             default => '0',
         };
+    }
+
+    /** Only standalone storage uses a placeholder for a missing tenant. */
+    public static function recoveryTenant(string $stored): ?string
+    {
+        return app(TenancyOptions::class)->enabled ? $stored : self::toNullableTenant($stored);
+    }
+
+    public static function matchesTenant(int|string|null $current, string $stored): bool
+    {
+        return app(TenancyOptions::class)->enabled
+            ? $current !== null && (string) $current === $stored
+            : self::matches($current, $stored);
     }
 
     public static function toNullableTenant(mixed $stored): ?string

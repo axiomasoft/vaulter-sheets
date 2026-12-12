@@ -14,7 +14,6 @@ use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Exchange\WorkbookExchange;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
-use Vaulter\Sheets\Support\HostKeyIdentity;
 
 final class RunWorkbookExchange implements ShouldBeUnique, ShouldQueue
 {
@@ -59,36 +58,14 @@ final class RunWorkbookExchange implements ShouldBeUnique, ShouldQueue
             return;
         }
 
-        $jobId = self::str($row->id ?? null);
-        $tenantId = self::str($row->tenant_id ?? null);
-        $projectScope = self::str($row->project_scope ?? null);
-        $subjectType = self::str($row->subject_type ?? null);
-        $subjectId = self::str($row->subject_id ?? null);
-        if ($jobId === '' || $tenantId === '' || $projectScope === '' || $subjectType === '' || $subjectId === '') {
+        $jobId = $row->id ?? null;
+        if (!is_string($jobId) || $jobId === '') {
             return;
         }
 
-        $resolver->run(
-            $tenantId,
-            $projectScope,
-            $subjectType,
-            $subjectId,
-            $node,
-            static function (DriveContext $context) use ($jobId, $tenantId, $projectScope, $subjectType, $subjectId, $exchange): void {
-                $actor = $context->actor->ref();
-                if (!HostKeyIdentity::matches($context->operation->tenant->id, $tenantId)
-                    || $context->operation->scope->kind.':'.$context->operation->scope->id !== $projectScope
-                    || ($actor->type ?? '') !== $subjectType
-                    || !HostKeyIdentity::matches($actor->id, $subjectId)) {
-                    return;
-                }
+        WorkbookRecoveryScope::run($row, $node, $resolver,
+            static function (DriveContext $context) use ($jobId, $exchange): void {
                 $exchange->process($jobId, $context);
-            },
-        );
-    }
-
-    private static function str(mixed $value): string
-    {
-        return is_string($value) || is_int($value) ? (string) $value : '';
+            });
     }
 }

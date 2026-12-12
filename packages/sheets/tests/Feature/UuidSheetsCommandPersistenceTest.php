@@ -4,32 +4,42 @@ declare(strict_types=1);
 
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Packman\Context\Contracts\ContextResolverInterface;
+use Packman\Context\Data\ScopeRef;
 use Vaulter\Configuration\IdsOptions;
 use Vaulter\Configuration\TenancyOptions;
 use Vaulter\Contracts\Tenancy\TenantResolver;
 use Vaulter\Drive\Facades\Vaulter;
+use Vaulter\Drive\Models\Drive;
+use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Schema\ValueObjects\KeyColumnExpectation;
 use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Contracts\WorkbookRecoveryContext;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Events\CellProjectionReady;
 use Vaulter\Sheets\Jobs\RunWorkbookCommand;
 use Vaulter\Sheets\Jobs\RunWorkbookExchange;
+use Vaulter\Sheets\Jobs\WorkbookRecoveryScope;
 use Vaulter\Sheets\Projections\PublishCellProjection;
 use Vaulter\Sheets\Schema\SheetsSchema;
 use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Tests\TestCase;
+use Vaulter\Tenancy\PackmanTenantResolver;
+use Vaulter\Tenancy\RestoreTenantContext;
 use Vaulter\Tenancy\Tenancy;
 use Vaulter\Testing\Fixtures\TestUser;
 use Vaulter\Testing\Tenancy\MutableTenantResolver;
+use Vaulter\ValueObjects\Access\Actor;
 
 uses(TestCase::class);
 
@@ -239,4 +249,79 @@ it('persists UUID tenant_id and subject_id across commands, exchange jobs, and e
         'sheets_exchange_admissions.tenant_id:HK',
         'sheets_exchange_admissions.subject_id:HK',
     );
+});
+
+it('refuses incomplete or conflicting recovery keys before invoking the host', function (): void {
+    $host = Mockery::mock(WorkbookRecoveryContext::class);
+    $host->shouldNotReceive('run');
+    $row = ['tenant_id' => '0', 'project_scope' => 'drive:1', 'subject_type' => 'user', 'subject_id' => 42];
+    $unexpected = static fn () => throw new LogicException('Unexpected operation');
+    foreach (array_keys($row) as $key) {
+        WorkbookRecoveryScope::run((object) ([$key => ''] + $row), 'node', $host, $unexpected);
+    }
+    Context::scope(
+        fn () => WorkbookRecoveryScope::run((object) $row, 'node', $host, $unexpected),
+        [RestoreTenantContext::CONTEXT_KEY => 'another'],
+    );
+
+    $central = Mockery::mock(WorkbookRecoveryContext::class);
+    $central->shouldReceive('run')->once()->with('0', 'drive:1', 'user', '42', 'node', Mockery::type(Closure::class));
+    WorkbookRecoveryScope::run((object) $row, 'node', $central, $unexpected);
+});
+
+it('treats standalone placeholders as real host keys in strict recovery', function (string $key): void {
+    app()->instance(TenancyOptions::class, new TenancyOptions(true, MutableTenantResolver::class));
+    expect(HostKeyIdentity::recoveryTenant($key))->toBe($key)
+        ->and(HostKeyIdentity::matchesTenant(null, $key))->toBeFalse()
+        ->and(HostKeyIdentity::matchesTenant($key, $key))->toBeTrue()
+        ->and(HostKeyIdentity::matchesTenant('007', '7'))->toBeFalse();
+
+    app()->instance(TenancyOptions::class, new TenancyOptions(false));
+    expect(HostKeyIdentity::recoveryTenant($key))->toBeNull()
+        ->and(HostKeyIdentity::matchesTenant(null, $key))->toBeTrue();
+})->with(['0', HostKeyIdentity::NIL_UUID, HostKeyIdentity::NIL_ULID]);
+
+it('verifies a live HostTenantResolver inside WorkbookRecoveryScope even for custom recovery resolvers', function (): void {
+    $host = new class implements ContextResolverInterface
+    {
+        public ?ScopeRef $scope = null;
+
+        public function current(): ?ScopeRef
+        {
+            return $this->scope;
+        }
+    };
+    app()->instance(TenantResolver::class, new PackmanTenantResolver($host));
+    app()->instance(TenancyOptions::class, new TenancyOptions(true, PackmanTenantResolver::class));
+    $drive = new Drive;
+    $drive->setRawAttributes(['id' => '1', 'tenant_id' => '0'], sync: true);
+    $drive->exists = true;
+    $user = new TestUser;
+    $user->id = 42;
+    $context = DriveContext::for($drive, Actor::user($user), 'corr-1');
+    $custom = new class($context) implements WorkbookRecoveryContext
+    {
+        public function __construct(private readonly DriveContext $context) {}
+
+        public function run(string $tenant, string $scope, string $actorType, string $actorId, string $node, Closure $operation): void
+        {
+            $operation($this->context);
+        }
+    };
+    $row = (object) ['tenant_id' => '0', 'project_scope' => 'drive:1', 'subject_type' => $context->actor->ref()->type, 'subject_id' => '42'];
+    $runs = 0;
+
+    foreach ([null, new ScopeRef('global'), new ScopeRef('other')] as $scope) {
+        $host->scope = $scope;
+        WorkbookRecoveryScope::run($row, 'node', $custom, static function () use (&$runs): void {
+            $runs++;
+        });
+    }
+    expect($runs)->toBe(0);
+
+    $host->scope = new ScopeRef('0');
+    WorkbookRecoveryScope::run($row, 'node', $custom, static function () use (&$runs): void {
+        $runs++;
+    });
+    expect($runs)->toBe(1);
 });
