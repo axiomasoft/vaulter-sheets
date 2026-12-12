@@ -37,7 +37,8 @@ $officeProbe = (string) getenv('SHEETS_BENCH_DIR');
 config([
     'vaulter-sheets.runtime_command' => ['node', __DIR__.'/runtime.mjs', $officeProbe.'/runtime.jsonl'],
 ]);
-$officePath = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+// The CLI server passes an origin-form REQUEST_URI: the path is everything before the query.
+$officePath = strtok((string) ($_SERVER['REQUEST_URI'] ?? ''), '?');
 if (!is_string($officePath) || !str_ends_with($officePath, '/owner/append')) {
     return;
 }
