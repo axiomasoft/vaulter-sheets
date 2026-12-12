@@ -17,8 +17,8 @@ final readonly class DriveWorkbookReviewSource implements DriveExtension
     public function __construct(private DriveContext $context, private WorkbookReviewSource $source) {}
 
     /**
-     * @param  list<string> $rowIds
-     * @param  list<string> $columnIds
+     * @param  list<string>                                                                                                                                                              $rowIds
+     * @param  list<string>                                                                                                                                                              $columnIds
      * @return array{sourceKind: string, sourceNodeId: string, sourceRevisionId: string, sourceSelector: array<string, mixed>, resolvedValue: array<string, mixed>, valueSha256: string}
      */
     public function freeze(

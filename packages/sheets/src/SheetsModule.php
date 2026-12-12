@@ -82,7 +82,7 @@ final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSche
     /** @return array<string, string> */
     public function requires(): array
     {
-        return ['core' => '^1.0', 'documents' => '^1.0', 'media' => '^1.0'];
+        return ['core' => '^1.0', 'drive' => '^1.0', 'documents' => '^1.0', 'media' => '^1.0'];
     }
 
     public function migrationPath(): string

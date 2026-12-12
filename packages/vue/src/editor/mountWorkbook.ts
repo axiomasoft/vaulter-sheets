@@ -190,6 +190,7 @@ export interface MountedRealtimeOptions {
   session: () => Promise<WorkbookRoomSession>
   user?: WorkbookPresence['user']
   onState?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
+  onProgress?: (workbook: Workbook, meta?: { marker: WorkbookMarker; pendingCount: number }) => void
   onConnection?: (state: 'connected' | 'reconnecting' | 'closed') => void
   onAwareness?: (peers: readonly WorkbookPresence[]) => void
   onDraftConflict?: (text?: string) => void
@@ -530,11 +531,21 @@ export function mountWorkbook(
       if (!sheet || !bounds || workbook.isCellEditing()
         || bounds.endRow > sheet.getMaxRows() || bounds.endColumn > sheet.getMaxColumns()) return false
       if (workbook.getActiveSheet().getSheetId() !== sheet.getSheetId()) workbook.setActiveSheet(sheet)
+      const targetWorkbook = workbook
       const row = bounds.startRow - 1
       const column = bounds.startColumn - 1
       sheet.setActiveRange(sheet.getRange(row, column,
         bounds.endRow - row, bounds.endColumn - column))
-      sheet.scrollToCell(row, column)
+      // Defer scrollToCell when navigating before Univer finishes attaching render controllers.
+      try {
+        sheet.scrollToCell(row, column)
+      } catch {
+        requestAnimationFrame(() => {
+          if (!disposed && workbook === targetWorkbook && workbook.getActiveSheet().getSheetId() === sheet.getSheetId()) {
+            try { sheet.scrollToCell(row, column) } catch {}
+          }
+        })
+      }
       if (focus) element.focus({preventScroll: true})
       emitSelection()
       return true
@@ -788,8 +799,14 @@ export function mountWorkbook(
           onUnsupportedMutation: () => unsupported(),
         }, {
           session: rt.session,
-          onProgress: (state, pendingCount) => {
+          onState: (state, pending) => {
             rt.onState?.(state.workbook as unknown as Workbook, {
+              marker: state.marker,
+              pendingCount: pending.length,
+            })
+          },
+          onProgress: (state, pendingCount) => {
+            rt.onProgress?.(state.workbook as unknown as Workbook, {
               marker: state.marker,
               pendingCount,
             })

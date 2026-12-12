@@ -1126,7 +1126,6 @@ it('previews losses without publishing and keeps the original after strict refus
     }
 })->with(['budget-1900.xlsx', 'libreoffice/budget-calc.xlsx', 'excel/LoadPivotTables.xlsx']);
 
-
 it('discards a staged export if download was revoked during conversion', function (): void {
     $url = createExchangeWorkbookUrl($this);
     $node = basename($url);

@@ -18,8 +18,8 @@ final readonly class WorkbookReviewSource
     public function __construct(private WorkbookSemanticReferenceReader $references) {}
 
     /**
-     * @param  list<string> $rowIds
-     * @param  list<string> $columnIds
+     * @param  list<string>                                                                                                                                                              $rowIds
+     * @param  list<string>                                                                                                                                                              $columnIds
      * @return array{sourceKind: string, sourceNodeId: string, sourceRevisionId: string, sourceSelector: array<string, mixed>, resolvedValue: array<string, mixed>, valueSha256: string}
      */
     public function freeze(
@@ -50,7 +50,7 @@ final readonly class WorkbookReviewSource
 
         return [
             'sourceKind' => 'sheets.workbook_revision', 'sourceNodeId' => $node, 'sourceRevisionId' => $revisionId,
-            'sourceSelector' => $selector,
+            'sourceSelector' => self::selectorPayload($selector),
             'resolvedValue' => [
                 'cells' => $values, 'calculated_position' => $marker->position, 'calculation_state' => 'calculated',
             ],
@@ -59,7 +59,24 @@ final readonly class WorkbookReviewSource
     }
 
     /**
-     * @param  array<mixed> $cells
+     * @param  array<mixed>         $selector
+     * @return array<string, mixed>
+     */
+    private static function selectorPayload(array $selector): array
+    {
+        $normalized = [];
+        foreach ($selector as $key => $value) {
+            if (!is_string($key)) {
+                throw new WorkbookProblem('unknown_target', 422);
+            }
+            $normalized[$key] = $value;
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * @param  array<mixed>   $cells
      * @return list<stdClass>
      */
     public static function values(array $cells): array

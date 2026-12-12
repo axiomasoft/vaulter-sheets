@@ -16,8 +16,9 @@ final class ExchangeShape
 
     public static function assertWorkbook(stdClass $book): void
     {
-        $order = $book->native->sheetOrder ?? null;
-        $sheets = $book->native->sheets ?? null;
+        $native = $book->native ?? null;
+        $order = $native instanceof stdClass ? ($native->sheetOrder ?? null) : null;
+        $sheets = $native instanceof stdClass ? ($native->sheets ?? null) : null;
         if (!is_array($order) || !$sheets instanceof stdClass) {
             throw new WorkbookProblem('unsupported_content', 422);
         }
@@ -25,11 +26,15 @@ final class ExchangeShape
             throw new WorkbookProblem('limit_exceeded', 413, ['reason' => 'sheet_count']);
         }
         $cells = 0;
-        foreach ($sheets as $sheet) {
+        foreach (get_object_vars($sheets) as $sheet) {
             if (!$sheet instanceof stdClass || (isset($sheet->cellData) && !$sheet->cellData instanceof stdClass)) {
                 throw new WorkbookProblem('unsupported_content', 422);
             }
-            foreach ($sheet->cellData ?? [] as $row) {
+            $cellData = $sheet->cellData ?? null;
+            if (!$cellData instanceof stdClass) {
+                continue;
+            }
+            foreach (get_object_vars($cellData) as $row) {
                 if (!$row instanceof stdClass) {
                     throw new WorkbookProblem('unsupported_content', 422);
                 }

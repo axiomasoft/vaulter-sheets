@@ -34,7 +34,7 @@ final readonly class EquipmentRegister
     /**
      * The server supplies the accepted request, immutable source and versioned template.
      *
-     * @param Closure(array{position: string, serial: string}, array<string, mixed>): array<string, mixed> $render
+     * @param  Closure(array{position: string, serial: string}, array<string, mixed>): array<string, mixed>                                   $render
      * @return array{status: 'conflict'|'missing', rows: list<string>}|array{status: 'ready', node: string, revision: string, row_id: string}
      */
     public function draft(
@@ -65,8 +65,7 @@ final readonly class EquipmentRegister
         }
 
         // Both inline and Media-backed checkpoints carry table bindings. Never take a client-supplied subset.
-        $tables = array_filter($revision->content->toArray()['tables'] ?? [], static fn (array $table): bool =>
-            $table['table_id'] === 'equipment' && $table['sheet_id'] === $sheet);
+        $tables = array_filter($revision->content->toArray()['tables'] ?? [], static fn (array $table): bool => $table['table_id'] === 'equipment' && $table['sheet_id'] === $sheet);
         $table = count($tables) === 1 ? reset($tables) : null;
         $rows = array_column($table['rows'] ?? [], 'row_id');
         if (!$table || count($rows) !== count($table['rows']) || count($rows) > 10_000

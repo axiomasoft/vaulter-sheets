@@ -521,9 +521,24 @@ describe('VaulterSpreadsheet', () => {
     expect(rtWrapper.vm.saveStatus).toBe('reconnecting_unsaved')
     expect(rtWrapper.vm.pendingCount).toBe(2)
 
-    rt?.onConnection?.('connected')
-    rt?.onState?.(snapshot.workbook, {marker: rtMarker2, pendingCount: 0})
-    await flushPromises()
+    let changedEvents = 0
+    const onChanged = () => { changedEvents += 1 }
+    window.addEventListener('vaulter-sheets:workbook-changed', onChanged)
+    try {
+      const rtMarkerProgress = {generation: 0, position: 3, sha256: 'f'.repeat(64)}
+      rt?.onProgress?.(snapshot.workbook, {marker: rtMarkerProgress, pendingCount: 1})
+      await flushPromises()
+      expect(rtWrapper.vm.lastSavedMarker).toEqual(rtMarkerProgress)
+      expect(rtWrapper.vm.pendingCount).toBe(1)
+      expect(changedEvents).toBe(0)
+
+      rt?.onConnection?.('connected')
+      rt?.onState?.(snapshot.workbook, {marker: rtMarker2, pendingCount: 0})
+      await flushPromises()
+      expect(changedEvents).toBe(1)
+    } finally {
+      window.removeEventListener('vaulter-sheets:workbook-changed', onChanged)
+    }
     expect(rtWrapper.vm.saveStatus).toBe('saved')
     expect(rtWrapper.vm.lastSavedMarker).toEqual(rtMarker2)
     expect(rtWrapper.vm.pendingCount).toBe(0)

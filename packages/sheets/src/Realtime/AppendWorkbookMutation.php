@@ -296,8 +296,9 @@ final readonly class AppendWorkbookMutation
     private static function orderedHistory(stdClass $row, int $base, int $seq, int $generation): array
     {
         $evidence = is_string($row->evidence ?? null) ? StrictJson::decode($row->evidence) : null;
+        $marker = $evidence instanceof stdClass ? ($evidence->marker ?? null) : null;
         if (!$evidence instanceof stdClass || $row->update_id !== $row->id || ($evidence->receipt_id ?? null) !== $row->receipt_id
-            || ($evidence->marker->position ?? null) !== $base + 1 || ($evidence->marker->generation ?? null) !== $generation
+            || !$marker instanceof stdClass || ($marker->position ?? null) !== $base + 1 || ($marker->generation ?? null) !== $generation
             || ($evidence->seq ?? null) !== $seq || self::string($row->seq) !== (string) $seq
             || self::string($row->base_position) !== (string) $base || self::string($row->committed_position) !== (string) ($base + 1)) {
             throw new WorkbookProblem('version_conflict', 409, ['reason' => 'history_unavailable']);

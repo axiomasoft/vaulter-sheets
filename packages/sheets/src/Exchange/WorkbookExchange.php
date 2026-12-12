@@ -641,18 +641,19 @@ final readonly class WorkbookExchange
 
     private function assertImportFileCurrent(DriveContext $context, stdClass $source, ?Connection $db = null): void
     {
+        $head = ($source->head ?? false) === true;
         if ($db !== null) {
             // Drive serializes revision changes on this file row. Hold the
             // current head stable across the final authorization and replace.
             $current = $db->table($this->schema->table('files'))->where('node_id', $source->node)
                 ->sharedLock()->value('current_revision_id');
-            if ($current === null || ($source->head && Identity::stringify($current) !== $source->revision)) {
+            if ($current === null || ($head && Identity::stringify($current) !== $source->revision)) {
                 throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
             }
         }
         try {
             $file = $this->driveHandle($context, self::str($source->drive))->files()->read(
-                self::str($source->node), $source->head ? null : self::str($source->revision),
+                self::str($source->node), $head ? null : self::str($source->revision),
             );
         } catch (NodeNotFoundException|DocumentRevisionNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
             throw new WorkbookProblem('resource_unavailable', 404);
@@ -801,17 +802,21 @@ final readonly class WorkbookExchange
 
         if (isset($userOptions->reconcile)) {
             $review = $response->report ?? null;
-            if (!$review instanceof stdClass || ($review->source_sha256 ?? null) !== $storedOptions->_file->sha256) {
+            $storedFile = $storedOptions->_file ?? null;
+            if (!$review instanceof stdClass || !$storedFile instanceof stdClass || ($review->source_sha256 ?? null) !== ($storedFile->sha256 ?? null)) {
                 throw new WorkbookProblem('version_conflict', 409);
             }
             $digest = ReconciliationPreview::digest($review);
-            if ($job->kind === 'import' && (($review->reconciliation->can_apply ?? null) !== true
-                || ($review->reconciliation->mode ?? null) !== 'apply' || ($review->editable_published ?? null) !== true
+            $reconciliation = $review->reconciliation ?? null;
+            if ($job->kind === 'import' && (!$reconciliation instanceof stdClass
+                || ($reconciliation->can_apply ?? null) !== true
+                || ($reconciliation->mode ?? null) !== 'apply' || ($review->editable_published ?? null) !== true
                 || $storedOptions->_review_digest !== $digest)) {
                 throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_changed']);
             }
         }
-        if (($response->report->source_sha256 ?? null) !== $file->sha256) {
+        $report = $response->report ?? null;
+        if (!$report instanceof stdClass || ($report->source_sha256 ?? null) !== $file->sha256) {
             throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
         }
         $workbookJson = ExchangeWire::decodeOutput($response);
@@ -1042,7 +1047,8 @@ final readonly class WorkbookExchange
             throw new WorkbookProblem('limit_exceeded', 413);
         }
 
-        if (($response->report->source_sha256 ?? null) !== $digest) {
+        $report = $response->report ?? null;
+        if (!$report instanceof stdClass || ($report->source_sha256 ?? null) !== $digest) {
             throw new WorkbookProblem('version_conflict', 409, ['reason' => 'source_changed']);
         }
         $staged = $this->stageBlobBytes($outputBytes);
@@ -1098,8 +1104,11 @@ final readonly class WorkbookExchange
     private function assertResultAccess(DriveContext $context, stdClass $job, ?DocumentSnapshot $head = null): void
     {
         $options = StrictJson::decode(self::str($job->options ?? null));
+        if (!$options instanceof stdClass) {
+            throw new WorkbookProblem('resource_unavailable', 404);
+        }
         $node = self::str($options->_node_id ?? null);
-        if (!$options instanceof stdClass || $node === '') {
+        if ($node === '') {
             throw new WorkbookProblem('resource_unavailable', 404);
         }
         $head ??= $this->loadWorkbook($context, $node);

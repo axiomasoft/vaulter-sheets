@@ -12,6 +12,7 @@ use Vaulter\Drive\Access\Roles\RoleRegistry;
 use Vaulter\Drive\Testing\Access\AccessTestHelpers;
 use Vaulter\Drive\Vaulter;
 use Vaulter\EditorPro\Contracts\EmbeddedSourceResolver;
+use Vaulter\EditorPro\Exchange\Data\CreateReleaseInput;
 use Vaulter\EditorPro\Exchange\ExchangeManager;
 use Vaulter\EditorPro\Exchange\Policies\WorkbookReleaseSources;
 use Vaulter\EditorPro\Exchange\Tests\TestCase as ExchangeCase;
@@ -59,8 +60,7 @@ beforeEach(function () use ($examples, $exchange): void {
             $table['rows'][] = ['row_id' => 'unit-'.$number, 'row' => $i + 2];
         }
         $book['tables'] = [$table];
-        $book['native']['sheets'][$sheet]['cellData'] = array_map(static fn (array $row): array =>
-            array_map(static fn (string $text): array => ['v' => $text, 't' => 1], $row), $cells);
+        $book['native']['sheets'][$sheet]['cellData'] = array_map(static fn (array $row): array => array_map(static fn (string $text): array => ['v' => $text, 't' => 1], $row), $cells);
         $node = $this->docs->create('Equipment '.bin2hex(random_bytes(4)), 'vaulter/spreadsheet', $book);
 
         return [$node->id, $this->docs->snapshot($node, 'Accepted register')->id, $sheet];
@@ -129,7 +129,7 @@ if ($exchange) {
         $act = ($this->draft)(($this->seed)([1]), 1);
         $releases = app(ExchangeManager::class)->releases($this->drive);
         $other = $releases->create(
-            $act['node'], $act['revision'], new \Vaulter\EditorPro\Exchange\Data\CreateReleaseInput(title: 'Independent export'),
+            $act['node'], $act['revision'], new CreateReleaseInput(title: 'Independent export'),
         );
         $checks = 0;
         Gate::define('issue-equipment-act', static function () use (&$checks): bool {

@@ -718,7 +718,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             $expected[] = match (true) {
                 is_string($formula) && $formula !== '' => (object) ['formula' => $formula],
                 // Univer persists booleans as 0/1 with CellValueType.BOOLEAN.
-                ($cell->t ?? null) === 3 && (is_int($value) || is_float($value)) => (object) ['boolean' => (bool) $value],
+                ($cell instanceof stdClass ? ($cell->t ?? null) : null) === 3 && (is_int($value) || is_float($value)) => (object) ['boolean' => (bool) $value],
                 is_int($value), is_float($value) => (object) ['number' => $value],
                 is_bool($value) => (object) ['boolean' => $value],
                 is_string($value) => (object) ['text' => $value],

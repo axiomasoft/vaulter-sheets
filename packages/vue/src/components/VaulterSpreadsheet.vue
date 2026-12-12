@@ -201,6 +201,11 @@ async function changeRange(action: 'fill' | 'asc' | 'desc') {
     // A filled value depends on the source cell as well as all destinations.
     await reportSave(submit(commands, false, true))
     await nextTick()
+    while (activeMount) {
+      const pendingMount = activeMount
+      await pendingMount
+      if (activeMount === pendingMount) break
+    }
     if (unmounted || error.value || pendingCount.value || !selected || getSelection()?.range?.a1 !== selected.a1
       || getSelection()?.range?.sheet_id !== selected.sheet_id) return
     if (action !== 'fill' && row && table) {
@@ -231,6 +236,7 @@ function rangeShortcut(event: KeyboardEvent) {
 
 const renderer = shallowRef<MountedWorkbook>()
 let version = 0
+let activeMount: Promise<void> | undefined
 let exchangeTimer: ReturnType<typeof setTimeout> | undefined
 let unmounted = false
 
@@ -308,73 +314,94 @@ async function mount() {
   renderer.value?.dispose()
   renderer.value = undefined
   if (!head.value || !element.value) return
-  try {
-    const { mountWorkbook } = await import('../editor/mountWorkbook')
-    if (current !== version || !head.value || !element.value) return
-    const rt = realtimeConfig.value
-    renderer.value = markRaw(mountWorkbook(
-      element.value,
-      head.value.workbook,
-      () => !isReadonly.value && (realtimeEnabled.value || !pending.value),
-      commands => { if (!realtimeEnabled.value) void reportSave(submit(commands, true)) },
-      () => { void mount().then(() => { error.value = 'This edit is outside the workbook profile.' }) },
-      {
-        showToolbar: props.showToolbar,
-        showContextMenu: props.showContextMenu,
-        showHeader: props.showHeader,
-        locale: props.locale,
-        allowedCommands: () => realtimeEnabled.value ? [] : (head.value?.commands ?? []),
-        pendingCellKeys: () => pending.value ? pendingCellKeys(pending.value.intent.commands) : new Set<string>(),
-        onEditFeedback: reason => { actionError.value = reason },
-        onSelectionChange: payload => {
-          if (current !== version) return
-          latestSelection.value = payload
-          address.value = payload.range?.a1 ?? ''
-          rememberView(Boolean(element.value?.contains(document.activeElement)))
-          emit('selectionChange', payload)
-        },
-        ...(rt ? {
-          realtime: {
-            session: resolveRealtimeSession,
-            user: rt.user,
-            onState: (wb, meta) => {
-              realtimeWorkbook.value = wb
-              if (meta) {
-                realtimeMarker.value = meta.marker
-                realtimePendingCount.value = meta.pendingCount
-              }
-              notifyWorkbookChanged()
-            },
-            onConnection: st => {
-              connectionState.value = st
-              emit('realtimeStateChange', st)
-            },
-            onAwareness: peers => {
-              awarenessPeers.value = peers
-              renderer.value?.setPeerSelections?.(peers)
-              emit('awarenessChange', peers)
-            },
-            onDraftConflict: text => {
-              if (text) recoveryDrafts.value.push(text)
-              realtimeConflict.value = true
-              error.value = 'Realtime draft conflict.'
-              emit('draftConflict')
-            },
-            onConflict: (code, draft) => {
-              if (draft) recoveryDrafts.value.push(draft)
-              realtimeConflict.value = true
-              error.value = `Realtime conflict: ${code}`
-            },
+  const task = (async () => {
+    try {
+      const { mountWorkbook } = await import('../editor/mountWorkbook')
+      if (current !== version || !head.value || !element.value) return
+      const rt = realtimeConfig.value
+      renderer.value = markRaw(mountWorkbook(
+        element.value,
+        head.value.workbook,
+        () => !isReadonly.value && (realtimeEnabled.value || !pending.value),
+        commands => { if (!realtimeEnabled.value) void reportSave(submit(commands, true)) },
+        () => { void mount().then(() => { error.value = 'This edit is outside the workbook profile.' }) },
+        {
+          showToolbar: props.showToolbar,
+          showContextMenu: props.showContextMenu,
+          showHeader: props.showHeader,
+          locale: props.locale,
+          allowedCommands: () => realtimeEnabled.value ? [] : (head.value?.commands ?? []),
+          pendingCellKeys: () => pending.value ? pendingCellKeys(pending.value.intent.commands) : new Set<string>(),
+          onEditFeedback: reason => { actionError.value = reason },
+          onSelectionChange: payload => {
+            if (current !== version) return
+            latestSelection.value = payload
+            address.value = payload.range?.a1 ?? ''
+            rememberView(Boolean(element.value?.contains(document.activeElement)))
+            emit('selectionChange', payload)
           },
-        } : {}),
-      },
-    ))
-    if (prior && !renderer.value.navigate?.(prior.sheetId, prior.address, Boolean(focused))) {
-      latestSelection.value = renderer.value.getSelection?.()
-      address.value = latestSelection.value?.range?.a1 ?? ''
+          ...(rt ? {
+            realtime: {
+              session: resolveRealtimeSession,
+              user: rt.user,
+              onState: (wb, meta) => {
+                if (current !== version) return
+                realtimeWorkbook.value = wb
+                if (meta) {
+                  realtimeMarker.value = meta.marker
+                  realtimePendingCount.value = meta.pendingCount
+                }
+                notifyWorkbookChanged()
+              },
+              onProgress: (wb, meta) => {
+                if (current !== version) return
+                realtimeWorkbook.value = wb
+                if (meta) {
+                  realtimeMarker.value = meta.marker
+                  realtimePendingCount.value = meta.pendingCount
+                }
+              },
+              onConnection: st => {
+                if (current !== version) return
+                connectionState.value = st
+                emit('realtimeStateChange', st)
+              },
+              onAwareness: peers => {
+                if (current !== version) return
+                awarenessPeers.value = peers
+                renderer.value?.setPeerSelections?.(peers)
+                emit('awarenessChange', peers)
+              },
+              onDraftConflict: text => {
+                if (current !== version) return
+                if (text) recoveryDrafts.value.push(text)
+                realtimeConflict.value = true
+                error.value = 'Realtime draft conflict.'
+                emit('draftConflict')
+              },
+              onConflict: (code, draft) => {
+                if (current !== version) return
+                if (draft) recoveryDrafts.value.push(draft)
+                realtimeConflict.value = true
+                error.value = `Realtime conflict: ${code}`
+              },
+            },
+          } : {}),
+        },
+      ))
+      if (prior && !renderer.value.navigate?.(prior.sheetId, prior.address, Boolean(focused))) {
+        latestSelection.value = renderer.value.getSelection?.()
+        address.value = latestSelection.value?.range?.a1 ?? ''
+      }
+    } catch {
+      if (current === version) error.value = 'Could not start the spreadsheet editor.'
     }
-  } catch {
-    if (current === version) error.value = 'Could not start the spreadsheet editor.'
+  })()
+  activeMount = task
+  try {
+    await task
+  } finally {
+    if (activeMount === task) activeMount = undefined
   }
 }
 

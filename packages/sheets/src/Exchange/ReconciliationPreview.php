@@ -16,7 +16,11 @@ final class ReconciliationPreview
     public static function basis(DocumentSnapshot $destination, stdClass $source, string $format, stdClass $options): string
     {
         $inputs = clone $options;
-        $inputs->reconcile = clone $options->reconcile;
+        $reconcile = $options->reconcile ?? null;
+        if (!$reconcile instanceof stdClass) {
+            throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_required']);
+        }
+        $inputs->reconcile = clone $reconcile;
         unset($inputs->preview_id, $inputs->reconcile->mode, $inputs->reconcile->missing_row_policy);
 
         return CanonicalJson::sha256((object) [
@@ -32,20 +36,23 @@ final class ReconciliationPreview
 
     public static function confirm(?stdClass $job, string $basis, stdClass $options): string
     {
-        $stored = is_string($job->options ?? null) ? StrictJson::decode($job->options) : null;
-        $report = is_string($job->report ?? null) ? StrictJson::decode($job->report) : null;
-        if (!$stored instanceof stdClass || ($stored->_review_basis ?? null) !== $basis
-            || !$report instanceof stdClass || ($report->source_sha256 ?? null) !== ($stored->_file->sha256 ?? null)
-            || ($report->editable_published ?? null) !== false || ($report->reconciliation->mode ?? null) !== 'preview') {
+        $stored = $job instanceof stdClass && is_string($job->options ?? null) ? StrictJson::decode($job->options) : null;
+        $report = $job instanceof stdClass && is_string($job->report ?? null) ? StrictJson::decode($job->report) : null;
+        $file = $stored instanceof stdClass ? ($stored->_file ?? null) : null;
+        $comparison = $report instanceof stdClass ? ($report->reconciliation ?? null) : null;
+        if (!$stored instanceof stdClass || !$file instanceof stdClass || ($stored->_review_basis ?? null) !== $basis
+            || !$report instanceof stdClass || ($report->source_sha256 ?? null) !== ($file->sha256 ?? null)
+            || ($report->editable_published ?? null) !== false || !$comparison instanceof stdClass
+            || ($comparison->mode ?? null) !== 'preview') {
             throw new WorkbookProblem('version_conflict', 409, ['reason' => 'preview_stale']);
         }
 
-        $comparison = $report->reconciliation;
         if (($comparison->disputed ?? null) !== [] || ($comparison->ambiguous_columns ?? null) !== []) {
             throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'unresolved_rows']);
         }
+        $reconcileOptions = $options->reconcile ?? null;
         if (($comparison->missing ?? []) !== []
-            && !in_array($options->reconcile->missing_row_policy ?? null, ['keep_missing', 'drop_missing'], true)) {
+            && !in_array($reconcileOptions instanceof stdClass ? ($reconcileOptions->missing_row_policy ?? null) : null, ['keep_missing', 'drop_missing'], true)) {
             throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'missing_row_policy_required']);
         }
 

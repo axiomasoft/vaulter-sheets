@@ -239,5 +239,7 @@ it('rebases a journal cell through an ordered row and column history', function 
     $append('point', 1, 'rebase_cells', [$original])->assertOk()->assertJsonPath('receipt_id', $accepted->json('receipt_id'));
     $this->getJson($url.'/commands/point')->assertOk()->assertJsonPath('data.receipt_id', $accepted->json('receipt_id'));
     $this->getJson($url.'/ranges?sheet_id=summary&range=K7')->assertOk()->assertJsonPath('data.0.cells.0.value', null);
-    expect(DB::table('v_sheets_realtime_links')->count())->toBe(3);
+    // seq=1 was deleted from v_collaboration_updates (cascading its realtime link), while point replay keeps 3 committed command receipts.
+    expect(DB::table('v_sheets_realtime_links')->count())->toBe(2)
+        ->and(DB::table('v_sheets_commands')->where('state', 'committed')->count())->toBe(3);
 })->with([false, true]);
