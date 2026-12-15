@@ -2,7 +2,7 @@
 
 Vaulter Sheets — zero-royalty Univer OSS (Apache-2.0) spreadsheet engine for Vaulter: PHP workbook owner, Vue editor, Node headless runtime, Zero-Pro XLSX/CSV, realtime and Tiptap WorkbookReference.
 
-Private / proprietary channel for FlexCrm and Edufy.
+Private / proprietary distribution channel.
 
 ## Layout
 

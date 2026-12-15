@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Packman\Context\Contracts\ContextResolverInterface;
 use Packman\Context\Data\ScopeRef;
+use Vaulter\Configuration\DatabaseOptions;
 use Vaulter\Configuration\IdsOptions;
 use Vaulter\Configuration\TenancyOptions;
 use Vaulter\Contracts\Tenancy\TenantResolver;
@@ -20,6 +21,7 @@ use Vaulter\Drive\Models\Drive;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
+use Vaulter\Schema\IdStrategyResolver;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Schema\ValueObjects\KeyColumnExpectation;
 use Vaulter\Sheets\Content\WorkbookCodec;
@@ -258,6 +260,7 @@ it('refuses incomplete or conflicting recovery keys before invoking the host', f
     $unexpected = static fn (): never => throw new LogicException('Unexpected operation');
     foreach (array_keys($row) as $key) {
         WorkbookRecoveryScope::run((object) ([$key => ''] + $row), 'node', $host, $unexpected);
+        WorkbookRecoveryScope::run((object) ([$key => '   '] + $row), 'node', $host, $unexpected);
     }
     Context::scope(
         fn () => WorkbookRecoveryScope::run((object) $row, 'node', $host, $unexpected),
@@ -324,4 +327,29 @@ it('verifies a live HostTenantResolver inside WorkbookRecoveryScope even for cus
         $runs++;
     });
     expect($runs)->toBe(1);
+});
+
+it('creates UUID host-key columns for each workbook ledger when host_keys is uuid', function (): void {
+    $originalIds = app(IdsOptions::class);
+    app()->instance(IdsOptions::class, new IdsOptions(hostKeys: 'uuid'));
+    $schema = new SchemaHelpers(new DatabaseOptions(tablePrefix: 'uuid_test_'), app(IdStrategyResolver::class));
+    $db = $schema->dbConnection();
+    $expectedType = $db->getDriverName() === 'pgsql' ? 'uuid' : 'varchar';
+    $db->beginTransaction();
+
+    try {
+        foreach (['documents', 'blobs'] as $owner) {
+            $schema->schemaConnection()->create($schema->table($owner), static fn (Blueprint $table) => $table->uuid('id')->primary());
+        }
+        $sheets = new SheetsSchema($schema);
+        foreach (['sheets_commands', 'sheets_exchange_jobs', 'sheets_exchange_admissions'] as $entity) {
+            $sheets->create($entity);
+            $columns = collect($schema->schemaConnection()->getColumns($schema->table($entity)))->keyBy('name');
+            expect($columns['tenant_id']['type_name'])->toBe($expectedType)
+                ->and($columns['subject_id']['type_name'])->toBe($expectedType);
+        }
+    } finally {
+        $db->rollBack();
+        app()->instance(IdsOptions::class, $originalIds);
+    }
 });

@@ -24,7 +24,7 @@ final class WorkbookRecoveryScope
         $project = $row->project_scope ?? null;
         $type = $row->subject_type ?? null;
         $subject = self::key($row->subject_id ?? null);
-        if ($tenant === '' || !is_string($project) || $project === '' || !is_string($type) || $type === '' || $subject === '') {
+        if (trim($tenant) === '' || !is_string($project) || trim($project) === '' || !is_string($type) || trim($type) === '' || trim($subject) === '') {
             return;
         }
 
