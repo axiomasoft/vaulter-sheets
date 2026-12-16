@@ -202,11 +202,9 @@ jobs:
             image: postgres:18.7@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
           - postgres: '19.0'
             image: postgres:19.0@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1
-        # Every PHP line on PG 18.7, PG 19.0 on the 8.4 floor: each PHP and each PG version is still
-        # exercised, without the full 3x2 cross product (6 -> 4 jobs).
+        # Every PHP line on PG 18.7, PG 19.0 on the 8.5 floor: each PHP and each PG version is still
+        # exercised, without the full 2x2 cross product (4 -> 3 jobs).
         exclude:
-          - php: '8.5'
-            postgres: '19.0'
           - php: '8.6'
             postgres: '19.0'
     services:
