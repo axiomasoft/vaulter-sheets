@@ -214,7 +214,7 @@ final readonly class ReadCellProjection
     {
         $column = 0;
         foreach (str_split($letters) as $letter) {
-            $column = $column * 26 + ord($letter) - 64;
+            $column = $column * 26 + ord($letter[0]) - 64;
         }
 
         return $column;
