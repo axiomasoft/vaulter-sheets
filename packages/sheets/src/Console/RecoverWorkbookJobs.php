@@ -7,6 +7,7 @@ namespace Vaulter\Sheets\Console;
 use Illuminate\Console\Command;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use Override;
 use Vaulter\Database\VaulterDatabase;
 use Vaulter\Media\Contracts\Cas\BlobPins;
 use Vaulter\Schema\SchemaHelpers;
@@ -22,8 +23,10 @@ final class RecoverWorkbookJobs extends Command
     /** Owner of a command evidence pin. The reference key is the command row id. */
     public const string EVIDENCE_PIN_OWNER = 'sheets.command_evidence';
 
+    #[Override]
     protected $signature = 'vaulter-sheets:recover';
 
+    #[Override]
     protected $description = 'Reclaim interrupted workbook commands/exchange jobs and expire old outcomes';
 
     public function handle(VaulterDatabase $database, SchemaHelpers $schema, BlobPins $pins): int

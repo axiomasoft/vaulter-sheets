@@ -23,7 +23,7 @@
         "ext-zip": "*",
         "ext-zlib": "*",
         "illuminate/support": "^13.0",
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "symfony/process": "^7.0 || ^8.0"
     },
     "require-dev": {

@@ -65,7 +65,7 @@
         }
     ],
     "require": {
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "axiomasoft/vaulter-sheets": "^1.0"
     },
     "require-dev": {

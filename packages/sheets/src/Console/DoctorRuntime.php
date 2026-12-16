@@ -8,6 +8,7 @@ use Illuminate\Console\Command;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use Override;
 use Packman\Config\Exceptions\InvalidConfiguration;
 use RuntimeException;
 use stdClass;
@@ -31,8 +32,10 @@ final class DoctorRuntime extends Command
 
     private const float PROBE_TIMEOUT_SECONDS = 5.0;
 
+    #[Override]
     protected $signature = 'vaulter-sheets:doctor-runtime';
 
+    #[Override]
     protected $description = 'Verify runtime availability, capabilities, and limit parity with PHP configuration';
 
     public function handle(WorkbookExchangeRuntime $exchangeRuntime): int

@@ -13,7 +13,7 @@ set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
 workspace=$(dirname "$root")
-packman_version=$(jq -er '.repositories[] | select(.url == "../packman/packages/*") | .options.versions["axiomasoft/packman"]' "$root/composer.json")
+packman_ref=909b7472e57af20eb65e85bbc7434a2c912655bb
 
 auth=()
 if [ -n "${VAULTER_READ_TOKEN:-}" ]; then
@@ -49,7 +49,7 @@ for sibling in "${siblings[@]}"; do
             fetch_dependency agentools https://github.com/axiomasoft/agentools.git refs/heads/main
             ;;
         packman)
-            fetch_dependency packman https://github.com/axiomasoft/packman.git "refs/tags/v$packman_version"
+            fetch_dependency packman https://github.com/axiomasoft/packman.git "$packman_ref"
             ;;
         *)
             echo "unknown sibling: $sibling" >&2
