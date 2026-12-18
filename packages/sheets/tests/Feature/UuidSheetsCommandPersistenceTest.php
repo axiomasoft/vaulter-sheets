@@ -36,6 +36,7 @@ use Vaulter\Sheets\Schema\SheetsSchema;
 use Vaulter\Sheets\Support\HostKeyIdentity;
 use Vaulter\Sheets\Support\WorkbookClock;
 use Vaulter\Sheets\Tests\TestCase;
+use Vaulter\Support\Identity;
 use Vaulter\Tenancy\PackmanTenantResolver;
 use Vaulter\Tenancy\RestoreTenantContext;
 use Vaulter\Tenancy\Tenancy;
@@ -250,6 +251,8 @@ it('persists UUID tenant_id and subject_id across commands, exchange jobs, and e
         'sheets_exchange_jobs.subject_id:HK',
         'sheets_exchange_admissions.tenant_id:HK',
         'sheets_exchange_admissions.subject_id:HK',
+        'sheets_workbook_provisions.tenant_id:HK',
+        'sheets_workbook_provisions.subject_id:HK',
     );
 });
 
@@ -329,12 +332,13 @@ it('verifies a live HostTenantResolver inside WorkbookRecoveryScope even for cus
     expect($runs)->toBe(1);
 });
 
-it('creates UUID host-key columns for each workbook ledger when host_keys is uuid', function (): void {
+it('creates configured host-key columns for each workbook ledger', function (string $mode, string $postgresType): void {
     $originalIds = app(IdsOptions::class);
-    app()->instance(IdsOptions::class, new IdsOptions(hostKeys: 'uuid'));
+    /** @var 'uuid'|'bigint'|'string'|'ulid' $mode */
+    app()->instance(IdsOptions::class, new IdsOptions(hostKeys: $mode));
     $schema = new SchemaHelpers(new DatabaseOptions(tablePrefix: 'uuid_test_'), app(IdStrategyResolver::class));
     $db = $schema->dbConnection();
-    $expectedType = $db->getDriverName() === 'pgsql' ? 'uuid' : 'varchar';
+    $expectedType = $db->getDriverName() === 'pgsql' ? $postgresType : 'varchar';
     $db->beginTransaction();
 
     try {
@@ -342,14 +346,36 @@ it('creates UUID host-key columns for each workbook ledger when host_keys is uui
             $schema->schemaConnection()->create($schema->table($owner), static fn (Blueprint $table) => $table->uuid('id')->primary());
         }
         $sheets = new SheetsSchema($schema);
-        foreach (['sheets_commands', 'sheets_exchange_jobs', 'sheets_exchange_admissions'] as $entity) {
+        foreach (['sheets_commands', 'sheets_exchange_jobs', 'sheets_exchange_admissions', 'sheets_workbook_provisions'] as $entity) {
             $sheets->create($entity);
             $columns = collect($schema->schemaConnection()->getColumns($schema->table($entity)))->keyBy('name');
-            expect($columns['tenant_id']['type_name'])->toBe($expectedType)
-                ->and($columns['subject_id']['type_name'])->toBe($expectedType);
+            expect($columns['tenant_id']['type_name'] ?? null)->toBe($expectedType)
+                ->and($columns['subject_id']['type_name'] ?? null)->toBe($expectedType);
         }
+
+        [$tenant, $subject] = match ($mode) {
+            'uuid' => [(string) Str::uuid7(), (string) Str::uuid7()],
+            'ulid' => [(string) Str::ulid(), (string) Str::ulid()],
+            'bigint' => ['9007199254740993', '9007199254740995'],
+            'string' => ['tenant-a', 'actor-b'],
+        };
+        $ledger = $db->table($schema->table('sheets_workbook_provisions'));
+        $ledger->insert([
+            'id' => (string) Str::uuid7(), 'tenant_id' => $tenant, 'subject_id' => $subject,
+            'project_scope' => 'drive:1', 'subject_type' => 'user', 'request_key' => 'create',
+            'fingerprint' => str_repeat('a', 64), 'kind' => 'template', 'target_drive_id' => '1',
+            'name' => 'Plan', 'source_node_id' => '2', 'state' => 'processing', 'keep_until' => now()->addDay(),
+        ]);
+        $record = $ledger->sole();
+        expect(Identity::stringify($record->tenant_id))->toBe($tenant)
+            ->and(Identity::stringify($record->subject_id))->toBe($subject);
     } finally {
         $db->rollBack();
         app()->instance(IdsOptions::class, $originalIds);
     }
-});
+})->with([
+    ['uuid', 'uuid'],
+    ['bigint', 'int8'],
+    ['string', 'varchar'],
+    ['ulid', 'bpchar'],
+]);
