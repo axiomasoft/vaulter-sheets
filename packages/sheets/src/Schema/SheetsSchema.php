@@ -40,6 +40,8 @@ final readonly class SheetsSchema implements ModuleSchema
             new KeyColumnExpectation('sheets_exchange_jobs', 'document_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'source_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_jobs', 'output_blob_id', 'REF'),
+            new KeyColumnExpectation('sheets_workbook_provisions', 'tenant_id', 'HK'),
+            new KeyColumnExpectation('sheets_workbook_provisions', 'subject_id', 'HK'),
             new KeyColumnExpectation('sheets_workbook_provisions', 'source_blob_id', 'REF'),
             new KeyColumnExpectation('sheets_workbook_provisions', 'created_document_id', 'REF'),
             new KeyColumnExpectation('sheets_exchange_admissions', 'tenant_id', 'HK'),

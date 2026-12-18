@@ -10,6 +10,7 @@ packages adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). R
 
 ### Fixed
 
+- New workbook provisioning ledgers use the configured PostgreSQL host key type for both tenant and actor IDs. Schema checks now cover both columns. Existing bigint ledgers are unchanged.
 - `@vaulter/sheets-runtime` and `axiomasoft/vaulter-sheets` accept the optional IronCalc diagnostic on the calculation wire. PHP responses can include `checks.ironcalc_verification` on apply and recalculate.
 - `@vaulter/sheets-runtime` filters dynamic data exchange links and program calls on XLSX import and export.
 - `axiomasoft/vaulter-sheets` returns HTTP 422 `invalid_command` for an empty or oversized range sheet ID.
