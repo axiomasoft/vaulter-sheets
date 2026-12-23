@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Merge;
 
+use InvalidArgumentException;
+
 /**
  * Immutable value object representing the outcome of an MG04 workbook merge plan.
  * Matches the wire/portable planner schema (`decision`, `reason`, `candidate`, `conflicts`, `losses`, `review`).
@@ -11,12 +13,12 @@ namespace Vaulter\Sheets\Merge;
 final readonly class WorkbookMergePlan
 {
     /**
-     * @param 'merge'|'noop'|'conflict'|'copy'|'blocked'           $decision
-     * @param list<array{code: string, location: string}>          $conflicts
-     * @param list<string>                                         $losses
-     * @param list<string>                                         $review
-     * @param list<string>                                         $dependencies
-     * @param array<string, mixed>|null                            $candidate
+     * @param 'merge'|'noop'|'conflict'|'copy'|'blocked'  $decision
+     * @param list<array{code: string, location: string}> $conflicts
+     * @param list<string>                                $losses
+     * @param list<string>                                $review
+     * @param list<string>                                $dependencies
+     * @param array<string, mixed>|null                   $candidate
      */
     public function __construct(
         public string $decision,
@@ -53,7 +55,6 @@ final readonly class WorkbookMergePlan
                 'owner_mode_changed', 'idempotency_conflict' => 409,
                 default => 422,
             },
-            default => 422,
         };
     }
 
@@ -62,26 +63,50 @@ final readonly class WorkbookMergePlan
      */
     public static function fromArray(array $payload): self
     {
-        $conflicts = [];
-        foreach ((array) ($payload['conflicts'] ?? []) as $conflict) {
-            if (is_array($conflict) && isset($conflict['code'], $conflict['location'])) {
-                $conflicts[] = [
-                    'code' => (string) $conflict['code'],
-                    'location' => (string) $conflict['location'],
-                ];
-            }
+        $decision = $payload['decision'] ?? 'blocked';
+        $candidate = $payload['candidate'] ?? null;
+        $conflicts = $payload['conflicts'] ?? [];
+        if (!in_array($decision, ['merge', 'noop', 'conflict', 'copy', 'blocked'], true)
+            || ($candidate !== null && (!is_array($candidate) || array_filter(array_keys($candidate), is_int(...)) !== []))
+            || !is_array($conflicts) || !array_is_list($conflicts)) {
+            throw new InvalidArgumentException('Invalid workbook merge plan');
         }
 
+        $reason = $payload['reason'] ?? null;
+        $revision = $payload['receiptRevision'] ?? null;
+        if (($reason !== null && !is_string($reason)) || ($revision !== null && !is_string($revision))) {
+            throw new InvalidArgumentException('Invalid workbook merge metadata');
+        }
+
+        $entries = [];
+        foreach ($conflicts as $conflict) {
+            if (!is_array($conflict) || !is_string($conflict['code'] ?? null) || !is_string($conflict['location'] ?? null)) {
+                throw new InvalidArgumentException('Invalid workbook conflict');
+            }
+            $entries[] = ['code' => $conflict['code'], 'location' => $conflict['location']];
+        }
+
+        /** @var array<string, mixed>|null $candidate */
         return new self(
-            decision: (string) ($payload['decision'] ?? 'blocked'),
-            reason: isset($payload['reason']) ? (string) $payload['reason'] : null,
-            candidate: isset($payload['candidate']) && is_array($payload['candidate']) ? $payload['candidate'] : null,
-            conflicts: $conflicts,
-            losses: array_values(array_map('strval', (array) ($payload['losses'] ?? []))),
-            review: array_values(array_map('strval', (array) ($payload['review'] ?? []))),
-            dependencies: array_values(array_map('strval', (array) ($payload['dependencies'] ?? []))),
-            receiptRevision: isset($payload['receiptRevision']) ? (string) $payload['receiptRevision'] : null,
+            decision: $decision,
+            reason: $reason,
+            candidate: $candidate,
+            conflicts: $entries,
+            losses: self::strings($payload['losses'] ?? []),
+            review: self::strings($payload['review'] ?? []),
+            dependencies: self::strings($payload['dependencies'] ?? []),
+            receiptRevision: $revision,
         );
+    }
+
+    /** @return list<string> */
+    private static function strings(mixed $values): array
+    {
+        if (!is_array($values) || !array_is_list($values) || array_filter($values, is_string(...)) !== $values) {
+            throw new InvalidArgumentException('Invalid workbook merge metadata');
+        }
+
+        return $values;
     }
 
     /** @return array<string, mixed> */
