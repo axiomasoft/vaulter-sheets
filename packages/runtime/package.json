@@ -10,7 +10,8 @@
   },
   "exports": {
     ".": "./dist/profile.js",
-    "./browser": "./dist/browser.js"
+    "./browser": "./dist/browser.js",
+    "./portable": "./dist/portable.js"
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",

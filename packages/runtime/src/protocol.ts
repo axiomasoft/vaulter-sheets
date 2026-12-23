@@ -266,21 +266,8 @@ export function parseStrict(text: string): Json {
     return result;
 }
 
-/** RFC 8785 (JCS): ES number/string serialization, keys ordered by UTF-16 code units. */
-export function canonicalize(value: unknown): string {
-    if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
-    if (typeof value === 'number') {
-        if (!Number.isFinite(value)) throw new WireError('invalid_message', 'non-finite number cannot be canonicalized');
-        return JSON.stringify(value);
-    }
-    if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
-    if (typeof value === 'object') {
-        const object = value as {[key: string]: unknown};
-        const keys = Object.keys(object).filter(key => object[key] !== undefined).sort();
-        return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalize(object[key])}`).join(',')}}`;
-    }
-    throw new WireError('invalid_message', `unsupported JSON value of type ${typeof value}`);
-}
+import {canonicalize} from './portable/canonical.ts';
+export {canonicalize};
 
 export function sha256Canonical(value: unknown): string {
     return createHash('sha256').update(canonicalize(value), 'utf8').digest('hex');
