@@ -5,6 +5,25 @@ export type { WorkbookSaveStatus } from './composables/useWorkbook'
 export const SPREADSHEET_VIEWER_KEY = 'vaulter/univer' as const
 
 export { createWorkbooksClient, WorkbookApiError } from './api/workbooks'
+export {
+  DEFAULT_REPLAY_SECONDS,
+  WORKBOOK_COMMAND_RECORD_KIND,
+  acknowledgeDraft,
+  createDraftRecord,
+  createMemoryDraftStore,
+  draftBranchKey,
+  draftNodePrefix,
+  preserveBranchOnGenerationChange,
+  resolveUnknownDraftStatus,
+} from './api/workbookDrafts'
+export type {
+  ResolveStatusOptions,
+  ResolveStatusResult,
+  WorkbookDraftRecord,
+  WorkbookDraftRecordState,
+  WorkbookDraftScope,
+  WorkbookDraftStore,
+} from './api/workbookDrafts'
 export { createHostWorkbooksClient } from './api/hostWorkbooks'
 export type {
   HostWorkbookCapabilities,

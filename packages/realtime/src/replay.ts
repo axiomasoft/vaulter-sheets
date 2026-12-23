@@ -29,6 +29,8 @@ export function replay(log: unknown, baseState?: WorkbookRoomState): WorkbookRoo
     let current: WorkbookV2;
     if (typeof log.checkpoint === 'string') {
         current = workbook(decode(log.checkpoint).value);
+    } else if (log.checkpoint === null && baseState && baseState.generation !== log.generation) {
+        throw new Error('Generation changed during replay');
     } else if (log.checkpoint === null && baseState && baseState.generation === log.generation && baseState.seq === log.checkpoint_seq) {
         current = baseState.workbook;
     } else {
