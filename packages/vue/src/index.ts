@@ -1,4 +1,5 @@
 export { default as VaulterSpreadsheet } from './components/VaulterSpreadsheet.vue'
+export { default as WorkbookAnalysis } from './components/WorkbookAnalysis.vue'
 export type { VaulterRealtimeOptions, WorkbookSemanticReferenceSelection } from './components/VaulterSpreadsheet.vue'
 export type { WorkbookSaveStatus } from './composables/useWorkbook'
 
