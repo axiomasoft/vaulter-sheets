@@ -3,6 +3,7 @@ import {BorderStyleTypes} from '@univerjs/core';
 import {zipSync} from 'fflate';
 import {SaxesParser, type SaxesTagNS} from 'saxes';
 import {columnLetters} from '../coordinates.ts';
+import {SharedFormulaRegistry, shiftFormulaCopy} from '../formulas/references.ts';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type TableBinding, type WorkbookV2} from '../protocol.ts';
@@ -468,15 +469,7 @@ function hasExternalWorkbookRef(expr: string): boolean {
 }
 
 function shiftSharedFormula(formula: string, rowDelta: number, colDelta: number): string {
-    if (rowDelta === 0 && colDelta === 0) return formula;
-    // Match strings and sheet qualifiers first so that A1-like names stay intact.
-    const token = /"[^"]*(?:""[^"]*)*"|'[^']*(?:''[^']*)*'|(?<![\w.])[\w.]+(?::[\w.]+)?(?=!)|(?<![\w.])(\$?)([A-Z]{1,3})(\$?)([1-9]\d{0,6})(?![\w.(!])/gi;
-    return formula.replace(token, (match, absoluteCol, colLetters, absoluteRow, rowNumber) => {
-        if (colLetters === undefined) return match;
-        const col = Math.max(1, parseColLetters(colLetters) + (absoluteCol ? 0 : colDelta));
-        const row = Math.max(1, Number(rowNumber) + (absoluteRow ? 0 : rowDelta));
-        return `${absoluteCol}${columnLetters(col)}${absoluteRow}${row}`;
-    });
+    return shiftFormulaCopy(formula, rowDelta, colDelta);
 }
 
 function buildUniverRichTextDoc(text: string, runs: RichTextRun[], hyperlink?: {url: string; tooltip?: string}): JsonObject {
@@ -1006,7 +999,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         const mergeData: JsonObject[] = [];
         const validations: JsonObject[] = [];
         const cfRules: JsonObject[] = [];
-        const sharedFormulas = new Map<string, {baseRow: number; baseCol: number; formula: string}>();
+        const sharedFormulaRegistry = new SharedFormulaRegistry();
         let showGridlines = 1;
         const freeze: {startColumn: number; startRow: number; xSplit: number; ySplit: number} = {
             startColumn: -1,
@@ -1554,12 +1547,19 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
                             if (stripped) {
                                 diagnostics.push({code: 'xlfn_stripped', message: 'Stripped _xlfn. prefix from formula', target: `${meta.name}!${currentCellRef}`});
                             }
-                            sharedFormulas.set(fAttrs.si, {baseRow: coord.row, baseCol: coord.col, formula});
+                            const registered = sharedFormulaRegistry.registerMaster(sheetId, fAttrs.si, coord.row, coord.col, formula, fAttrs.ref);
+                            if (!registered.ok) {
+                                throw new ExchangeError('unsupported_content', `Invalid shared formula ${fAttrs.si} on ${meta.name}!${currentCellRef}: ${registered.code}`, {reason: registered.code});
+                            }
                             resolvedFormula = formula;
                         } else {
-                            const base = sharedFormulas.get(fAttrs.si);
-                            if (base) {
-                                resolvedFormula = shiftSharedFormula(base.formula, coord.row - base.baseRow, coord.col - base.baseCol);
+                            const resolved = sharedFormulaRegistry.resolveDependent(sheetId, fAttrs.si, coord.row, coord.col);
+                            if (resolved.status === 'resolved') {
+                                resolvedFormula = resolved.formula;
+                            } else if (resolved.status === 'error') {
+                                throw new ExchangeError('unsupported_content', `Invalid shared formula dependent ${fAttrs.si} on ${meta.name}!${currentCellRef}: ${resolved.code}`, {reason: resolved.code});
+                            } else {
+                                diagnostics.push({code: 'unresolved_shared_formula', message: `Shared formula master ${fAttrs.si} not seen before dependent`, target: `${meta.name}!${currentCellRef}`});
                             }
                         }
                     } else if (fText !== '') {
