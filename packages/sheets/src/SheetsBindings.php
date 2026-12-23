@@ -19,6 +19,7 @@ use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Exchange\HttpWorkbookExchangeRuntime;
 use Vaulter\Sheets\Exchange\LaravelWorkbookProvisioner;
 use Vaulter\Sheets\Exchange\NodeWorkbookExchangeRuntime;
+use Vaulter\Sheets\Merge\WorkbookMergeOwner;
 use Vaulter\Sheets\Operations\LaravelWorkbookOperations;
 use Vaulter\Sheets\Operations\LaravelWorkbookRecoveryContext;
 use Vaulter\Sheets\Runtime\HttpWorkbookRuntime;
@@ -41,6 +42,7 @@ final class SheetsBindings implements ModuleBindings
         self::bindScopedDefault($app, WorkbookSemanticReferenceReader::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookProvisioner::class, LaravelWorkbookProvisioner::class);
         self::bindScopedDefault($app, WorkbookRecoveryContext::class, LaravelWorkbookRecoveryContext::class);
+        self::bindScopedDefault($app, WorkbookMergeOwner::class, WorkbookMergeOwner::class);
         self::bindScopedDefault(
             $app,
             WorkbookRuntime::class,

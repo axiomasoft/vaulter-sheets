@@ -52,3 +52,48 @@ export {
 } from './portable/run.ts';
 export {engineIndex, toA1} from './coordinates.ts';
 export {WireError} from './wire-error.ts';
+export {
+    planWorkbookMerge,
+    type MergeBaseInput,
+    type MergeBranchInput,
+    type MergeCandidate,
+    type MergeConflict,
+    type MergePlanInput,
+    type MergePlanResult,
+    type MergeReceipt,
+    type StyleTree,
+    type ValidationRule,
+} from './merge/plan.ts';
+export {
+    planXlsxMerge,
+    type XlsxMergeConflict,
+    type XlsxMergeInput,
+    type XlsxMergeResult,
+} from './merge/xlsx.ts';
+export {
+    buildMergeCommands,
+    type MergeCommand,
+} from './merge/commands.ts';
+export {
+    buildDependencyGraph,
+    detectCycles,
+    evaluateCells,
+    extractReferences,
+    findReadPath,
+    hasOpaqueOrVolatileFunction,
+} from './merge/dependencies.ts';
+export {
+    addressInRange,
+    colIndexToLetters,
+    colLettersToIndex,
+    computeSortedRowOrder,
+    formatCellAddress,
+    mapRowThroughOps,
+    parseCellAddress,
+    parseRangeAddress,
+    type CellValue,
+    type ParsedAddress,
+    type StructuralOp,
+    type TableDef,
+    type TableEdit,
+} from './merge/axes.ts';
