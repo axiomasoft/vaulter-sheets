@@ -1,4 +1,10 @@
-import type { ExchangeLossEntry } from './workbooks'
+export interface ExchangeLossEntry {
+  scope: 'workbook' | 'sheet' | 'cell' | 'object'
+  target: string
+  property: string
+  status: 'lost' | 'transformed' | 'preserved'
+  reason: string
+}
 
 export type NormalizedLossSeverity = 'blocking' | 'warning' | 'info'
 export type NormalizedLossAction = 'keep_original' | 'review' | 'none'

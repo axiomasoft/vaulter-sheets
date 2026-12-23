@@ -515,7 +515,7 @@ function readWithPadding(padding: string, range: string, id = 'p'): JsonObject {
     native.sheets = {grid};
     grid.cellData = {0: {1: {v: padding, t: 1}}};
     source.tables = [];
-    source.profile = WIRE_PROFILE;
+    source.profile = {...WIRE_PROFILE};
     return {
         version: 1,
         request_id: id,

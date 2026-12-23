@@ -1,3 +1,6 @@
+import type { ExchangeLossEntry } from './exchangeLosses'
+export type { ExchangeLossEntry } from './exchangeLosses'
+
 export type CellContent = {number: number} | {text: string} | {boolean: boolean} | {formula: string} | null
 export type Literal = {number: number} | {text: string} | {boolean: boolean} | null
 
@@ -101,14 +104,6 @@ export interface ExchangeCapabilities {
   formats: ('csv' | 'xlsx')[]
   import: ('csv' | 'xlsx')[]
   export: ('csv' | 'xlsx')[]
-}
-
-export interface ExchangeLossEntry {
-  scope: 'workbook' | 'sheet' | 'cell' | 'object'
-  target: string
-  property: string
-  status: 'lost' | 'transformed' | 'preserved'
-  reason: string
 }
 
 export interface ExchangeDiagnostic {
