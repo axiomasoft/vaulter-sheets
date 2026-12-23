@@ -46,7 +46,7 @@ export type WorkbookRangeRequest = WorkbookReferenceTarget & {
 export type WorkbookStaleReason = 'sheet_changed' | 'table_deleted' | 'row_deleted' | 'column_deleted'
 
 export type WorkbookRangeResult =
-  | {status: 'ready'; cells: WorkbookCell[]; calculatedPosition?: number; calculationState?: 'calculated' | 'error'; title?: string; pinned?: boolean; revisionId?: string}
+  | {status: 'ready'; cells: WorkbookCell[]; calculatedPosition?: number; calculationState?: 'calculated' | 'pending' | 'error'; title?: string; pinned?: boolean; revisionId?: string; revisionDate?: string}
   | {status: 'stale'; staleReason?: WorkbookStaleReason; missingRowIds?: string[]; missingColumnIds?: string[]; pinned?: boolean; revisionId?: string}
   | {status: 'unavailable'}
 
@@ -223,6 +223,7 @@ export function settleRange(result: WorkbookRangeResult): WorkbookRangeResult {
     ...(result.calculationState !== undefined ? {calculationState: result.calculationState} : {}),
     ...(result.pinned !== undefined ? {pinned: result.pinned} : {}),
     ...(result.revisionId !== undefined ? {revisionId: result.revisionId} : {}),
+    ...(result.revisionDate !== undefined ? {revisionDate: result.revisionDate} : {}),
     cells: result.cells.map(cell => ({
       a1: cell.a1,
       value: cell.value ?? null,
@@ -285,7 +286,7 @@ export async function exportWorkbookReferences(doc: JsonContent, location: Workb
       })
       continue
     }
-    if (settled.status !== 'ready' || (isSemanticTarget(parsed.target) && parsed.target.sheetId && parsed.target.revisionId
+    if (settled.status !== 'ready' || settled.calculationState === 'pending' || (isSemanticTarget(parsed.target) && parsed.target.sheetId && parsed.target.revisionId
       && (settled.pinned !== true || settled.revisionId !== parsed.target.revisionId))) {
       exported.push({href: item.href, text: item.text, status: 'unavailable', ...baseMeta})
       continue
@@ -422,11 +423,12 @@ export function createWorkbookRangeReader(options: WorkbookRangeClientOptions = 
       return {
         status: 'ready',
         ...(typeof d.calculated_position === 'number' ? {calculatedPosition: d.calculated_position} : {}),
-        ...(d.calculation_state === 'calculated' || d.calculation_state === 'error' ? {calculationState: d.calculation_state} : {}),
+        ...(d.calculation_state === 'calculated' || d.calculation_state === 'pending' || d.calculation_state === 'error' ? {calculationState: d.calculation_state} : {}),
         cells,
         ...(title !== undefined ? {title} : {}),
         ...(pinned ? {pinned: true} : {}),
         ...(revisionId !== undefined ? {revisionId} : {}),
+        ...(typeof d.revision_date === 'string' && d.revision_date !== '' ? {revisionDate: d.revision_date} : {}),
       }
     }
 

@@ -586,3 +586,39 @@ it('cancels a pending source opening when the access revision changes', async ()
   expect(preview.attributes('data-state')).toBe('unavailable')
   preview.unmount()
 })
+
+it('shows pending recalculation notice, displays revision date, and defers export when calculationState is pending', async () => {
+  const semanticTarget: WorkbookSemanticTarget = {
+    kind: 'semantic',
+    nodeId: 'estimate',
+    tableId: 'items',
+    rowIds: ['pears'],
+    columnIds: ['total'],
+    revisionId: 'rev7',
+  }
+  const pendingRead = reader(async () => ({
+    status: 'ready',
+    pinned: true,
+    revisionId: 'rev7',
+    revisionDate: '2026-12-23',
+    calculationState: 'pending' as const,
+    cells: [{a1: 'C2', value: 240, rowId: 'pears', columnId: 'total'}],
+  }))
+  const wrapper = mountVue(WorkbookPreview, {props: {target: semanticTarget, readRange: pendingRead}})
+  try {
+    await flushPromises()
+    expect(wrapper.get('[data-workbook-calculation-pending]').text()).toBe('Пересчёт не завершён')
+    expect(wrapper.get('[data-workbook-revision-date]').text()).toBe('2026-12-23')
+  } finally {
+    wrapper.unmount()
+  }
+
+  const href = buildWorkbookReferenceUrl(location, semanticTarget)!
+  const exported = await exportWorkbookReferences(
+    {type: 'doc', content: [{type: 'paragraph', content: [{type: 'text', text: 'items', marks: [{type: 'link', attrs: {href}}]}]}]},
+    location,
+    pendingRead,
+  )
+  expect(exported[0]).toMatchObject({status: 'unavailable', nodeId: 'estimate', tableId: 'items', revisionId: 'rev7'})
+  expect(exported[0]).not.toHaveProperty('cells')
+})

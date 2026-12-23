@@ -7,6 +7,7 @@ namespace Vaulter\Sheets\Queries;
 use stdClass;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
+use Vaulter\Sheets\Data\WorkbookMarker;
 
 final readonly class ReadWorkbookRange
 {
@@ -19,6 +20,17 @@ final readonly class ReadWorkbookRange
     public function execute(DriveContext $context, string $node, string $sheet, string $range, int $limit, array $fields): array
     {
         return $this->workbooks->readMarkedRange($context, $node, $sheet, $range, $limit, $fields)['ranges'];
+    }
+
+    /**
+     * Return both the confirmed workbook marker and the projected range cells.
+     *
+     * @param  list<string>                                          $fields
+     * @return array{marker: WorkbookMarker, ranges: list<stdClass>}
+     */
+    public function executeMarked(DriveContext $context, string $node, string $sheet, string $range, int $limit, array $fields): array
+    {
+        return $this->workbooks->readMarkedRange($context, $node, $sheet, $range, $limit, $fields);
     }
 
     /**

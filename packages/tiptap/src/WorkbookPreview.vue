@@ -23,7 +23,9 @@ const staleReason = ref<WorkbookStaleReason>()
 const resultPinned = ref(false)
 const calculatedPosition = ref<number>()
 const calculationError = ref(false)
+const calculationPending = ref(false)
 const resultRevisionId = ref<string>()
+const resultRevisionDate = ref<string>()
 let requestVersion = 0
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
@@ -77,9 +79,11 @@ function clearPreview(nextState: 'loading' | 'stale' | 'unavailable') {
   cells.value = []
   calculatedPosition.value = undefined
   calculationError.value = false
+  calculationPending.value = false
   if (nextState !== 'stale') staleReason.value = undefined
   resultPinned.value = false
   resultRevisionId.value = undefined
+  resultRevisionDate.value = undefined
   state.value = nextState
 }
 
@@ -115,11 +119,13 @@ async function refresh(trigger: 'mount' | 'props' | 'manual' | 'auto' = 'manual'
     }
     calculatedPosition.value = result.calculatedPosition
     calculationError.value = result.calculationState === 'error'
+    calculationPending.value = result.calculationState === 'pending'
     staleReason.value = undefined
     title.value = result.title ?? ''
     cells.value = result.cells
     resultPinned.value = result.pinned ?? Boolean(target.revisionId)
     resultRevisionId.value = result.revisionId ?? target.revisionId
+    resultRevisionDate.value = result.revisionDate
     state.value = 'ready'
     emit('refresh', {target, result, trigger})
   } catch {
@@ -216,6 +222,8 @@ defineExpose({refresh, state})
         <span v-if="target?.kind === 'semantic'" data-workbook-mode :data-calculated-position="calculatedPosition">
           {{ isPinned ? 'Pinned revision' : 'Current workbook' }}
           <span v-if="isPinned">{{ revisionId }}</span>
+          <span v-if="resultRevisionDate" data-workbook-revision-date>{{ resultRevisionDate }}</span>
+          <span v-if="calculationPending" data-workbook-calculation-pending role="status">Пересчёт не завершён</span>
           <span v-if="calculationError" role="alert">Calculation error</span>
         </span>
         <span v-if="title" class="workbook-reference-preview__title" data-workbook-title>{{ title }}</span>
