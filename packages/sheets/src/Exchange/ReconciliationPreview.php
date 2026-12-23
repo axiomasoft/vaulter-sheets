@@ -13,15 +13,25 @@ use Vaulter\Sheets\Runtime\StrictJson;
 /** The owner binds a comparison to its inputs. An apply may change only the missing-row decision. */
 final class ReconciliationPreview
 {
-    public static function basis(DocumentSnapshot $destination, stdClass $source, string $format, stdClass $options): string
+    public static function parametersFingerprint(stdClass $options): string
     {
         $inputs = clone $options;
+        $reconcile = $options->reconcile ?? null;
+        if ($reconcile instanceof stdClass) {
+            $inputs->reconcile = clone $reconcile;
+            unset($inputs->reconcile->mode, $inputs->reconcile->missing_row_policy);
+        }
+        unset($inputs->preview_id);
+
+        return CanonicalJson::sha256($inputs);
+    }
+
+    public static function basis(DocumentSnapshot $destination, stdClass $source, string $format, stdClass $options): string
+    {
         $reconcile = $options->reconcile ?? null;
         if (!$reconcile instanceof stdClass) {
             throw new WorkbookProblem('reconciliation_blocked', 422, ['reason' => 'preview_required']);
         }
-        $inputs->reconcile = clone $reconcile;
-        unset($inputs->preview_id, $inputs->reconcile->mode, $inputs->reconcile->missing_row_policy);
 
         return CanonicalJson::sha256((object) [
             'document' => $destination->documentId,
@@ -30,7 +40,7 @@ final class ReconciliationPreview
             'sha256' => $destination->content->contentHash(),
             'file' => $source,
             'format' => $format,
-            'options' => $inputs,
+            'options_fingerprint' => self::parametersFingerprint($options),
         ]);
     }
 

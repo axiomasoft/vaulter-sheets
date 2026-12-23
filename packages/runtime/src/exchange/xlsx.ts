@@ -9,6 +9,16 @@ import {sha256Canonical, type JsonObject, type TableBinding, type WorkbookV2} fr
 import {MAX_CELLS as MAX_XLSX_CELLS, MAX_SHEETS as MAX_XLSX_SHEETS} from './shape.ts';
 import {reconcileImportedWorkbook} from './reconcile.ts';
 import {
+    SHEET_VISIBILITY_RESOURCE,
+    buildVisibilityResource,
+    extractVisibilityResource,
+    hiddenFlagForVisibility,
+    parseSheetVisibilityState,
+    selectFirstVisibleTabIndex,
+    validateVisibilityStateMap,
+    type SheetVisibilityState,
+} from './sheet-visibility.ts';
+import {
     ExchangeError,
     type ExchangeDiagnostic,
     type ExchangeLossEntry,
@@ -782,13 +792,15 @@ function parseStylesXml(xmlText: string | undefined, losses: ExchangeLossEntry[]
 
 interface ParsedWorkbookXml {
     date1904: boolean;
-    sheets: {name: string; sheetId: string; rId: string}[];
+    activeTab?: number;
+    sheets: {name: string; sheetId: string; rId: string; state: SheetVisibilityState}[];
     definedNames: {name: string; localSheetId?: number; formula: string}[];
 }
 
 function parseWorkbookXml(xmlText: string): ParsedWorkbookXml {
     let date1904 = false;
-    const sheets: {name: string; sheetId: string; rId: string}[] = [];
+    let activeTab: number | undefined;
+    const sheets: {name: string; sheetId: string; rId: string; state: SheetVisibilityState}[] = [];
     const definedNames: {name: string; localSheetId?: number; formula: string}[] = [];
     let currentDef: {name: string; localSheetId?: number; formula: string} | null = null;
 
@@ -796,11 +808,17 @@ function parseWorkbookXml(xmlText: string): ParsedWorkbookXml {
     parser.on('opentag', tag => {
         if (tag.local === 'workbookPr') {
             date1904 = flag(tag, 'date1904');
+        } else if (tag.local === 'workbookView') {
+            const activeRaw = attrVal(tag, 'activeTab');
+            if (activeRaw !== undefined && /^\d+$/.test(activeRaw)) {
+                activeTab = Number(activeRaw);
+            }
         } else if (tag.local === 'sheet') {
             const name = attrVal(tag, 'name') ?? 'Sheet';
             const sheetId = attrVal(tag, 'sheetId') ?? String(sheets.length + 1);
             const rId = attrVal(tag, 'id') ?? '';
-            sheets.push({name, sheetId, rId});
+            const state = parseSheetVisibilityState(attrVal(tag, 'state'));
+            sheets.push({name, sheetId, rId, state});
         } else if (tag.local === 'definedName') {
             const name = attrVal(tag, 'name') ?? '';
             const localRaw = attrVal(tag, 'localSheetId');
@@ -818,7 +836,7 @@ function parseWorkbookXml(xmlText: string): ParsedWorkbookXml {
         }
     });
     parser.write(xmlText).close();
-    return {date1904, sheets, definedNames};
+    return {date1904, ...(activeTab !== undefined ? {activeTab} : {}), sheets, definedNames};
 }
 
 function mapValidationOperator(op: string | undefined): string {
@@ -932,6 +950,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
     const unitId = `wb_${randomUUID()}`;
     const sheetOrder: string[] = [];
     const sheets: Record<string, JsonObject> = {};
+    const visibilityBySheetId: Record<string, SheetVisibilityState> = {};
     const univerStyles: Record<string, JsonObject> = {};
     const styleIdByXf = new Map<number, string>();
     const diagnostics: ExchangeDiagnostic[] = [];
@@ -964,7 +983,9 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
         targetSheetIds.push(id);
         sheetIdByIndex.push(id);
         sheetNameById.set(id, wbMeta.sheets[i].name);
+        visibilityBySheetId[id] = wbMeta.sheets[i].state;
     }
+    selectFirstVisibleTabIndex(targetSheetIds, visibilityBySheetId, wbMeta.activeTab);
 
     let totalCells = 0;
 
@@ -1709,7 +1730,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             mergeData,
             showGridlines,
             freeze,
-            hidden: 0,
+            hidden: hiddenFlagForVisibility(meta.state),
             rightToLeft: 0,
             defaultColumnWidth: 88,
             defaultRowHeight: 24,
@@ -1810,12 +1831,28 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
     if (protectionRules.length > 0) {
         resources.push({name: 'SHEET_WORKSHEET_PROTECTION_PLUGIN', data: JSON.stringify({[unitId]: protectionRules})});
     }
+    const hasNonVisibleSheets = Object.values(visibilityBySheetId).some(state => state !== 'visible');
+    if (hasNonVisibleSheets) {
+        resources.push(buildVisibilityResource(visibilityBySheetId));
+    }
+    validateVisibilityStateMap(visibilityBySheetId, sheetOrder, sheets as Record<string, {hidden?: unknown}>);
 
-    const unknownParts: string[] = [];
+    const unknownPartsSet = new Set<string>();
     for (const entryName of archive.files.keys()) {
+        if (entryName.startsWith('xl/externalLinks/')) {
+            unknownPartsSet.add(entryName);
+            losses.push({
+                scope: 'object',
+                target: entryName,
+                property: 'external_link',
+                status: 'lost',
+                reason: 'external_ref_stripped',
+            });
+            continue;
+        }
         if (knownEntries.has(entryName)) continue;
         if (KNOWN_OOXML_PREFIXES.some(prefix => entryName === prefix || entryName.startsWith(prefix))) continue;
-        unknownParts.push(entryName);
+        unknownPartsSet.add(entryName);
         losses.push({
             scope: 'object',
             target: entryName,
@@ -1824,18 +1861,7 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             reason: 'unsupported_ooxml_part',
         });
     }
-    for (const entryName of archive.files.keys()) {
-        if (entryName.startsWith('xl/externalLinks/')) {
-            unknownParts.push(entryName);
-            losses.push({
-                scope: 'object',
-                target: entryName,
-                property: 'external_link',
-                status: 'lost',
-                reason: 'external_ref_stripped',
-            });
-        }
-    }
+    const unknownParts = [...unknownPartsSet];
 
     const report: Omit<ExchangeReport, 'output_sha256'> = {
         format: 'xlsx',
@@ -1889,6 +1915,13 @@ export async function importXlsx(bytes: Buffer, options: JsonObject): Promise<Im
             savedNative.resources = savedResources;
         }
     }
+    if (hasNonVisibleSheets) {
+        const savedResources = Array.isArray(savedNative.resources) ? savedNative.resources as JsonObject[] : [];
+        if (!savedResources.some(r => r && typeof r === 'object' && r.name === SHEET_VISIBILITY_RESOURCE)) {
+            savedResources.push(buildVisibilityResource(visibilityBySheetId));
+            savedNative.resources = savedResources;
+        }
+    }
 
     const workbook: WorkbookV2 = {
         format_version: 2,
@@ -1938,6 +1971,8 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
         ? native.styles as Record<string, UniverStyle>
         : {};
     const resourcesArr = Array.isArray(native.resources) ? native.resources as JsonObject[] : [];
+    const visibilityBySheetId = extractVisibilityResource(resourcesArr);
+    validateVisibilityStateMap(visibilityBySheetId, sheetOrder, sheetsMap as Record<string, {hidden?: unknown}>);
     const parseResource = (name: string): Record<string, unknown> => {
         const found = resourcesArr.find(item => item?.name === name);
         if (!found || typeof found.data !== 'string' || found.data === '' || found.data === '{}') return {};
@@ -2136,7 +2171,9 @@ export async function exportXlsx(workbook: WorkbookV2, options: JsonObject): Pro
         const sheetName = typeof sheet.name === 'string' ? sheet.name : sheetId;
         const sheetFileName = `sheet${sIdx + 1}.xml`;
         const rId = `rId${sIdx + 1}`;
-        workbookSheetsXml.push(`<sheet name="${escapeXml(sheetName)}" sheetId="${sIdx + 1}" r:id="${rId}"/>`);
+        const sheetState = visibilityBySheetId[sheetId] ?? (sheet.hidden === 1 ? 'hidden' : 'visible');
+        const stateAttr = sheetState !== 'visible' ? ` state="${sheetState}"` : '';
+        workbookSheetsXml.push(`<sheet name="${escapeXml(sheetName)}" sheetId="${sIdx + 1}"${stateAttr} r:id="${rId}"/>`);
         workbookRelsXml.push(`<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/${sheetFileName}"/>`);
         contentTypeOverrides.push(`<Override PartName="/xl/worksheets/${sheetFileName}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`);
 

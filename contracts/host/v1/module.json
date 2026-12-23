@@ -1,0 +1,23 @@
+{
+  "schema": "vaulter.host.module/v1",
+  "module": "vaulter-sheets",
+  "viewer_key": "vaulter/univer",
+  "profile_id": "univer-oss-basic-1",
+  "engine": "@univerjs/core@1.5.2",
+  "capabilities": {
+    "exchange_formats": ["csv", "xlsx"],
+    "sheet_visibility_states": ["visible", "hidden", "veryHidden"],
+    "sheet_visibility_resource": "VAULTER_SHEET_VISIBILITY_PLUGIN",
+    "reconciliation_preview": true,
+    "strict_profile_loss_gate": true
+  },
+  "required_ports": ["documents", "drive", "media", "schema"],
+  "optional_providers": ["realtime", "ai_assistant"],
+  "public_exports": [
+    "VaulterSpreadsheet",
+    "SPREADSHEET_VIEWER_KEY",
+    "createWorkbooksClient",
+    "WorkbookApiError",
+    "normalizeExchangeLosses"
+  ]
+}

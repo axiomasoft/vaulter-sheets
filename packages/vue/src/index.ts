@@ -5,6 +5,8 @@ export type { WorkbookSaveStatus } from './composables/useWorkbook'
 export const SPREADSHEET_VIEWER_KEY = 'vaulter/univer' as const
 
 export { createWorkbooksClient, WorkbookApiError } from './api/workbooks'
+export { normalizeExchangeLosses } from './api/exchangeLosses'
+export type { NormalizedExchangeLoss, NormalizedLossAction, NormalizedLossSeverity } from './api/exchangeLosses'
 export type {
   BorderSideSpec,
   BorderStyleName,

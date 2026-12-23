@@ -66,7 +66,11 @@ export const PROFILE_RESOURCES: readonly string[] = [
     'SHEET_RANGE_THEME_MODEL_PLUGIN',
     'SHEET_WORKSHEET_PROTECTION_PLUGIN',
     'SHEET_WORKSHEET_PROTECTION_POINT_PLUGIN',
+    'VAULTER_SHEET_VISIBILITY_PLUGIN',
 ];
+
+/** Resource id preserving XLSX sheet visibility states (`visible` | `hidden` | `veryHidden`). */
+export const SHEET_VISIBILITY_RESOURCE = 'VAULTER_SHEET_VISIBILITY_PLUGIN';
 
 /** Resource id written by `@univerjs/sheets-conditional-formatting`. */
 export const CONDITIONAL_FORMATTING_RESOURCE = 'SHEET_CONDITIONAL_FORMATTING_PLUGIN';
