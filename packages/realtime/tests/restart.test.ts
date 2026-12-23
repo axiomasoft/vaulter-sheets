@@ -480,7 +480,7 @@ function roomLog(): object {
 
 test('closes a peer with 4001 when its room token expires', {timeout: 5000}, async t => {
     const open = await startRoomServer(t, () => ({status: 200, body: roomLog()}));
-    const peer = await open(roomToken({exp: Math.floor(Date.now() / 1000) + 1}));
+    const peer = await open(roomToken({exp: Math.ceil(Date.now() / 1000) + 1}));
     await waitFor(() => peer.types.includes('state'));
     assert.equal(peer.closeCode(), null, 'the peer is served while its token lives');
     for (let attempt = 0; attempt < 150 && peer.closeCode() === null; attempt++) {

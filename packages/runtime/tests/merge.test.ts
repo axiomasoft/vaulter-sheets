@@ -29,7 +29,7 @@ interface MergeVector extends MergePlanInput {
 }
 
 const vectorsPath = process.env.MG04_VECTORS
-    ?? resolve(process.cwd(), '../vaulter/plan/office-next/examples/contracts/MG04.json');
+    ?? resolve(import.meta.dirname, '../../../contracts/merge/MG04.json');
 
 const vectors = JSON.parse(readFileSync(vectorsPath, 'utf8')) as MergeVector[];
 

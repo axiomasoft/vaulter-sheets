@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VECTORS="${MG04_VECTORS:-${ROOT_DIR}/../vaulter/plan/office-next/examples/contracts/MG04.json}"
+VECTORS="${MG04_VECTORS:-${ROOT_DIR}/contracts/merge/MG04.json}"
 
 echo "[MG04] Running portable merge planner vectors: ${VECTORS}"
 MG04_VECTORS="${VECTORS}" node --test "${ROOT_DIR}/packages/runtime/tests/merge.test.ts"

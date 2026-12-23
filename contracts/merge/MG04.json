@@ -1,0 +1,324 @@
+[
+  {
+    "id": "MG04-01-disjoint",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B2":{"number":3},"E!C2":{"number":130},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}},"results":{"E!D2":{"number":390},"T!B2":{"number":390}}},"conflicts":[],"losses":[],"review":["joint_recalculation"]}
+  },
+  {
+    "id": "MG04-02-same-value",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!B2":{"number":3}}},
+    "expected": {"decision":"noop","reason":"already_equal","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-03-remote-only",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"noop","reason":"already_equal","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-04-local-only",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B2":{"number":3},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}},"results":{"E!D2":{"number":360},"T!B2":{"number":360}}},"conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-05-same-cell",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!B2":{"number":4}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_content","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-06-exact-types",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"text":"3"}}},
+    "remote": {"cells":{"E!B2":{"number":3}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_content","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-07-null-not-empty",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":null}},
+    "remote": {"cells":{"E!B2":{"text":""}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_content","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-08-format-content",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"styles":{"E!B2":{"font":{"bold":true}}}},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B2":{"number":3}},"styles":{"E!B2":{"font":{"bold":true}}}},"conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-09-format-property",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"styles":{"E!B2":{"font":{"color":"#0000ff"}}}},
+    "remote": {"styles":{"E!B2":{"font":{"color":"#ff0000"}}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_format","location":"E!B2/font/color"}],"losses":[]}
+  },
+  {
+    "id": "MG04-10-changed-formula-input",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!D2":{"formula":"=B2*C2+1"}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"read_after_write","location":"E!D2"}],"losses":[],"dependencies":["E!C2"]}
+  },
+  {
+    "id": "MG04-11-transitive",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"T!B2":{"formula":"=E!D2+10"}}},
+    "remote": {"cells":{"E!B2":{"number":3}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"read_after_write","location":"T!B2"}],"losses":[],"dependencies":["E!D2","E!B2"]}
+  },
+  {
+    "id": "MG04-12-cache-only",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cache":{"E!D2":{"number":999}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"noop","reason":"already_equal","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-13-new-cycle",
+    "base": {"cells":{"E!A1":{"number":1},"E!B1":{"number":2}}},
+    "local": {"cells":{"E!A1":{"formula":"=B1"}}},
+    "remote": {"cells":{"E!B1":{"formula":"=A1"}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"cycle","location":"E!A1"}],"losses":[]}
+  },
+  {
+    "id": "MG04-14-opaque",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"T!B2":{"formula":"=INDIRECT(\"E!D2\")"}}},
+    "remote": {"cells":{"E!B2":{"number":3}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"unresolved_dependency","location":"T!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-15-spill",
+    "base": {"cells":{"E!A1":{"formula":"=SEQUENCE(2)"}},"spills":{"E!A1":"E!A1:A2"}},
+    "local": {"cells":{"E!A2":{"number":4}}},
+    "remote": {"cells":{"E!C1":{"number":7}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"spill_overlap","location":"E!A2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-16-partial-batch",
+    "base": {"cells":{"E!B2":{"number":2},"E!B3":{"number":1}}},
+    "local": {"cells":{"E!B2":{"number":3},"E!B3":{"number":3}}},
+    "remote": {"cells":{"E!B3":{"number":9}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_content","location":"E!B3"}],"losses":[]}
+  },
+  {
+    "id": "MG04-17-sort-id",
+    "base": {"cells":{"E!B2":{"number":2},"E!B3":{"number":7}},"table":{"sheet":"E","id":"items","rows":["apple","pear"],"columns":{"qty":"B"}}},
+    "local": {"tableEdits":[{"table":"items","row":"apple","column":"qty","expected":{"number":2},"value":{"number":3}}]},
+    "remote": {"ops":[{"sort":{"table":"items","column":"qty","direction":"desc"}}]},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B2":{"number":7},"E!B3":{"number":3}},"rows":["pear","apple"]},"conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-18-delete-edited-row",
+    "base": {"cells":{"E!B2":{"number":2},"E!B3":{"number":7}},"table":{"sheet":"E","id":"items","rows":["apple","pear"],"columns":{"qty":"B"}}},
+    "local": {"tableEdits":[{"table":"items","row":"apple","column":"qty","expected":{"number":2},"value":{"number":3}}]},
+    "remote": {"ops":[{"deleteRow":["E",2]}]},
+    "expected": {"decision":"conflict","conflicts":[{"code":"deleted_target","location":"items/apple/qty"}],"losses":[]}
+  },
+  {
+    "id": "MG04-19-insert-axis",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"ops":[{"insertBefore":["E",2]}]},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B3":{"number":3}}},"conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-20-insert-same-gap",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"ops":[{"insertBefore":["E",2]}]},
+    "remote": {"ops":[{"insertBefore":["E",2]}]},
+    "expected": {"decision":"conflict","conflicts":[{"code":"concurrent_structure","location":"E!2:2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-21-merge-range",
+    "base": {"cells":{"E!A2":{"number":1}}},
+    "local": {"cells":{"E!B2":{"number":2}}},
+    "remote": {"ops":[{"merge":"E!A2:B2"}]},
+    "expected": {"decision":"conflict","conflicts":[{"code":"merged_region","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-22-rename",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"ops":[{"rename":["E","Costs"]}]},
+    "expected": {"decision":"merge","candidate":{"cells":{"E!B2":{"number":3}},"names":{"E":"Costs"}},"conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-23-history-gap",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"ops":[{"insertBefore":["E",2]}],"history":"incomplete"},
+    "expected": {"decision":"conflict","conflicts":[{"code":"history_unavailable","location":"E"}],"losses":[]}
+  },
+  {
+    "id": "MG04-24-generation",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"generation":4},
+    "expected": {"decision":"conflict","conflicts":[{"code":"generation_changed","location":"workbook"}],"losses":[]}
+  },
+  {
+    "id": "MG04-25-no-ancestor",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"ancestry":"unknown"},
+    "expected": {"decision":"copy","reason":"base_unavailable","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-26-revoked",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"canRead":false},
+    "expected": {"decision":"blocked","reason":"access_revoked","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-27-head-race",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}},"currentHead":"R3"},
+    "expected": {"decision":"conflict","conflicts":[{"code":"remote_changed","location":"workbook"}],"losses":[]}
+  },
+  {
+    "id": "MG04-28-profile",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"profile":"unqualified"},
+    "expected": {"decision":"blocked","reason":"profile_mismatch","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-29-xlsx-two-numbers",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"merge","candidate":{"format":"xlsx","cells":{"E!B2":{"number":3},"E!C2":{"number":130}},"touched":["xl/worksheets/sheet1.xml"]},"conflicts":[],"losses":[],"review":["external_coordinates"]}
+  },
+  {
+    "id": "MG04-30-xlsx-same-cell",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!B2":{"number":4}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"divergent_content","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-31-xlsx-layout",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"layout":"row-moved"},
+    "expected": {"decision":"copy","reason":"xlsx_structure_unknown","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-32-xlsx-dependent",
+    "base": {"format":"xlsx","layout":"chart","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"copy","reason":"xlsx_unsupported","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-33-xlsx-unsafe",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"admission":"unsafe_archive"},
+    "expected": {"decision":"blocked","reason":"unsafe_archive","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-34-xlsx-duplicate",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!B2":{"number":3}}},
+    "expected": {"decision":"noop","reason":"already_equal","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-35-xlsx-file-replaced",
+    "base": {"format":"xlsx","layout":"simple","cells":{"E!B2":{"number":2},"E!C2":{"number":120}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}},"currentHead":"R3"},
+    "expected": {"decision":"conflict","conflicts":[{"code":"remote_changed","location":"workbook"}],"losses":[]}
+  },
+  {
+    "id": "MG04-36-bounded-cas",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}},"operationId":"price-17"},
+    "remote": {"cells":{"E!C2":{"number":130}},"receipt":{"operationId":"price-17","sameDigest":false}},
+    "expected": {"decision":"blocked","reason":"idempotency_conflict","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-37-room",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}},"writeMode":"journal"},
+    "expected": {"decision":"blocked","reason":"owner_mode_changed","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-38-joint-violation",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}},"rules":[{"cell":"E!D2","max":370}]},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"validation_failed","location":"E!D2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-39-role-protected",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!C2":{"number":130}},"protected":["E!B2"]},
+    "expected": {"decision":"blocked","reason":"target_protected","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-40-stable-replay",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}},"operationId":"price-17"},
+    "remote": {"cells":{"E!B2":{"number":3}},"receipt":{"operationId":"price-17","sameDigest":true,"revision":"R2"}},
+    "expected": {"decision":"noop","reason":"already_committed","conflicts":[],"losses":[],"receiptRevision":"R2"}
+  },
+  {
+    "id": "MG04-41-sort-change-order",
+    "base": {"cells":{"E!B2":{"number":2},"E!B3":{"number":7}},"table":{"sheet":"E","id":"items","rows":["apple","pear"],"columns":{"qty":"B"}}},
+    "local": {"tableEdits":[{"table":"items","row":"apple","column":"qty","expected":{"number":2},"value":{"number":8}}]},
+    "remote": {"ops":[{"sort":{"table":"items","column":"qty","direction":"desc"}}]},
+    "expected": {"decision":"conflict","conflicts":[{"code":"sort_order_changed","location":"items/apple/qty"}],"losses":[]}
+  },
+  {
+    "id": "MG04-42-formula-converged",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!D2":{"formula":"=B2*C2+1"}}},
+    "remote": {"cells":{"E!D2":{"formula":"=B2*C2+1"}}},
+    "expected": {"decision":"noop","reason":"already_equal","conflicts":[],"losses":[]}
+  },
+  {
+    "id": "MG04-43-cross-sheet-delete",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"T!B2":{"formula":"=E!D2+10"}}},
+    "remote": {"ops":[{"deleteSheet":"E"}]},
+    "expected": {"decision":"conflict","conflicts":[{"code":"deleted_reference","location":"T!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-44-style-number-format",
+    "base": {"cells":{"E!B2":{"number":2}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"styles":{"E!B2":{"numFmt":"yyyy-mm-dd"}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"interpretation_changed","location":"E!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-45-volatile",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"T!B2":{"formula":"=RAND()"}}},
+    "remote": {"cells":{"E!C2":{"number":130}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"unresolved_dependency","location":"T!B2"}],"losses":[]}
+  },
+  {
+    "id": "MG04-46-follower-cell",
+    "base": {"cells":{"E!B2":{"number":2},"E!C2":{"number":120},"E!D2":{"formula":"=B2*C2"},"T!B2":{"formula":"=E!D2"}}},
+    "local": {"cells":{"E!B2":{"number":3}}},
+    "remote": {"cells":{"E!D2":{"formula":"=B2*C2+2"}}},
+    "expected": {"decision":"conflict","conflicts":[{"code":"read_after_write","location":"E!D2"}],"dependencies":["E!B2"],"losses":[]}
+  }
+]

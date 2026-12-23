@@ -17,6 +17,7 @@
     "resolveJsonModule": true,
     "declaration": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "jsx": "preserve",
     "baseUrl": ".",
     "paths": {

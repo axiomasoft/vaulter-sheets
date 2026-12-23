@@ -150,7 +150,7 @@ export function evaluateRule(
         address,
     });
 
-    if (isBlankValue(value)) {
+    if (value == null || isBlankValue(value)) {
         return rule.allowBlank ? {ok: true} : fail('validation_failed');
     }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import {test} from 'vitest';
 import {createHostWorkbooksClient} from '../src/api/hostWorkbooks.ts';
 import {WorkbookApiError} from '../src/api/workbooks.ts';
 

@@ -5,6 +5,7 @@
  * FFormula.executeCalculation/onCalculationResultApplied, FWorkbook.save) and from
  * bench/probes/sheets-headless/smoke.mjs, which calls them the same way.
  */
+import {extractVisibilityResource, mergeVisibilityResource, type SheetVisibilityState} from '../exchange/sheet-visibility.ts';
 import {BorderStyleTypes, CellValueType, HorizontalAlign, LocaleType, Univer, VerticalAlign, WrapStrategy, numfmt, type IStyleData, type IWorkbookData} from '@univerjs/core';
 import {FUniver} from '@univerjs/core/facade';
 import {UniverDocsPlugin} from '@univerjs/docs';
@@ -150,7 +151,10 @@ export class UniverWorkbookSession {
     readonly #formula: FFormula;
     readonly #book: FWorkbook;
 
-    private constructor(univer: Univer, formula: FFormula, book: FWorkbook) {
+    readonly #visibility: Record<string, SheetVisibilityState>;
+
+    private constructor(univer: Univer, formula: FFormula, book: FWorkbook, native: JsonObject) {
+        this.#visibility = extractVisibilityResource(native.resources as JsonObject[] | undefined);
         this.#univer = univer;
         this.#formula = formula;
         this.#book = book;
@@ -171,7 +175,7 @@ export class UniverWorkbookSession {
         try {
             const api = FUniver.newAPI(univer);
             const book = api.createWorkbook(structuredClone(native) as unknown as Partial<IWorkbookData>);
-            return new UniverWorkbookSession(univer, api.getFormula(), book);
+            return new UniverWorkbookSession(univer, api.getFormula(), book, native);
         } catch (error) {
             setImmediate(() => univer.dispose());
             throw error;
@@ -281,6 +285,7 @@ export class UniverWorkbookSession {
         }
         this.detachDefinedNames(sheetId);
         this.#book.deleteSheet(sheet);
+        delete this.#visibility[sheetId];
     }
 
     /** `=`-formulas in defined names survive Univer's own delete. Point them at #REF!. */
@@ -698,6 +703,10 @@ export class UniverWorkbookSession {
                 }
             };
             rewrite(native.sheets);
+        }
+        // Univer does not persist custom resources without a registered plugin.
+        if (Object.keys(this.#visibility).length > 0) {
+            native.resources = mergeVisibilityResource(native.resources as JsonObject[] | undefined, this.#visibility);
         }
         // xlsx/csv call save() directly, so the canonical (name, id) order lives here.
         if (Array.isArray(native.resources)) {

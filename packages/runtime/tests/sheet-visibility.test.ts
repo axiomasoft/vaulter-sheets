@@ -4,7 +4,6 @@ import {strFromU8, strToU8, unzipSync, zipSync} from 'fflate';
 import {SaxesParser} from 'saxes';
 import {UniverWorkbookSession} from '../src/engine/univer.ts';
 import {
-    SHEET_VISIBILITY_RESOURCE,
     assertDeletingSheetLeavesVisible,
     extractVisibilityResource,
     selectFirstVisibleTabIndex,
@@ -144,15 +143,9 @@ for (const secondState of ['hidden', 'veryHidden'] as const) {
         } finally {
             session.dispose();
         }
-        // Keep resource if Univer dropped custom plugin resource during save()
-        const savedResources = Array.isArray(saved.resources) ? saved.resources as JsonObject[] : [];
-        if (!savedResources.some(r => r && r.name === SHEET_VISIBILITY_RESOURCE)) {
-            savedResources.push({name: SHEET_VISIBILITY_RESOURCE, data: JSON.stringify(visMap)});
-            saved.resources = savedResources;
-        }
         const editedWorkbook = {...imported.workbook, native: saved};
 
-        const exported = exportXlsx(editedWorkbook, {});
+        const exported = await exportXlsx(editedWorkbook, {});
         const afterStates = readSheetStatesByRels(exported.bytes);
         assert.equal(afterStates.get('1')?.state, 'visible');
         assert.equal(afterStates.get('2')?.state, secondState);

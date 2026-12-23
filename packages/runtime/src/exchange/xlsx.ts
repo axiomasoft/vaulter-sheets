@@ -3,7 +3,7 @@ import {BorderStyleTypes} from '@univerjs/core';
 import {zipSync} from 'fflate';
 import {SaxesParser, type SaxesTagNS} from 'saxes';
 import {columnLetters} from '../coordinates.ts';
-import {SharedFormulaRegistry, shiftFormulaCopy} from '../formulas/references.ts';
+import {SharedFormulaRegistry} from '../formulas/references.ts';
 import {UniverWorkbookSession} from '../engine/univer.ts';
 import {WIRE_PROFILE} from '../profile.ts';
 import {sha256Canonical, type JsonObject, type TableBinding, type WorkbookV2} from '../protocol.ts';
@@ -466,10 +466,6 @@ function hasExternalWorkbookRef(expr: string): boolean {
         }
     }
     return false;
-}
-
-function shiftSharedFormula(formula: string, rowDelta: number, colDelta: number): string {
-    return shiftFormulaCopy(formula, rowDelta, colDelta);
 }
 
 function buildUniverRichTextDoc(text: string, runs: RichTextRun[], hyperlink?: {url: string; tooltip?: string}): JsonObject {
