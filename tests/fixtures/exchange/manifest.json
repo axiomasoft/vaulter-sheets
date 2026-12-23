@@ -315,6 +315,69 @@
         "xl/pivotTables/pivotTable3.xml"
       ],
       "strict": "refused"
+    },
+    {
+      "name": "sheet-visibility.xlsx",
+      "sha256": "a400747802799494834d7521a1689181ec450dca9d603d9d5726c06432adf3e9",
+      "format": "xlsx",
+      "date_system": "1900",
+      "sheets": [
+        "Visible",
+        "Hidden"
+      ],
+      "defined_names": 0,
+      "edit": {
+        "address": "A2",
+        "before": 10,
+        "after": 20
+      },
+      "values": {
+        "A1": "Value",
+        "A2": 10
+      },
+      "import_diagnostics": [],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [],
+      "losses": [],
+      "unknown_parts": [],
+      "strict": "accepted"
+    },
+    {
+      "name": "shared-column-formula.xlsx",
+      "sha256": "920fa69a48f96abd9022c76796f99d12e0bdbdf79a26298bf353000ea16e8ba8",
+      "format": "xlsx",
+      "date_system": "1900",
+      "sheets": [
+        "Formula"
+      ],
+      "defined_names": 0,
+      "edit": {
+        "address": "A2",
+        "before": 5,
+        "after": 12
+      },
+      "values": {
+        "A2": 5,
+        "A3": 7,
+        "A4": 9,
+        "B2": 10,
+        "B3": 14,
+        "B4": 18
+      },
+      "formulas": {
+        "B2": "=A2*2",
+        "B3": "=A3*2",
+        "B4": "=A4*2"
+      },
+      "recalculated": {
+        "B2": 24
+      },
+      "import_diagnostics": [],
+      "export_diagnostics": [],
+      "reopen_diagnostics": [],
+      "losses": [],
+      "unknown_parts": [],
+      "strict": "accepted"
     }
   ]
 }

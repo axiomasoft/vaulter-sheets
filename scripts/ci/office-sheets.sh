@@ -52,3 +52,4 @@ elif [[ "${SHEETS_REQUIRE_AI_TESTS:-0}" == "1" ]]; then
 fi
 
 echo "==> Office sheets summary: pg=${SHEETS_POSTGRES_IMAGE:-postgres:18.7} runtime=built realtime=built vue=built sheets_tests=passed ai_tests=${ai_status}"
+bash scripts/ci/qualify-sheets.sh --fixtures-only

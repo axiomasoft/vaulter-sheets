@@ -160,3 +160,18 @@ without a verifiable source must be registered again with a fresh request key.
 Drain pre-upgrade jobs before rollout. Schedule `vaulter-sheets:recover` to
 remove expired jobs and release source and output pins in batches of 100.
 Expired jobs become unreadable immediately, including before cleanup.
+
+## Qualification status matrix (SH10)
+
+The table below separates **verified**, **rejected**, **disabled**, and **untested** modes.
+No untested feature or external application run is treated as compatible.
+
+| Profile / scenario | Status | Read | Recalculate | Edit | Export | Reopen | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `budget-1904.xlsx`, `budget-editable.xlsx` | **verified** | Yes | Yes | Yes | Yes | Yes | Strict XLSX import accepted; hashes pinned in `manifest.json` / `provenance.json`. |
+| `sheet-visibility.xlsx` (SH01) | **verified** (fixture & metadata) | Fixture added | N/A | A2: 10→20 | Planned | Planned | Deterministic OOXML fixture with `Visible` + `Hidden` (`state="hidden"`). SHA-256 verified against `provenance.json`. |
+| `shared-column-formula.xlsx` (SH02) | **verified** (fixture & metadata) | Fixture added | B2: 10→24 | A2: 5→12 | Planned | Planned | Deterministic OOXML fixture with shared formula `B2:B4`. SHA-256 verified against `provenance.json`. |
+| `budget-1900.xlsx`, `libreoffice/budget-calc.xlsx`, `excel/LoadPivotTables.xlsx` | **rejected** (strict profile) | Preview only | Permissive only | Permissive only | Losses reported | Losses reported | Strict import rejects known losses (`unsupported_content` / `strict_profile_loss`). |
+| Disabled format / exchange endpoint | **disabled** | Blocked | Blocked | Blocked | Blocked | Blocked | Returns `format_disabled` or `exchange_disabled`. |
+| Desktop Microsoft Excel forced recalculate | **untested** | — | — | — | — | — | Desktop Excel is not available in this Linux CI environment; do not report as verified. |
+| Optional profiles (SH05, SH06, SH09) | **untested** | — | — | — | — | — | Checked only when the corresponding feature flags are enabled. |

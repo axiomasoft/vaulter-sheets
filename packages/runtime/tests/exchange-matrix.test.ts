@@ -149,6 +149,13 @@ function checkFeatures(f: Fixture, book: WorkbookV2) {
     } else if (f.name.includes('PivotTables')) {
         assert.equal(book.tables[0].table_id, 'PastrySalesData');
         assertValue(cell(book, 'sheet_1', 'E8'), 2966); // Static value, no pivot recalculation.
+    } else if (f.name === 'sheet-visibility.xlsx') {
+        const hidden = (book.native.sheets as Record<string, JsonObject>).sheet_2;
+        assert.equal(hidden.hidden, 1);
+    } else if (f.name === 'shared-column-formula.xlsx') {
+        assert.equal(cell(book, 'sheet_1', 'B2').f, '=A2*2');
+        assert.equal(cell(book, 'sheet_1', 'B3').f, '=A3*2');
+        assert.equal(cell(book, 'sheet_1', 'B4').f, '=A4*2');
     }
 }
 

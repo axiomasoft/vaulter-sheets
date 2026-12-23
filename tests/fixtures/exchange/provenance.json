@@ -76,6 +76,24 @@
       "license": "MIT (see excel/LICENSE)",
       "rupBuild": "4506",
       "evidence": "docProps/app.xml Application and AppVersion, xl/workbook.xml fileVersion. Desktop environment and OS locale unverified."
+    },
+    {
+      "name": "sheet-visibility.xlsx",
+      "sha256": "a400747802799494834d7521a1689181ec450dca9d603d9d5726c06432adf3e9",
+      "producer": "generator",
+      "version": "python3 zipfile deterministic OOXML v1",
+      "locale": null,
+      "source": "Vaulter Sheets SH10 minimal fixture builder (visible + hidden sheet, SH01)",
+      "license": "Proprietary repository test fixture"
+    },
+    {
+      "name": "shared-column-formula.xlsx",
+      "sha256": "920fa69a48f96abd9022c76796f99d12e0bdbdf79a26298bf353000ea16e8ba8",
+      "producer": "generator",
+      "version": "python3 zipfile deterministic OOXML v1",
+      "locale": null,
+      "source": "Vaulter Sheets SH10 minimal fixture builder (shared column formula B2:B4, SH02)",
+      "license": "Proprietary repository test fixture"
     }
   ]
 }
