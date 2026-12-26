@@ -86,7 +86,11 @@ final class RuntimeEndpointUrl
     }
 
     /**
-     * Hardened Guzzle transport options for outbound runtime calls.
+     * Hardened Guzzle transport options for streaming outbound runtime calls.
+     *
+     * Guzzle's StreamHandler (`stream => true`, used by BoundedHttpStream) rejects the `curl`
+     * option because PHP streams ignore cURL handles; `Connection: close` disables connection
+     * reuse across requests while remaining compatible with StreamHandler.
      *
      * @return array<string, mixed>
      */
@@ -97,9 +101,8 @@ final class RuntimeEndpointUrl
             'decode_content' => false,
             'protocols' => ['http', 'https'],
             'stream' => true,
-            'curl' => [
-                CURLOPT_FORBID_REUSE => true,
-                CURLOPT_FRESH_CONNECT => true,
+            'headers' => [
+                'Connection' => 'close',
             ],
         ];
     }

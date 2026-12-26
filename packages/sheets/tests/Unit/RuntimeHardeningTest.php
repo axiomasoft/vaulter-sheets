@@ -58,8 +58,8 @@ it('validates runtime HTTP endpoints strictly and rejects unsafe URLs', function
         ->and($options['decode_content'])->toBeFalse()
         ->and($options['protocols'])->toBe(['http', 'https'])
         ->and($options['stream'])->toBeTrue()
-        ->and($options['curl'][CURLOPT_FORBID_REUSE])->toBeTrue()
-        ->and($options['curl'][CURLOPT_FRESH_CONNECT])->toBeTrue();
+        ->and($options['headers'])->toBe(['Connection' => 'close'])
+        ->and(array_key_exists('curl', $options))->toBeFalse();
 });
 
 it('keeps HTTP runtimes free of static mutable state and isolates RuntimeTokenReader instances', function (): void {

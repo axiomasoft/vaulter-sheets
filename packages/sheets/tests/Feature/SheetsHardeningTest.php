@@ -8,6 +8,7 @@ use Packman\Doctor\Contracts\DoctorCheck;
 use Packman\Doctor\Data\DoctorContext;
 use Packman\Doctor\Data\DoctorFinding;
 use Packman\Doctor\Enums\CheckStatus;
+use Symfony\Component\Process\Process;
 use Vaulter\Contracts\Observability\MetricsRecorder;
 use Vaulter\Drive\Facades\Vaulter;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
@@ -17,6 +18,7 @@ use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Doctor\SheetsConfigurationCheck;
 use Vaulter\Sheets\Exchange\HttpWorkbookExchangeRuntime;
+use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\HttpWorkbookRuntime;
 use Vaulter\Sheets\Runtime\RuntimeTokenReader;
 use Vaulter\Testing\FakeMetricsRecorder;
@@ -25,7 +27,11 @@ use Vaulter\Testing\Fixtures\TestUser;
 beforeEach(function (): void {
     $this->artisan('migrate:fresh')->assertSuccessful();
     $this->actingAs((new TestUser)->forceFill(['id' => 1]));
-    config(['vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/src/cli.ts']]);
+    config([
+        'vaulter-sheets.runtime_url' => null,
+        'vaulter-sheets.runtime_command' => ['node', dirname(__DIR__, 3).'/runtime/src/cli.ts'],
+        'vaulter-sheets.exchange.formats' => [],
+    ]);
 });
 
 it('emits RFC 9457 problem envelopes, cache/version/request-id headers, and supports X-Vaulter-If-Match across Sheets controllers', function (): void {
@@ -227,4 +233,129 @@ it('records HTTP request duration metrics via SheetsRouteLabelSource and validat
     expect(array_map(static fn (DoctorFinding $f): string => $f->code, $errorFindings))
         ->toContain('sheets.runtime_url_invalid')
         ->toContain('sheets.runtime_token_missing');
+});
+
+it('streams live HTTP requests through Guzzle StreamHandler without unsupported cURL options', function (): void {
+    $tokenFile = tempnam(sys_get_temp_dir(), 'sheets-stream-tok-');
+    $logFile = tempnam(sys_get_temp_dir(), 'sheets-stream-log-');
+    expect($tokenFile)->toBeString()->and($logFile)->toBeString();
+    file_put_contents($tokenFile, "live-stream-token\n");
+
+    $serverScript = <<<'JS_WRAP'
+    const fs = require('node:fs');
+    const http = require('node:http');
+    const logFile = process.argv[1];
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        fs.appendFileSync(logFile, JSON.stringify({
+          url: req.url,
+          connection: req.headers['connection'] || null,
+          authorization: req.headers['authorization'] || null,
+          acceptEncoding: req.headers['accept-encoding'] || null,
+        }) + '\n');
+        if (req.url === '/readyz') {
+          res.writeHead(200, {'Content-Type': 'application/json'});
+          res.end(JSON.stringify({
+            ready: true,
+            limits: {snapshot_bytes: 33554432, message_bytes: 67108864, import_bytes: 33554432, export_bytes: 33554432},
+            formats: [],
+          }) + '\n');
+          return;
+        }
+        if (req.url === '/v1/operations') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          res.writeHead(200, {'Content-Type': 'application/json'});
+          res.end(JSON.stringify({
+            version: 1,
+            request_id: body.request_id,
+            ok: true,
+            operation: body.operation,
+            base_sha256: body.base.sha256,
+            calculation: {state: 'ready', source_sha256: body.base.sha256},
+            data: {ranges: [{sheet_id: 'sheet1', range: 'A1:A1', cells: [{row: 1, column: 1, value: 42}]}]},
+          }) + '\n');
+          return;
+        }
+        res.writeHead(404, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({error: 'exchange_disabled'}) + '\n');
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      process.stdout.write(String(server.address().port) + '\n');
+    });
+    JS_WRAP;
+
+    $process = new Process(['node', '-e', $serverScript, $logFile]);
+    $process->start();
+    try {
+        $port = '';
+        $deadline = microtime(true) + 5.0;
+        while (microtime(true) < $deadline) {
+            $out = trim($process->getOutput());
+            if ($out !== '' && ctype_digit($out)) {
+                $port = $out;
+                break;
+            }
+            usleep(20_000);
+        }
+        expect($port)->not->toBe('');
+
+        config([
+            'vaulter-sheets.runtime_url' => 'http://127.0.0.1:'.$port,
+            'vaulter-sheets.runtime_token_file' => $tokenFile,
+        ]);
+
+        // 1. DoctorRuntime real streaming GET /readyz
+        $this->artisan('vaulter-sheets:doctor-runtime')
+            ->expectsOutputToContain('runtime ok')
+            ->assertExitCode(0);
+
+        // 2. HttpWorkbookRuntime real streaming POST /v1/operations
+        $workbook = (object) [
+            'format_version' => 2,
+            'profile' => WorkbookCodec::profile(),
+            'tables' => [],
+            'native' => (object) ['id' => 'wb', 'name' => 'WB', 'sheetOrder' => ['sheet1'], 'sheets' => new stdClass],
+        ];
+        $opResponse = app(HttpWorkbookRuntime::class)->exchange((object) [
+            'version' => 1,
+            'request_id' => 'stream-op-1',
+            'operation' => 'read',
+            'profile_id' => WorkbookCodec::PROFILE,
+            'base' => (object) ['generation' => 0, 'position' => 0, 'sha256' => CanonicalJson::sha256($workbook)],
+            'workbook' => $workbook,
+            'selector' => (object) ['ranges' => [(object) ['sheet_id' => 'sheet1', 'range' => 'A1:A1']]],
+        ]);
+        expect($opResponse->ok)->toBeTrue();
+
+        // 3. HttpWorkbookExchangeRuntime real streaming POST /v1/exchange
+        expect(static fn () => app(HttpWorkbookExchangeRuntime::class)->exchange((object) [
+            'version' => 1,
+            'request_id' => 'stream-ex-1',
+            'operation' => 'import',
+            'format' => 'csv',
+            'profile_id' => WorkbookCodec::PROFILE,
+            'input_b64' => base64_encode("a\n1\n"),
+            'input_sha256' => hash('sha256', "a\n1\n"),
+            'options' => new stdClass,
+        ]))->toThrow(WorkbookProblem::class, 'format_disabled');
+
+        $lines = array_values(array_filter(explode("\n", trim((string) file_get_contents($logFile)))));
+        expect($lines)->toHaveCount(3);
+        foreach ($lines as $line) {
+            /** @var array<string, mixed> $entry */
+            $entry = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            expect($entry['connection'])->toBe('close')
+                ->and($entry['acceptEncoding'])->toBe('gzip');
+            if ($entry['url'] !== '/readyz') {
+                expect($entry['authorization'])->toBe('Bearer live-stream-token');
+            }
+        }
+    } finally {
+        $process->stop(0);
+        @unlink($tokenFile);
+        @unlink($logFile);
+    }
 });
