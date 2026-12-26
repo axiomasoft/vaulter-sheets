@@ -5,12 +5,16 @@ declare(strict_types=1);
 namespace Vaulter\Sheets;
 
 use Packman\Attributes\Api;
+use Packman\Doctor\Contracts\DoctorCheck;
 use Packman\Extensions\Concerns\Composition\ContributesToSlots;
+use Packman\Extensions\Concerns\Runtime\ProvidesDiagnostics;
 use Packman\Extensions\Contracts\Composition\WithSlots;
 use Packman\Extensions\Contracts\Persistence\WithSchema;
+use Packman\Extensions\Contracts\Runtime\WithDiagnostics;
 use Packman\Plugins\Contracts\Registry\ExtensionPlugin;
 use Packman\Plugins\Data\Plugin\PluginManifest;
 use Packman\Plugins\Laravel\PluginRegistrar;
+use Vaulter\Contracts\Routing\RouteLabelSource;
 use Vaulter\Documents\Contracts\DocumentType;
 use Vaulter\Documents\Events\Documents\DocumentContentUpdated;
 use Vaulter\Documents\Events\Revisions\DocumentRestored;
@@ -20,8 +24,11 @@ use Vaulter\Modules\Activation;
 use Vaulter\Modules\ModuleId;
 use Vaulter\Modules\PluginModuleSpec;
 use Vaulter\Modules\WithModuleRuntime;
+use Vaulter\Sheets\Console\DoctorRuntime;
 use Vaulter\Sheets\Console\RecoverWorkbookJobs;
 use Vaulter\Sheets\Console\WorkbookSchedule;
+use Vaulter\Sheets\Doctor\SheetsConfigurationCheck;
+use Vaulter\Sheets\Http\SheetsRouteLabelSource;
 use Vaulter\Sheets\Operations\DriveWorkbookReviewSource;
 use Vaulter\Sheets\Projections\PublishCellProjection;
 use Vaulter\Sheets\Schema\SheetsSchema;
@@ -29,9 +36,10 @@ use Vaulter\Sheets\Schema\SheetsSchemaSets;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 
 #[Api(since: '1.0')]
-final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSchema, WithSlots
+final class SheetsModule implements ExtensionPlugin, WithDiagnostics, WithModuleRuntime, WithSchema, WithSlots
 {
     use ContributesToSlots;
+    use ProvidesDiagnostics;
 
     public function manifest(): PluginManifest
     {
@@ -54,7 +62,7 @@ final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSche
             protocolVersion: $this->version(),
             requires: $this->requires(),
             routes: [dirname(__DIR__).'/routes/sheets.php'],
-            commands: [RecoverWorkbookJobs::class],
+            commands: [DoctorRuntime::class, RecoverWorkbookJobs::class],
             listeners: [
                 ['event' => DocumentContentUpdated::class, 'listener' => PublishCellProjection::class],
                 ['event' => DocumentRestored::class, 'listener' => PublishCellProjection::class],
@@ -110,10 +118,23 @@ final class SheetsModule implements ExtensionPlugin, WithModuleRuntime, WithSche
         return [SheetsSchema::class];
     }
 
+    /** @return list<class-string> */
+    public function healthChecks(): array
+    {
+        return [SheetsConfigurationCheck::class];
+    }
+
     /** @return list<array{slot: class-string, id: string, implementation: class-string, key?: string}> */
     public function slotContributions(): array
     {
         return [
+            ['slot' => RouteLabelSource::class, 'id' => 'sheets.routes', 'implementation' => SheetsRouteLabelSource::class],
+            [
+                'slot' => DoctorCheck::class,
+                'id' => 'sheets.configuration',
+                'implementation' => SheetsConfigurationCheck::class,
+                'key' => 'sheets.configuration',
+            ],
             [
                 'slot' => DriveExtension::class,
                 'id' => 'sheets.review-source',
