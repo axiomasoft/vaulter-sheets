@@ -16,24 +16,30 @@ use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
 use Vaulter\Drive\Http\Support\NodeRequestContext;
 use Vaulter\Sheets\Data\WorkbookCommand;
 use Vaulter\Sheets\Data\WorkbookProblem;
+use Vaulter\Sheets\Http\SheetsProblemResponder;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
 
 final readonly class WorkbookRealtimeController
 {
-    public function __construct(private NodeRequestContext $contexts, private WorkbookRoomSession $rooms, private AppendWorkbookMutation $append) {}
+    public function __construct(
+        private NodeRequestContext $contexts,
+        private WorkbookRoomSession $rooms,
+        private AppendWorkbookMutation $append,
+        private SheetsProblemResponder $responder,
+    ) {}
 
     public function session(Request $request, string $node): JsonResponse
     {
-        return $this->respond(fn (): array => ['data' => $this->rooms->issue($this->contexts->resolve($request, $node), $node)->toArray()]);
+        return $this->respond($request, fn (): array => ['data' => $this->rooms->issue($this->contexts->resolve($request, $node), $node)->toArray()]);
     }
 
     public function profile(Request $request, string $node): JsonResponse
     {
-        return $this->respond(function () use ($request, $node): array {
+        return $this->respond($request, function () use ($request, $node): array {
             $value = $request->input('mode');
             $mode = is_string($value) ? DocumentWriteMode::tryFrom($value) : null;
-            $tag = $request->header('If-Match');
+            $tag = $this->responder->ifMatch($request);
             if ($mode === null || $tag === null) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
@@ -44,7 +50,7 @@ final readonly class WorkbookRealtimeController
 
     public function ready(Request $request): JsonResponse
     {
-        return $this->respond(function () use ($request): array {
+        return $this->respond($request, function () use ($request): array {
             $this->assertOwnerToken($request);
 
             return ['protocol' => WorkbookRoomDriver::VERSION];
@@ -53,7 +59,7 @@ final readonly class WorkbookRealtimeController
 
     public function owner(Request $request, string $action): JsonResponse
     {
-        return $this->respond(function () use ($request, $action): array {
+        return $this->respond($request, function () use ($request, $action): array {
             $this->assertOwnerToken($request);
             $bytes = $request->getContent();
             if (strlen($bytes) > 1_048_576) {
@@ -105,16 +111,16 @@ final readonly class WorkbookRealtimeController
     }
 
     /** @param Closure(): array<string, mixed> $action */
-    private function respond(Closure $action): JsonResponse
+    private function respond(Request $request, Closure $action): JsonResponse
     {
         try {
-            return response()->json($action(), headers: ['Cache-Control' => 'no-store']);
+            return $this->responder->decorate($request, response()->json($action()));
         } catch (RoomWriteConflict $conflict) {
-            return response()->json(['code' => $conflict->reason], 409);
+            return $this->responder->respond($request, new WorkbookProblem($conflict->reason, 409));
         } catch (NodeNotFoundException|PermissionDeniedException) {
-            return response()->json(['code' => 'resource_unavailable'], 404);
+            return $this->responder->respond($request, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem $problem) {
-            return response()->json(['code' => $problem->problem, 'detail' => $problem->detail], $problem->status);
+            return $this->responder->respond($request, $problem);
         }
     }
 }

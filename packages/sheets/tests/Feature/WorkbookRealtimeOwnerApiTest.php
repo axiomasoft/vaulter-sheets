@@ -118,14 +118,42 @@ it('lets only an editor switch the realtime profile, and only against the curren
     $url = '/api/vaulter-sheets/v1/workbooks/'.$node;
     $tag = $this->getJson($url)->assertOk()->headers->get('ETag');
 
-    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'])->assertUnprocessable();
+    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'])->assertUnprocessable()
+        ->assertHeader('Content-Type', 'application/problem+json')
+        ->assertHeader('X-Vaulter-Api-Version', '1')
+        ->assertJsonPath('type', 'urn:packman:problem:vaulter.sheets.invalid_command');
     $this->putJson($url.'/realtime/profile', ['mode' => 'live'], ['If-Match' => $tag])->assertUnprocessable();
-    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['If-Match' => '"0.0.0"'])->assertConflict()->assertJsonPath('code', 'version_conflict');
+    $conflict = $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['X-Vaulter-If-Match' => '"0.0.0"', 'X-Request-Id' => 'rt-req-1'])
+        ->assertConflict()
+        ->assertHeader('Content-Type', 'application/problem+json')
+        ->assertHeader('X-Vaulter-Api-Version', '1')
+        ->assertHeader('X-Request-Id', 'rt-req-1')
+        ->assertJsonPath('type', 'urn:packman:problem:vaulter.sheets.version_conflict')
+        ->assertJsonPath('code', 'version_conflict')
+        ->assertJsonPath('retryable', 'after_refetch')
+        ->assertJsonPath('request_id', 'rt-req-1');
+    expect($conflict->json('detail'))->toBeString()
+        ->and((string) $conflict->headers->get('Cache-Control'))->toContain('private')
+        ->and((string) $conflict->headers->get('Cache-Control'))->toContain('no-store');
+
+    // X-Vaulter-If-Match fallback works when If-Match is absent.
+    $switched = $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['X-Vaulter-If-Match' => $tag, 'X-Request-Id' => 'rt-req-2'])
+        ->assertOk()
+        ->assertHeader('X-Vaulter-Api-Version', '1')
+        ->assertHeader('X-Request-Id', 'rt-req-2')
+        ->assertJsonPath('data.mode', 'journal');
+    expect((string) $switched->headers->get('Cache-Control'))->toContain('private')
+        ->and((string) $switched->headers->get('Cache-Control'))->toContain('no-store');
+    $journalTag = (string) $this->getJson($url)->assertOk()->headers->get('ETag');
+    $this->putJson($url.'/realtime/profile', ['mode' => 'snapshot'], ['If-Match' => $journalTag])->assertOk();
+    $tag = (string) $this->getJson($url)->assertOk()->headers->get('ETag');
 
     config(['vaulter-drive.access.permission_driver' => 'database']);
     $reader = (new TestUser)->forceFill(['id' => 2]);
     $drive->asSystem('profile fixture')->access()->grant($node, new GrantInput(subject: Subject::ofModel($reader), role: RoleRegistry::READER));
     $this->actingAs($reader);
     $this->getJson($url)->assertOk();
-    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['If-Match' => $tag])->assertNotFound()->assertJsonPath('code', 'resource_unavailable');
+    $this->putJson($url.'/realtime/profile', ['mode' => 'journal'], ['If-Match' => $tag])->assertNotFound()
+        ->assertHeader('Content-Type', 'application/problem+json')
+        ->assertJsonPath('code', 'resource_unavailable');
 });

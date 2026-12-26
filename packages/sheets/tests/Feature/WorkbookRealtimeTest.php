@@ -77,7 +77,7 @@ it('fences old owners and returns the original receipt after a lost response', f
         'commands' => [['kind' => 'set_formula', 'sheet_id' => 'detail', 'row' => 3, 'column' => 3, 'expected' => ['number' => 5], 'formula' => '=B3']],
     ]];
     $newLease = $other + ['owner_fence' => $handoff['owner_fence']];
-    $this->postJson($port.'append', $newLease + $unsafe, $headers)->assertConflict()->assertJsonPath('detail.reason', 'formula_rebase');
+    $this->postJson($port.'append', $newLease + $unsafe, $headers)->assertConflict()->assertHeader('Content-Type', 'application/problem+json')->assertJsonPath('meta.reason', 'formula_rebase');
     expect(DB::table('v_collaboration_updates')->count())->toBe(1);
 
     $price = ['if_match' => $load['etag'], 'base_seq' => 1, 'intent' => [
@@ -86,7 +86,7 @@ it('fences old owners and returns the original receipt after a lost response', f
     ]];
     config(['vaulter-sheets.inline_snapshot_bytes' => 64]);
     $this->postJson($port.'append', $newLease + $price, $headers)->assertOk()->assertJsonPath('seq', 2);
-    $this->postJson($port.'append', $newLease + $unsafe, $headers)->assertConflict()->assertJsonPath('detail.reason', 'formula_rebase');
+    $this->postJson($port.'append', $newLease + $unsafe, $headers)->assertConflict()->assertHeader('Content-Type', 'application/problem+json')->assertJsonPath('meta.reason', 'formula_rebase');
     $runtime = app(WorkbookRuntime::class);
     $calls = 0;
     $counted = Mockery::mock(WorkbookRuntime::class);
@@ -216,7 +216,7 @@ it('rebases a journal cell through an ordered row and column history', function 
     $append('split', 2, 'rebase_cells', [[
         'kind' => 'set_values', 'sheet_id' => 'summary', 'row' => 10, 'column' => 6,
         'expected' => [[null, null]], 'values' => [[['number' => 2], ['number' => 3]]],
-    ]])->assertConflict()->assertJsonPath('detail.reason', 'split_range');
+    ]])->assertConflict()->assertHeader('Content-Type', 'application/problem+json')->assertJsonPath('meta.reason', 'split_range');
     $point['column'] = 5;
     $append('deleted', 2, 'rebase_cells', [$point])->assertConflict()->assertJsonPath('code', 'version_conflict');
 
@@ -224,7 +224,7 @@ it('rebases a journal cell through an ordered row and column history', function 
         $scrambled = $receipt;
         $scrambled['axis_changes'] = array_reverse($scrambled['axis_changes']);
         DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($scrambled, JSON_THROW_ON_ERROR)]);
-        $append('inconsistent', 2, 'rebase_cells', [$original])->assertConflict()->assertJsonPath('detail.reason', 'history_mismatch');
+        $append('inconsistent', 2, 'rebase_cells', [$original])->assertConflict()->assertHeader('Content-Type', 'application/problem+json')->assertJsonPath('meta.reason', 'history_mismatch');
         DB::table('v_sheets_commands')->where('command_id', 'axes')->update(['evidence' => json_encode($receipt, JSON_THROW_ON_ERROR)]);
     }
     $this->postJson($port.'append', $owner + [
