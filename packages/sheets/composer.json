@@ -46,6 +46,34 @@
         }
     },
     "extra": {
+        "packman": {
+            "schema-version": 1,
+            "package-type": "capability",
+            "stability": "stable",
+            "error-prefix": "sheets",
+            "owns": [
+                "Actions",
+                "Configuration",
+                "Console",
+                "Content",
+                "Contracts",
+                "Data",
+                "Doctor",
+                "Events",
+                "Exchange",
+                "Http",
+                "Jobs",
+                "Merge",
+                "Operations",
+                "Projections",
+                "Queries",
+                "Realtime",
+                "Runtime",
+                "Schema",
+                "Support",
+                "Types"
+            ]
+        },
         "laravel": {
             "providers": [
                 "Vaulter\\Sheets\\VaulterSheetsServiceProvider"

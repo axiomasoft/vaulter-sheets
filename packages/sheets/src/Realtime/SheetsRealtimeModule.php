@@ -32,9 +32,9 @@ final class SheetsRealtimeModule implements ExtensionPlugin, WithModuleRuntime, 
         return new PluginModuleSpec(plugin: self::class, activation: Activation::OptIn, routes: [dirname(__DIR__, 2).'/routes/realtime.php']);
     }
 
-    public function migrationPath(): ?string
+    public function migrationPath(): string
     {
-        return config('vaulter.modules.sheets-realtime') === true ? dirname(__DIR__, 2).'/database/realtime-migrations' : null;
+        return dirname(__DIR__, 2).'/database/realtime-migrations';
     }
 
     public function tablePrefix(): string
@@ -51,7 +51,7 @@ final class SheetsRealtimeModule implements ExtensionPlugin, WithModuleRuntime, 
     /** @return list<class-string> */
     public function schemaSetProviders(): array
     {
-        return $this->migrationPath() === null ? [] : [SheetsRealtimeSchema::class];
+        return [SheetsRealtimeSchema::class];
     }
 
     /** @return list<class-string> */

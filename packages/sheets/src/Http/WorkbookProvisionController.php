@@ -23,11 +23,12 @@ final readonly class WorkbookProvisionController
         private NodeRequestContext $contexts,
         private Vaulter $vaulter,
         private WorkbookProvisioner $provisioner,
+        private SheetsProblemResponder $responder,
     ) {}
 
     public function fromImport(Request $request, string $drive): JsonResponse
     {
-        return $this->respond(function () use ($request, $drive): JsonResponse {
+        return $this->respond($request, function () use ($request, $drive): JsonResponse {
             $target = $this->resolveDriveContext($request, $drive);
             $body = $this->decodeBody($request);
 
@@ -70,7 +71,7 @@ final readonly class WorkbookProvisionController
 
     public function fromTemplate(Request $request, string $drive): JsonResponse
     {
-        return $this->respond(function () use ($request, $drive): JsonResponse {
+        return $this->respond($request, function () use ($request, $drive): JsonResponse {
             $target = $this->resolveDriveContext($request, $drive);
             $body = $this->decodeBody($request);
 
@@ -187,22 +188,14 @@ final readonly class WorkbookProvisionController
     /**
      * @param Closure(): JsonResponse $call
      */
-    private function respond(Closure $call): JsonResponse
+    private function respond(Request $request, Closure $call): JsonResponse
     {
         try {
-            return $call();
+            return $this->responder->decorate($request, $call());
         } catch (NodeNotFoundException) {
-            return $this->problem(new WorkbookProblem('resource_unavailable', 404));
+            return $this->responder->respond($request, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem $problem) {
-            return $this->problem($problem);
+            return $this->responder->respond($request, $problem);
         }
-    }
-
-    private function problem(WorkbookProblem $problem): JsonResponse
-    {
-        return response()->json([
-            'type' => 'about:blank', 'title' => $problem->problem, 'code' => $problem->problem, 'status' => $problem->status,
-            'detail' => $problem->detail,
-        ], $problem->status, ['Content-Type' => 'application/problem+json']);
     }
 }

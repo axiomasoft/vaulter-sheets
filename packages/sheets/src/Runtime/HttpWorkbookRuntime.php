@@ -13,17 +13,15 @@ use Vaulter\Sheets\Configuration\WorkbookLimits;
 use Vaulter\Sheets\Contracts\WorkbookRuntime;
 use Vaulter\Sheets\Data\WorkbookProblem;
 
-final class HttpWorkbookRuntime implements WorkbookRuntime
+final readonly class HttpWorkbookRuntime implements WorkbookRuntime
 {
-    /** @var array<string, array{mtime: int, size: int, token: string}> */
-    private static array $tokenCache = [];
+    public function __construct(private RuntimeTokenReader $tokens) {}
 
     public function exchange(stdClass $request): stdClass
     {
-        $token = self::readToken(config('vaulter-sheets.runtime_token_file'));
-        $urlRaw = config('vaulter-sheets.runtime_url');
-        $url = is_string($urlRaw) ? rtrim($urlRaw, '/') : '';
-        if ($token === '' || $url === '') {
+        $token = $this->tokens->read(config('vaulter-sheets.runtime_token_file'));
+        $url = RuntimeEndpointUrl::normalize(config('vaulter-sheets.runtime_url'));
+        if ($token === '' || $url === null) {
             throw new WorkbookProblem('runtime_failed', 503);
         }
         $limits = WorkbookLimits::fromConfig();
@@ -33,7 +31,7 @@ final class HttpWorkbookRuntime implements WorkbookRuntime
         try {
             $response = Http::withToken($token)
                 ->withHeaders(['Accept-Encoding' => 'gzip'])
-                ->withOptions(['allow_redirects' => false, 'decode_content' => false, 'stream' => true])
+                ->withOptions(RuntimeEndpointUrl::transportOptions())
                 ->timeout($timeout)
                 ->withBody($payload, 'application/json')
                 ->post($url.'/v1/operations');
@@ -61,31 +59,5 @@ final class HttpWorkbookRuntime implements WorkbookRuntime
         }
 
         return $response instanceof stdClass && get_object_vars($response) === ['error' => 'calculation_timeout'];
-    }
-
-    private static function readToken(mixed $file): string
-    {
-        if (!is_string($file) || $file === '') {
-            return '';
-        }
-        clearstatcache(false, $file);
-        $mtime = @filemtime($file);
-        $size = @filesize($file);
-        if ($mtime === false || $size === false) {
-            unset(self::$tokenCache[$file]);
-
-            return '';
-        }
-        $cached = self::$tokenCache[$file] ?? null;
-        if ($cached !== null && $cached['mtime'] === $mtime && $cached['size'] === $size) {
-            return $cached['token'];
-        }
-        $raw = is_readable($file) ? file_get_contents($file) : false;
-        $token = is_string($raw) ? trim($raw) : '';
-        if ($token !== '') {
-            self::$tokenCache[$file] = ['mtime' => $mtime, 'size' => $size, 'token' => $token];
-        }
-
-        return $token;
     }
 }

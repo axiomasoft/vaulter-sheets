@@ -5,11 +5,17 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Tests\Feature;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Artisan;
 use Orchestra\Testbench\Attributes\WithConfig;
+use Packman\Doctor\Contracts\DoctorCheck;
+use Vaulter\Contracts\Routing\RouteLabelSource;
 use Vaulter\Documents\Types\DocumentTypeRegistry;
 use Vaulter\Drive\Facades\Vaulter;
 use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
+use Vaulter\Kernel;
+use Vaulter\Sheets\Doctor\SheetsConfigurationCheck;
+use Vaulter\Sheets\Http\SheetsRouteLabelSource;
 use Vaulter\Sheets\Tests\TestCase;
 use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 use Vaulter\Testing\Fixtures\TestUser;
@@ -22,6 +28,16 @@ final class SpreadsheetActivationTest extends TestCase
     public function test_installed_but_disabled_module_leaves_rich_text_editable(): void
     {
         $this->assertFalse(app(DocumentTypeRegistry::class)->has(SpreadsheetDocumentType::KEY));
+        $this->assertArrayNotHasKey('vaulter-sheets:doctor-runtime', Artisan::all());
+        $this->assertSame([], array_values(array_filter(
+            app(Kernel::class)->extensions()->resolve(DoctorCheck::class),
+            static fn (object $check): bool => $check instanceof SheetsConfigurationCheck,
+        )));
+        $this->assertSame([], array_values(array_filter(
+            app(Kernel::class)->extensions()->resolve(RouteLabelSource::class),
+            static fn (object $source): bool => $source instanceof SheetsRouteLabelSource,
+        )));
+
         $url = $this->documentsUrl();
         $this->postJson($url, ['name' => 'Budget', 'type' => SpreadsheetDocumentType::KEY])
             ->assertUnprocessable()->assertJsonPath('code', 'unknown_document_type');
@@ -32,6 +48,7 @@ final class SpreadsheetActivationTest extends TestCase
     public function test_auto_activation_supports_snapshot_and_rich_text_without_realtime(): void
     {
         $this->assertTrue(app(DocumentTypeRegistry::class)->has(SpreadsheetDocumentType::KEY));
+        $this->assertArrayHasKey('vaulter-sheets:doctor-runtime', Artisan::all());
         $url = $this->documentsUrl();
         $id = $this->postJson($url, ['name' => 'Budget', 'type' => SpreadsheetDocumentType::KEY])
             ->assertCreated()->assertJsonPath('data.presentation.capabilities.collaborative', false)

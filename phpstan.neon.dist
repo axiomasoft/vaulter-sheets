@@ -42,6 +42,11 @@ parameters:
             allowIn:
                 - '*/config/*.php'
 
+    disallowedNamespaces:
+        -
+            class: 'Illuminate\Foundation\Http\Middleware\VerifyCsrfToken'
+            message: 'Use Laravel 13 PreventRequestForgery.'
+
     disallowedConstants:
         -
             constant: CURLOPT_RESOLVE

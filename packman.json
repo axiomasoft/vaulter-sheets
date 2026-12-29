@@ -13,7 +13,36 @@
             "namespace": "Vaulter\\Sheets\\",
             "profile": "laravel-package",
             "layer": "L3",
-            "type": "capability"
+            "type": "capability",
+            "owns": [
+                "Actions",
+                "Configuration",
+                "Console",
+                "Content",
+                "Contracts",
+                "Data",
+                "Doctor",
+                "Events",
+                "Exchange",
+                "Http",
+                "Jobs",
+                "Merge",
+                "Operations",
+                "Projections",
+                "Queries",
+                "Realtime",
+                "Runtime",
+                "Schema",
+                "Support",
+                "Types"
+            ]
         }
-    ]
+    ],
+    "gates": {
+        "strict_ownership": true,
+        "provider_size_limit": 80,
+        "disallow_internal_cross_imports": true,
+        "require_api_manifest": false,
+        "error_urn_prefix": "urn:packman:problem:"
+    }
 }

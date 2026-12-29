@@ -22,6 +22,7 @@ use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Exchange\ExchangeWire;
 use Vaulter\Sheets\Runtime\BoundedHttpStream;
 use Vaulter\Sheets\Runtime\CanonicalJson;
+use Vaulter\Sheets\Runtime\RuntimeEndpointUrl;
 use Vaulter\Sheets\Runtime\RuntimeWire;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Sheets\Runtime\WireException;
@@ -49,11 +50,18 @@ final class DoctorRuntime extends Command
         }
 
         $urlRaw = config('vaulter-sheets.runtime_url');
-        $url = is_string($urlRaw) ? rtrim($urlRaw, '/') : '';
+        $hasUrl = is_string($urlRaw) && $urlRaw !== '';
+        if ($hasUrl) {
+            $url = RuntimeEndpointUrl::normalize($urlRaw);
+            if ($url === null) {
+                $this->error('runtime_unavailable');
 
-        $status = $url !== ''
-            ? $this->checkHttp($url, $limits, $exchangeRuntime)
-            : $this->checkCli($limits, $exchangeRuntime);
+                return self::FAILURE;
+            }
+            $status = $this->checkHttp($url, $limits, $exchangeRuntime);
+        } else {
+            $status = $this->checkCli($limits, $exchangeRuntime);
+        }
         if ($status !== self::SUCCESS) {
             return $status;
         }
@@ -65,11 +73,7 @@ final class DoctorRuntime extends Command
     {
         try {
             $response = Http::withHeaders(['Accept-Encoding' => 'gzip'])
-                ->withOptions([
-                    'allow_redirects' => false,
-                    'decode_content' => false,
-                    'stream' => true,
-                ])
+                ->withOptions(RuntimeEndpointUrl::transportOptions())
                 ->timeout(self::PROBE_TIMEOUT_SECONDS)
                 ->get($url.'/readyz');
             if ($response->status() !== 200) {
@@ -208,24 +212,19 @@ final class DoctorRuntime extends Command
     {
         $enabled = config()->boolean('vaulter.modules.sheets-realtime', false);
         $urlRaw = config('vaulter-sheets.realtime.url');
-        $url = is_string($urlRaw) ? rtrim($urlRaw, '/') : '';
-        if (!$enabled && $url === '') {
+        $hasUrl = is_string($urlRaw) && $urlRaw !== '';
+        if (!$enabled && !$hasUrl) {
             return self::SUCCESS;
         }
-        if ($url === '') {
+        $httpUrl = RuntimeEndpointUrl::normalizeRealtime($urlRaw);
+        if ($httpUrl === null) {
             $this->error('realtime_unavailable');
 
             return self::FAILURE;
         }
 
-        $httpUrl = match (true) {
-            str_starts_with($url, 'ws://') => 'http://'.substr($url, 5),
-            str_starts_with($url, 'wss://') => 'https://'.substr($url, 6),
-            default => $url,
-        };
-
         try {
-            $response = Http::withOptions(['allow_redirects' => false, 'decode_content' => false, 'stream' => true])
+            $response = Http::withOptions(RuntimeEndpointUrl::transportOptions())
                 ->timeout(self::PROBE_TIMEOUT_SECONDS)
                 ->get($httpUrl.'/readyz');
             if ($response->status() !== 200) {

@@ -126,7 +126,9 @@ paths:
             Required for exact_base (structural/sheet commands: insert_row_before, delete_row, insert_column_before,
             delete_column, add_sheet, rename_sheet, delete_sheet) and rebase_cells (set_number, set_text, set_boolean,
             set_formula, set_values, set_format, merge_cells, unmerge_cells, set_freeze). Omit for revalidate_by_id (fill_formula).
+            X-Vaulter-If-Match is accepted as a fallback when If-Match is absent.
           schema: {type: string}
+        - $ref: '#/components/parameters/xVaulterIfMatch'
       requestBody:
         required: true
         content:
@@ -370,6 +372,7 @@ paths:
     parameters:
       - $ref: '#/components/parameters/node'
       - $ref: '#/components/parameters/ifMatch'
+      - $ref: '#/components/parameters/xVaulterIfMatch'
     put:
       operationId: switchWorkbookRealtimeProfile
       requestBody:
@@ -464,7 +467,14 @@ components:
     ifMatch:
       in: header
       name: If-Match
-      required: true
+      description: Strong ETag of the representation being modified. X-Vaulter-If-Match is accepted as a fallback when If-Match is absent.
+      required: false
+      schema: {type: string}
+    xVaulterIfMatch:
+      in: header
+      name: X-Vaulter-If-Match
+      description: Fallback conditional header when a proxy strips If-Match.
+      required: false
       schema: {type: string}
     ownerCredential:
       in: header
@@ -579,6 +589,26 @@ components:
         seq: {type: integer, minimum: 0}
         command_id: {type: string}
         state: {type: string}
+    problem:
+      type: object
+      required: [type, title, status, code, detail, retryable, request_id, errors, meta]
+      properties:
+        type: {type: string, pattern: '^urn:packman:problem:vaulter\.sheets\.'}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        code: {type: string}
+        detail: {type: string}
+        retryable: {enum: [never, after_refetch, with_backoff]}
+        request_id: {type: string}
+        errors: {type: [object, 'null']}
+        meta: {type: object}
   responses:
     unavailable:
       description: Resource unavailable to the caller
+      headers:
+        Cache-Control: {schema: {type: string, example: 'private, no-store'}}
+        X-Vaulter-Api-Version: {schema: {type: string, example: '1'}}
+        X-Request-Id: {schema: {type: string}}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/problem'}

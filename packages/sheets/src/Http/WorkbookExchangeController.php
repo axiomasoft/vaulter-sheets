@@ -21,11 +21,12 @@ final readonly class WorkbookExchangeController
     public function __construct(
         private NodeRequestContext $contexts,
         private WorkbookExchange $exchange,
+        private SheetsProblemResponder $responder,
     ) {}
 
     public function register(Request $request, string $node): JsonResponse
     {
-        return $this->respond(function () use ($request, $node): JsonResponse {
+        return $this->respond($request, function () use ($request, $node): JsonResponse {
             $context = $this->contexts->resolve($request, $node);
             $bytes = $request->getContent();
             if (strlen($bytes) > 256 * 1024) {
@@ -58,7 +59,7 @@ final readonly class WorkbookExchangeController
 
     public function status(Request $request, string $node, string $exchange): JsonResponse
     {
-        return $this->respond(fn (): JsonResponse => response()->json([
+        return $this->respond($request, fn (): JsonResponse => response()->json([
             'data' => $this->exchange->status($this->contexts->resolve($request, $node), $node, $exchange),
         ]));
     }
@@ -71,49 +72,38 @@ final readonly class WorkbookExchangeController
             $stream = $result['stream'];
             $headers = [
                 'Content-Type' => $result['mime'],
-                'Cache-Control' => 'no-store',
+                'Cache-Control' => 'private, no-store',
                 'X-Content-Type-Options' => 'nosniff',
             ];
             if ($result['sha256'] !== '') {
                 $headers['ETag'] = '"'.$result['sha256'].'"';
             }
 
-            return response()->streamDownload(static function () use ($stream): void {
+            return $this->responder->decorate($request, response()->streamDownload(static function () use ($stream): void {
                 try {
                     fpassthru($stream);
                 } finally {
                     fclose($stream);
                 }
-            }, $result['filename'], $headers);
+            }, $result['filename'], $headers));
         } catch (NodeNotFoundException) {
-            return $this->problem(new WorkbookProblem('resource_unavailable', 404));
+            return $this->responder->respond($request, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem $problem) {
-            return $this->problem($problem);
+            return $this->responder->respond($request, $problem);
         }
     }
 
     /**
      * @param Closure(): JsonResponse $call
      */
-    private function respond(Closure $call): JsonResponse
+    private function respond(Request $request, Closure $call): JsonResponse
     {
         try {
-            return $call();
+            return $this->responder->decorate($request, $call());
         } catch (NodeNotFoundException) {
-            return $this->problem(new WorkbookProblem('resource_unavailable', 404));
+            return $this->responder->respond($request, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem $problem) {
-            return $this->problem($problem);
+            return $this->responder->respond($request, $problem);
         }
-    }
-
-    private function problem(WorkbookProblem $problem): JsonResponse
-    {
-        return response()->json([
-            'type' => 'about:blank',
-            'title' => $problem->problem,
-            'code' => $problem->problem,
-            'status' => $problem->status,
-            'detail' => $problem->detail,
-        ], $problem->status, ['Content-Type' => 'application/problem+json']);
     }
 }

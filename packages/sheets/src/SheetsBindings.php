@@ -19,11 +19,13 @@ use Vaulter\Sheets\Contracts\WorkbookSemanticReferenceReader;
 use Vaulter\Sheets\Exchange\HttpWorkbookExchangeRuntime;
 use Vaulter\Sheets\Exchange\LaravelWorkbookProvisioner;
 use Vaulter\Sheets\Exchange\NodeWorkbookExchangeRuntime;
+use Vaulter\Sheets\Http\SheetsProblemResponder;
 use Vaulter\Sheets\Merge\WorkbookMergeOwner;
 use Vaulter\Sheets\Operations\LaravelWorkbookOperations;
 use Vaulter\Sheets\Operations\LaravelWorkbookRecoveryContext;
 use Vaulter\Sheets\Runtime\HttpWorkbookRuntime;
 use Vaulter\Sheets\Runtime\NodeWorkbookRuntime;
+use Vaulter\Sheets\Runtime\RuntimeTokenReader;
 
 final class SheetsBindings implements ModuleBindings
 {
@@ -36,6 +38,8 @@ final class SheetsBindings implements ModuleBindings
         $config->set('queue.connections.sheets-exchange', $config->get('queue.connections.sheets-exchange') ?? [
             'driver' => 'database', 'table' => 'jobs', 'queue' => 'sheets-exchange', 'retry_after' => 90, 'after_commit' => true,
         ]);
+        self::bindScopedDefault($app, SheetsProblemResponder::class, SheetsProblemResponder::class);
+        self::bindScopedDefault($app, RuntimeTokenReader::class, RuntimeTokenReader::class);
         self::bindScopedDefault($app, WorkbookOperations::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookFormulaAddition::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookRangeReader::class, LaravelWorkbookOperations::class);

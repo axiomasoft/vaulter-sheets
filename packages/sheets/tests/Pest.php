@@ -16,5 +16,6 @@ uses(TestCase::class)->in('Feature/WorkbookSemanticReferenceTest.php');
 uses(RealtimeTestCase::class)->in('Feature/WorkbookRealtimeTest.php');
 uses(TestCase::class)->in('Feature/WorkbookExchangeTest.php');
 uses(TestCase::class)->in('Feature/WorkbookReconcileExchangeTest.php');
+uses(TestCase::class)->in('Feature/SheetsHardeningTest.php');
 uses(TestCase::class, RefreshDatabase::class)->in('Feature/SpreadsheetContentTest.php');
 uses(WithoutSheetsTestCase::class, RefreshDatabase::class)->in('Feature/SpreadsheetDisabledTest.php');

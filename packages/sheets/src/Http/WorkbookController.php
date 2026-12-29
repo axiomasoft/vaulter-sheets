@@ -36,11 +36,12 @@ final readonly class WorkbookController
         private WorkbookSemanticReferenceReader $semanticReferences,
         private NodeEditAccess $access,
         private Vaulter $vaulter,
+        private SheetsProblemResponder $responder,
     ) {}
 
     public function show(Request $request, string $node): JsonResponse
     {
-        return $this->respond(function () use ($request, $node): JsonResponse {
+        return $this->respond($request, function () use ($request, $node): JsonResponse {
             $data = $this->workbooks->catalog($this->contexts->resolve($request, $node), $node);
             $etag = is_string($data['etag'] ?? null) ? $data['etag'] : null;
 
@@ -50,7 +51,7 @@ final readonly class WorkbookController
 
     public function commit(Request $request, string $node): JsonResponse
     {
-        return $this->respond(function () use ($request, $node): JsonResponse {
+        return $this->respond($request, function () use ($request, $node): JsonResponse {
             $context = $this->contexts->resolve($request, $node);
             if (!$this->access->canEdit($context, $node)) {
                 throw new WorkbookProblem('resource_unavailable', 404);
@@ -67,7 +68,7 @@ final readonly class WorkbookController
             if (!$body instanceof stdClass) {
                 throw new WorkbookProblem('invalid_command', 422);
             }
-            $command = WorkbookCommand::fromWire($body, $request->header('If-Match'));
+            $command = WorkbookCommand::fromWire($body, $this->responder->ifMatch($request));
 
             return $this->outcome($this->workbooks->commit($context, $node, $command));
         });
@@ -75,14 +76,14 @@ final readonly class WorkbookController
 
     public function status(Request $request, string $node, string $command): JsonResponse
     {
-        return $this->respond(fn (): JsonResponse => $this->outcome(
+        return $this->respond($request, fn (): JsonResponse => $this->outcome(
             $this->workbooks->status($this->contexts->resolve($request, $node), $node, $command),
         ));
     }
 
     public function ranges(Request $request, string $node): JsonResponse
     {
-        $response = $this->respond(function () use ($request, $node): JsonResponse {
+        return $this->respond($request, function () use ($request, $node): JsonResponse {
             $sheet = $request->query('sheet_id');
             $range = $request->query('range');
             $fields = $request->query('fields');
@@ -117,14 +118,11 @@ final readonly class WorkbookController
 
             return response()->json(['data' => $data], headers: ['Vaulter-Workbook-Purpose' => $purpose]);
         });
-        $response->headers->set('Cache-Control', 'private, no-store');
-
-        return $response;
     }
 
     public function references(Request $request, string $node): JsonResponse
     {
-        $response = $this->respond(function () use ($request, $node): JsonResponse {
+        return $this->respond($request, function () use ($request, $node): JsonResponse {
             $tableId = $request->query('table_id');
             $requiredSheet = $request->query('sheet_id');
             $rowsRaw = $request->query('rows');
@@ -180,9 +178,6 @@ final readonly class WorkbookController
 
             return response()->json(['data' => $data], headers: ['Vaulter-Workbook-Purpose' => $purpose]);
         });
-        $response->headers->set('Cache-Control', 'private, no-store');
-
-        return $response;
     }
 
     private function authorizeRange(DriveContext $context, string $node, bool $exporting): void
@@ -229,22 +224,14 @@ final readonly class WorkbookController
     /**
      * @param Closure(): JsonResponse $call
      */
-    private function respond(Closure $call): JsonResponse
+    private function respond(Request $request, Closure $call): JsonResponse
     {
         try {
-            return $call();
+            return $this->responder->decorate($request, $call());
         } catch (NodeNotFoundException) {
-            return $this->problem(new WorkbookProblem('resource_unavailable', 404));
+            return $this->responder->respond($request, new WorkbookProblem('resource_unavailable', 404));
         } catch (WorkbookProblem $problem) {
-            return $this->problem($problem);
+            return $this->responder->respond($request, $problem);
         }
-    }
-
-    private function problem(WorkbookProblem $problem): JsonResponse
-    {
-        return response()->json([
-            'type' => 'about:blank', 'title' => $problem->problem, 'code' => $problem->problem, 'status' => $problem->status,
-            'detail' => $problem->detail,
-        ], $problem->status, ['Content-Type' => 'application/problem+json']);
     }
 }

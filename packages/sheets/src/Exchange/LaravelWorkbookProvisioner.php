@@ -389,9 +389,9 @@ final readonly class LaravelWorkbookProvisioner implements WorkbookProvisioner
                 parent: $parentKey,
             );
             $docState = $this->documents->forContext($target)->content($createdNode->id);
-        } catch (NodeNameConflictException $error) {
+        } catch (NodeNameConflictException) {
             $this->markFailed($provisionId, 'name_conflict', $sourceBlobId);
-            throw new WorkbookProblem('name_conflict', 409, ['reason' => $error->getMessage()]);
+            throw new WorkbookProblem('name_conflict', 409, ['reason' => 'duplicate_name']);
         } catch (PermissionDeniedException|ProfileRestrictionException) {
             $this->markFailed($provisionId, 'permission_denied', $sourceBlobId);
             throw new WorkbookProblem('permission_denied', 403);
