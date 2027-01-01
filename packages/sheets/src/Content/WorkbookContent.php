@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Content;
 
+use Packman\Attributes\Api;
 use stdClass;
 use Vaulter\Documents\Contracts\DocumentContent;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
 
+#[Api]
 final class WorkbookContent implements DocumentContent
 {
     private readonly string $bytes;

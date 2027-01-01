@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Data;
 
+use Packman\Attributes\Api;
 use stdClass;
 use Vaulter\Sheets\Runtime\CanonicalJson;
 
+#[Api]
 final readonly class WorkbookCommand
 {
     private const int MAX_CELLS_PER_COMMAND = 10_000;

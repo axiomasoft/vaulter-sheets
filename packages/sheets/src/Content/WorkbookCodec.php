@@ -7,6 +7,7 @@ namespace Vaulter\Sheets\Content;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Packman\Attributes\Api;
 use stdClass;
 use Vaulter\Documents\Contracts\DocumentContent;
 use Vaulter\Documents\Contracts\ManagedDocumentCodec;
@@ -23,6 +24,7 @@ use Vaulter\Sheets\Runtime\CanonicalJson;
 use Vaulter\Sheets\Runtime\StrictJson;
 use Vaulter\Support\CheckedStream;
 
+#[Api]
 final class WorkbookCodec implements ManagedDocumentCodec
 {
     public const string PROFILE = 'univer-oss-basic-1';

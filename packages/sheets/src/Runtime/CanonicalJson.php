@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Runtime;
 
+use Packman\Attributes\Api;
 use stdClass;
 
+#[Api]
 final class CanonicalJson
 {
     public static function encode(mixed $value): string
