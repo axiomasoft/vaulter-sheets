@@ -2333,12 +2333,14 @@
             "extends": [],
             "implements": [
                 "Packman\\Plugins\\Contracts\\Registry\\ExtensionPlugin",
+                "Packman\\Extensions\\Contracts\\Runtime\\WithDiagnostics",
                 "Vaulter\\Modules\\WithModuleRuntime",
                 "Packman\\Extensions\\Contracts\\Persistence\\WithSchema",
                 "Packman\\Extensions\\Contracts\\Composition\\WithSlots"
             ],
             "uses": [
-                "Packman\\Extensions\\Concerns\\Composition\\ContributesToSlots"
+                "Packman\\Extensions\\Concerns\\Composition\\ContributesToSlots",
+                "Packman\\Extensions\\Concerns\\Runtime\\ProvidesDiagnostics"
             ],
             "doc": [],
             "methods": {
@@ -2350,6 +2352,16 @@
                     "by_reference": false,
                     "parameters": [],
                     "return": "Vaulter\\Modules\\Activation",
+                    "doc": []
+                },
+                "healthChecks": {
+                    "visibility": "public",
+                    "static": false,
+                    "final": false,
+                    "abstract": false,
+                    "by_reference": false,
+                    "parameters": [],
+                    "return": "array",
                     "doc": []
                 },
                 "id": {
