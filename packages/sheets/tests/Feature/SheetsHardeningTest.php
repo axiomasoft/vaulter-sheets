@@ -46,7 +46,8 @@ it('emits RFC 9457 problem envelopes, cache/version/request-id headers, and supp
     expect($show->headers->get('X-Vaulter-Api-Version'))->toBe('1')
         ->and($show->headers->get('X-Request-Id'))->toBe('sheets-req-001')
         ->and((string) $show->headers->get('Cache-Control'))->toContain('private')
-        ->and((string) $show->headers->get('Cache-Control'))->toContain('no-store');
+        ->and((string) $show->headers->get('Cache-Control'))->toContain('no-cache')
+        ->and((string) $show->headers->get('Cache-Control'))->toContain('no-transform');
 
     $etag = (string) $show->headers->get('ETag');
     $generation = (int) $show->json('data.marker.generation');
