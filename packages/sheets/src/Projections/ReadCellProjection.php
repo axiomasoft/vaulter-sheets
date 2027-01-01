@@ -6,10 +6,13 @@ namespace Vaulter\Sheets\Projections;
 
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\Query\JoinClause;
 use stdClass;
 use Vaulter\Database\VaulterDatabase;
+use Vaulter\Drive\Enums\DriveStatus;
 use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Content\WorkbookCodec;
+use Vaulter\Sheets\Contracts\WorkbookCatalogReader;
 use Vaulter\Sheets\Data\WorkbookMarker;
 use Vaulter\Sheets\Data\WorkbookProblem;
 use Vaulter\Sheets\Runtime\StrictJson;
@@ -18,6 +21,8 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
 /**
  * @phpstan-type ProjectionHead array{id: string, marker: WorkbookMarker, protocol: ?string}
  * @phpstan-type Rectangle array{int, int, int, int}
+ *
+ * @phpstan-import-type CatalogMetadata from WorkbookCatalogReader
  */
 final readonly class ReadCellProjection
 {
@@ -25,23 +30,29 @@ final readonly class ReadCellProjection
 
     public function __construct(private VaulterDatabase $database, private SchemaHelpers $schema) {}
 
-    /** @return ProjectionHead|null */
-    public function ready(string $document): ?array
+    private function readyHeads(): Builder
     {
         $db = $this->database->connection();
-        $head = $db->table($this->schema->table('sheets_projection_heads').' as head')->useWritePdo()
+
+        return $db->table($this->schema->table('sheets_projection_heads').' as head')->useWritePdo()
             ->join($this->schema->table('sheets_projection_builds').' as build', 'build.id', '=', 'head.build_id')
             ->join($this->schema->table('documents').' as document', 'document.id', '=', 'head.document_id')
             ->join($this->schema->table('document_payloads').' as payload', 'payload.document_id', '=', 'document.id')
             ->leftJoin($this->schema->table('document_sync_states').' as sync_state', 'sync_state.document_id', '=', 'document.id')
-            ->where('head.document_id', $document)->where('build.state', 'ready')
+            ->where('build.state', 'ready')
             ->where('build.projector_version', self::VERSION)->where('build.profile_id', WorkbookCodec::PROFILE)
             ->where('document.type', SpreadsheetDocumentType::KEY)->where('document.schema_version', 2)
             ->whereColumn('build.generation', 'document.collab_epoch')
             ->whereColumn('build.source_position', 'document.state_version')
             ->whereColumn('build.source_sha256', 'payload.content_hash')
             ->whereColumn('build.calculated_position', 'build.source_position')
-            ->whereNull('sync_state.pending_generation')->whereNotNull('build.snapshot')
+            ->whereNull('sync_state.pending_generation');
+    }
+
+    /** @return ProjectionHead|null */
+    public function ready(string $document): ?array
+    {
+        $head = $this->readyHeads()->where('head.document_id', $document)->whereNotNull('build.snapshot')
             ->first(['build.id', 'build.generation', 'build.source_position', 'build.source_sha256', 'sync_state.collab_protocol']);
         if ($head === null || !is_string($head->id) || !is_numeric($head->generation)
             || !is_numeric($head->source_position) || !is_string($head->source_sha256)) {
@@ -53,6 +64,63 @@ final readonly class ReadCellProjection
             'marker' => new WorkbookMarker((int) $head->generation, (int) $head->source_position, $head->source_sha256),
             'protocol' => is_string($head->collab_protocol) ? $head->collab_protocol : null,
         ];
+    }
+
+    /**
+     * Read marker and metadata in one statement so a concurrent head swap cannot
+     * mix builds. Only the displayed text at each bound header coordinate is needed.
+     *
+     * @param  non-empty-list<array-key>         $nodes Authorized node IDs
+     * @return array<array-key, CatalogMetadata>
+     */
+    public function catalogs(array $nodes): array
+    {
+        $rows = $this->readyHeads()->whereIn('document.node_id', $nodes)
+            ->join($this->schema->table('nodes').' as node', 'node.id', '=', 'document.node_id')
+            ->join($this->schema->table('drives').' as drive', 'drive.id', '=', 'node.drive_id')
+            ->whereNull('node.trashed_at')->whereIn('drive.status', [DriveStatus::Active->value, DriveStatus::Archived->value])
+            ->join($this->schema->table('sheets_projection_sheets').' as sheet', 'sheet.build_id', '=', 'build.id')
+            ->leftJoin($this->schema->table('sheets_projection_tables').' as tbl', static function (JoinClause $join): void {
+                $join->on('tbl.build_id', '=', 'sheet.build_id')->on('tbl.sheet_id', '=', 'sheet.sheet_id');
+            })
+            ->leftJoin($this->schema->table('sheets_projection_columns').' as col', static function (JoinClause $join): void {
+                $join->on('col.build_id', '=', 'tbl.build_id')->on('col.table_id', '=', 'tbl.table_id');
+            })
+            ->leftJoin($this->schema->table('sheets_projection_cells').' as header', static function (JoinClause $join): void {
+                $join->on('header.build_id', '=', 'tbl.build_id')->on('header.sheet_id', '=', 'tbl.sheet_id')
+                    ->on('header.row_no', '=', 'tbl.header_row')->on('header.column_no', '=', 'col.column_no');
+            })
+            ->select(['document.node_id', 'build.generation', 'build.source_position', 'build.source_sha256',
+                'sheet.sheet_id', 'tbl.table_id', 'col.column_id'])
+            ->selectRaw('substr(sheet.title, 1, 255) as title, substr(header.display_text, 1, 255) as header_text')
+            ->orderBy('document.node_id')->orderBy('sheet.ordinal')->orderBy('tbl.table_id')->orderBy('col.column_no')
+            ->limit(10_001)->get();
+        if ($rows->count() > 10_000) {
+            throw new WorkbookProblem('limit_exceeded', 413);
+        }
+
+        $catalogs = [];
+        foreach ($rows as $row) {
+            if ((!is_string($row->node_id) && !is_int($row->node_id)) || !is_string($row->sheet_id) || !is_string($row->title)
+                || !is_numeric($row->generation) || !is_numeric($row->source_position) || !is_string($row->source_sha256)) {
+                continue;
+            }
+            $node = $row->node_id;
+            $catalogs[$node] ??= [
+                'marker' => new WorkbookMarker((int) $row->generation, (int) $row->source_position, $row->source_sha256),
+                'sheets' => [], 'tables' => [],
+            ];
+            $catalogs[$node]['sheets'][$row->sheet_id] = $row->title;
+            if (is_string($row->table_id)) {
+                $catalogs[$node]['tables'][$row->table_id] ??= ['sheet_id' => $row->sheet_id, 'columns' => []];
+                if (is_string($row->column_id)) {
+                    $catalogs[$node]['tables'][$row->table_id]['columns'][$row->column_id] =
+                        is_string($row->header_text) && $row->header_text !== '' ? $row->header_text : $row->column_id;
+                }
+            }
+        }
+
+        return $catalogs;
     }
 
     /**

@@ -8,6 +8,8 @@ use Closure;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Contracts\Foundation\Application;
 use Vaulter\Modules\ModuleBindings;
+use Vaulter\Sheets\Contracts\GuardedWorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookCatalogReader;
 use Vaulter\Sheets\Contracts\WorkbookExchangeRuntime;
 use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
@@ -41,6 +43,8 @@ final class SheetsBindings implements ModuleBindings
         self::bindScopedDefault($app, SheetsProblemResponder::class, SheetsProblemResponder::class);
         self::bindScopedDefault($app, RuntimeTokenReader::class, RuntimeTokenReader::class);
         self::bindScopedDefault($app, WorkbookOperations::class, LaravelWorkbookOperations::class);
+        self::bindScopedDefault($app, GuardedWorkbookOperations::class, LaravelWorkbookOperations::class);
+        self::bindScopedDefault($app, WorkbookCatalogReader::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookFormulaAddition::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookRangeReader::class, LaravelWorkbookOperations::class);
         self::bindScopedDefault($app, WorkbookSemanticReferenceReader::class, LaravelWorkbookOperations::class);

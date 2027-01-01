@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Operations;
 
 use Closure;
+use Illuminate\Contracts\Auth\Access\Authorizable;
+use Illuminate\Database\Connection;
 use Illuminate\Support\Str;
 use stdClass;
 use Vaulter\Documents\Data\Documents\DocumentMetadata;
@@ -15,13 +17,18 @@ use Vaulter\Documents\Exceptions\NotADocumentException;
 use Vaulter\Drive\Enums\Access\Ability;
 use Vaulter\Drive\Exceptions\Access\PermissionDeniedException;
 use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
+use Vaulter\Drive\Exceptions\Nodes\StorageNotFoundException;
 use Vaulter\Drive\Exceptions\Profiles\ProfileRestrictionException;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeEditAccess;
 use Vaulter\Drive\Vaulter;
+use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Actions\CommitWorkbookCommand;
+use Vaulter\Sheets\Actions\WorkbookCommitGuard;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
+use Vaulter\Sheets\Contracts\GuardedWorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookCatalogReader;
 use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
@@ -40,7 +47,7 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
  * @phpstan-import-type ProjectionHead from ReadCellProjection
  * @phpstan-import-type Rectangle from ReadCellProjection
  */
-final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
+final readonly class LaravelWorkbookOperations implements GuardedWorkbookOperations, WorkbookCatalogReader, WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
 {
     private const int MAX_RANGES_PER_READ = 64;
 
@@ -53,7 +60,68 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         private WorkbookExchange $exchange,
         private ReadCellProjection $projections,
         private Vaulter $vaulter,
+        private SchemaHelpers $schema,
     ) {}
+
+    public function catalogMany(Authorizable $actor, array $nodesByDrive): array
+    {
+        $count = 0;
+        foreach ($nodesByDrive as $nodes) {
+            $count += count($nodes);
+            if ($count > 50) {
+                throw new WorkbookProblem('limit_exceeded', 413);
+            }
+        }
+
+        // Keep both Drive authorization passes on the same primary as the projection read.
+        return $this->schema->dbConnection()->usingWritePdo(function (Connection $db) use ($actor, $nodesByDrive): array {
+            $visible = $this->visibleNodes($actor, $nodesByDrive);
+            if ($visible === []) {
+                return [];
+            }
+            $catalogs = $this->projections->catalogs(array_keys($visible));
+            if ($catalogs === []) {
+                return [];
+            }
+
+            // Direct grants can still authorize a node trashed during the projection query.
+            $visible = $this->visibleNodes($actor, $nodesByDrive);
+            $active = $db->table($this->schema->table('nodes'))->whereIn('id', array_keys($catalogs))
+                ->whereNull('trashed_at')->pluck('id', 'id')->all();
+
+            return array_intersect_key($catalogs, $visible, $active);
+        });
+    }
+
+    /**
+     * @param  array<array-key, list<string>> $nodesByDrive
+     * @return array<array-key, true>
+     */
+    private function visibleNodes(Authorizable $actor, array $nodesByDrive): array
+    {
+        $visible = [];
+        foreach ($nodesByDrive as $drive => $nodes) {
+            if ($nodes === []) {
+                continue;
+            }
+            try {
+                $handle = $this->vaulter->findDriveById($drive);
+                if ($handle === null) {
+                    continue;
+                }
+                $abilities = $handle->actingAs($actor)->nodes()->abilitiesMany($nodes);
+            } catch (NodeNotFoundException|StorageNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+                continue;
+            }
+            foreach ($abilities as $node => $access) {
+                if ($access->flags[Ability::View->value] ?? false) {
+                    $visible[$node] = true;
+                }
+            }
+        }
+
+        return $visible;
+    }
 
     /**
      * @return array<string, mixed>
@@ -749,6 +817,16 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
     public function commit(DriveContext $context, string $node, WorkbookCommand $command): array
     {
         return $this->commitCommand->execute($context, $node, $command);
+    }
+
+    public function commitGuarded(DriveContext $context, string $node, WorkbookCommand $command, Connection $connection, Closure $guard): array
+    {
+        return $this->commitCommand->execute($context, $node, $command, new WorkbookCommitGuard($connection, $guard));
+    }
+
+    public function guardedStatus(DriveContext $context, string $node, string $command, ?string $fingerprint = null): array
+    {
+        return $this->commitCommand->status($context, $node, $command, guarded: true, fingerprint: $fingerprint);
     }
 
     /**

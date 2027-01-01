@@ -57,7 +57,9 @@ final readonly class PublishCellProjection implements OutboxConsumer
 
     public function subscribes(EventTypeContract $type): bool
     {
-        return $type === DocumentEventType::DocumentUpdated || $type === DocumentEventType::DocumentRestored;
+        // Creation is outbox-only so an untouched workbook can enter the catalog
+        // without starting the calculator on the document creation request.
+        return in_array($type, [DocumentEventType::DocumentCreated, DocumentEventType::DocumentUpdated, DocumentEventType::DocumentRestored], true);
     }
 
     public function handle(DocumentContentUpdated|DocumentRestored $event): void
