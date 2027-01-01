@@ -42,6 +42,8 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
  */
 final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
 {
+    private const int MAX_RANGES_PER_READ = 64;
+
     public function __construct(
         private DocumentsManager $documents,
         private WorkbookCodec $codec,
@@ -194,15 +196,15 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         }
 
         $marker = self::revisionMarker($state, $revisionId);
-        $cachedHead = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
-        if ($cachedHead !== null) {
-            $ranges = $this->projections->ranges($cachedHead, $sheet, [$range => $bounds], $maxCells);
+        $ranges = $this->readPinned($state->documentId, $marker, function (?array $head) use ($state, $marker, $sheet, $range, $bounds, $maxCells): array {
+            if ($head === null) {
+                return $this->read($marker, $this->codec->snapshot($state->content), $sheet, [$range => $bounds], $maxCells);
+            }
+            $ranges = $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells);
             self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
-        } else {
-            $snapshot = $this->codec->snapshot($state->content);
-            $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-        }
 
+            return $ranges;
+        });
         $this->authorizeDelivery($context, $node);
 
         return ['marker' => $marker, 'ranges' => ReadWorkbookRange::selectFields($ranges, $fields)];
@@ -253,9 +255,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             }
             $marker = self::revisionMarker($state, $revisionId);
             $snapshot = $this->codec->snapshot($state->content);
-            $cached = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
-
-            $resolved = $this->resolveAgainstSnapshot($node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, $cached, $revisionId);
+            $resolved = $this->readPinned($state->documentId, $marker, fn (?array $head): array => $this->resolveAgainstSnapshot(
+                $node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, $head, $revisionId,
+            ));
             $this->authorizeDelivery($context, $node);
 
             return $resolved;
@@ -451,9 +453,15 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             }
         }
 
-        $rawRanges = $cachedHead !== null
-            ? $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols)
-            : $this->read($marker, $snapshot, $sheetId, $ranges);
+        if ($cachedHead !== null) {
+            $rawRanges = $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols);
+        } else {
+            // The selection fits the cell budget, but disjoint rows and columns can exceed one runtime selector.
+            $rawRanges = [];
+            foreach (array_chunk($ranges, self::MAX_RANGES_PER_READ, true) as $batch) {
+                array_push($rawRanges, ...$this->read($marker, $snapshot, $sheetId, $batch));
+            }
+        }
 
         /** @var array<string, stdClass> $cellLookup */
         $cellLookup = [];
@@ -770,7 +778,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
      */
     private function read(WorkbookMarker $marker, stdClass $snapshot, string $sheet, array $ranges, int $limit = 10_000): array
     {
-        if (count($ranges) > 64) {
+        if (count($ranges) > self::MAX_RANGES_PER_READ) {
             throw new WorkbookProblem('limit_exceeded', 413);
         }
         if ($ranges === []) {
@@ -832,6 +840,35 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
     private static function marker(DocumentSnapshot $state): WorkbookMarker
     {
         return new WorkbookMarker($state->epoch, $state->stateVersion, $state->content->contentHash());
+    }
+
+    /**
+     * @template T of array<array-key, mixed>
+     *
+     * @param  Closure(ProjectionHead|null): T $read
+     * @return T
+     */
+    private function readPinned(string $document, WorkbookMarker $marker, Closure $read): array
+    {
+        $lookup = fn (): ?array => $this->projections->findBySnapshot($document, $marker->generation, $marker->position, $marker->sha256);
+        $head = $lookup();
+        if ($head === null) {
+            return $read(null);
+        }
+        try {
+            $result = $read($head);
+        } catch (WorkbookProblem $problem) {
+            $result = $problem;
+        }
+        // GC can remove dimensions or cells mid-read. Only trust results from the same ready build.
+        if (($lookup()['id'] ?? null) !== $head['id']) {
+            return $read(null);
+        }
+        if ($result instanceof WorkbookProblem) {
+            throw $result;
+        }
+
+        return $result;
     }
 
     /**

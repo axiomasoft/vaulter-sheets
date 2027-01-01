@@ -9,6 +9,8 @@ use Vaulter\Sheets\Runtime\CanonicalJson;
 
 final readonly class WorkbookCommand
 {
+    private const int MAX_CELLS_PER_COMMAND = 10_000;
+
     /** @var list<stdClass> */
     public array $commands;
 
@@ -55,6 +57,19 @@ final readonly class WorkbookCommand
             $normalized[] = $command;
         }
         $this->commands = $normalized;
+    }
+
+    /** Previously admitted intents must still decode and fingerprint for receipt lookup and recovery. */
+    public function assertExecutable(): void
+    {
+        foreach ($this->commands as $command) {
+            if ($command->kind === 'merge_cells' && $this->policy !== 'exact_base') {
+                throw new WorkbookProblem('invalid_command', 422);
+            }
+            if ($command->kind === 'fill_formula' && is_array($command->row_ids) && count($command->row_ids) > self::MAX_CELLS_PER_COMMAND) {
+                throw new WorkbookProblem('limit_exceeded', 413);
+            }
+        }
     }
 
     private static function validCommand(stdClass $command): bool

@@ -113,7 +113,7 @@ function typedMutation(id: string, params: Record<string, unknown>, view: Workbo
                 sheet_id: sheet, start_row: r.startRow + 1, start_column: r.startColumn + 1, end_row: r.endRow + 1, end_column: r.endColumn + 1,
             });
         }
-        return commands.length ? {policy: 'rebase_cells', commands} : null;
+        return commands.length ? {policy: id === AddWorksheetMergeMutation.id ? 'exact_base' : 'rebase_cells', commands} : null;
     }
     if (id === SetNumfmtMutation.id && record(params.values) && record(params.refMap)) {
         const commands: Command[] = [];
@@ -409,7 +409,8 @@ export function connectNativeWorkbook(
         if (observes(command.type, flags) && record(command.params) && command.params.unitId === view.unitId) {
             // The displayed coordinates and the client's ETag must refer to the same render.
             if (renderedPending !== pendingView || last !== client.state) throw new CanceledError();
-            if (previewedStructure) {
+            // A merge must use the ETag of the confirmed view, which pending writes can still advance.
+            if (previewedStructure || (command.id === AddWorksheetMergeMutation.id && pendingView.length > 0)) {
                 view.onUnsupportedMutation?.(command.id);
                 throw new CanceledError();
             }

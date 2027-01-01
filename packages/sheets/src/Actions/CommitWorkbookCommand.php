@@ -80,6 +80,7 @@ final readonly class CommitWorkbookCommand
 
                 return [$prevId, null];
             }
+            $command->assertExecutable();
             $this->assertWritable($state);
             $id = (string) Str::uuid7();
             $this->records($db)->insert($scope + [
@@ -107,6 +108,8 @@ final readonly class CommitWorkbookCommand
             $base = $this->documents->forContext($context)->content($node);
             $baseMarker = new WorkbookMarker($base->epoch, $base->stateVersion, $base->content->contentHash());
             try {
+                // A reclaimed lease may predate the current rules. Finalize any rejection under this worker's token.
+                $command->assertExecutable();
                 $this->assertBase($base->documentId, $node, $baseMarker, $command);
                 $workbook = $this->codec->snapshot($base->content);
                 if ($command->policy === 'revalidate_by_id') {

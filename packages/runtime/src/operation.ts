@@ -299,7 +299,15 @@ function parseFormulaExpression(raw: Json | undefined, path: Path): FormulaExpre
     throw new WireError('unsupported_command', `expression ${op} is not in profile`);
 }
 
-function command(value: Json, index: number): Command {
+function maxCellsPerCommand(limits?: Partial<Limits>): number {
+    return Math.min(limits?.max_cells_per_command ?? DEFAULT_LIMITS.max_cells_per_command, DEFAULT_LIMITS.max_cells_per_command);
+}
+
+function assertCellBudget(cells: number, limit: number): void {
+    if (cells > limit) throw new WireError('limit_exceeded', `${cells} cells exceed ${limit}`);
+}
+
+function command(value: Json, index: number, maxCells: number): Command {
     const path = `commands[${index}]`;
     const raw = object(value, path);
     const kind = string(raw.kind, `${path}.kind`);
@@ -492,7 +500,9 @@ function command(value: Json, index: number): Command {
             only(raw, ['kind', 'sheet_id', 'table_id', 'scope', 'row_ids', 'destination_column_id', 'expression', 'expected_destination', 'expected_inputs'], path);
             if (raw.scope !== 'fixed_members' && raw.scope !== 'current_rows') throw new WireError('invalid_message', `${path}.scope`);
             const expression = parseFormulaExpression(raw.expression, `${path}.expression`);
-            const rowIds = array(raw.row_ids, `${path}.row_ids`).map(id => string(id, 'row_id'));
+            const rows = array(raw.row_ids, `${path}.row_ids`);
+            assertCellBudget(rows.length, maxCells);
+            const rowIds = rows.map(id => string(id, 'row_id'));
             const expected = array(raw.expected_destination, `${path}.expected_destination`).map((v, i) => content(v, `${path}.expected_destination[${i}]`));
             if (rowIds.length === 0 || new Set(rowIds).size !== rowIds.length || expected.length !== rowIds.length) {
                 throw new WireError('invalid_message', `${path}.row_ids must be unique, non-empty and match expected_destination`);
@@ -566,7 +576,8 @@ export function decodeRequest(value: Json): Request {
         if (commands.length === 0) throw new WireError('invalid_message', 'apply needs at least one command');
         const max = Math.min(limits.max_commands ?? DEFAULT_LIMITS.max_commands, DEFAULT_LIMITS.max_commands);
         if (commands.length > max) throw new WireError('limit_exceeded', `${commands.length} commands exceed ${max}`);
-        return {...common, operation: 'apply', commands: commands.map(command), limits};
+        const maxCells = maxCellsPerCommand(limits);
+        return {...common, operation: 'apply', commands: commands.map((item, index) => command(item, index, maxCells)), limits};
     }
     if (raw.operation === 'read' || raw.operation === 'recalculate') {
         only(raw, ['version', 'request_id', 'operation', 'base', 'profile_id', 'workbook', 'selector', 'limits', 'ironcalc_verify'], 'message');
@@ -686,8 +697,7 @@ async function applyCommand(session: UniverWorkbookSession, bindings: TableBindi
             return;
         }
         case 'set_values': {
-            const cells = cmd.values.length * cmd.values[0].length;
-            if (cells > limits.max_cells_per_command) throw new WireError('limit_exceeded', `${cells} cells exceed ${limits.max_cells_per_command}`);
+            assertCellBudget(cmd.values.length * cmd.values[0].length, limits.max_cells_per_command);
             // The whole rectangle is checked before the first write.
             cmd.expected.forEach((row, i) => row.forEach((expected, j) => requireContent(session, cmd.sheet_id, {row: cmd.row + i, column: cmd.column + j}, expected)));
             if (cmd.values.every((row, i) => row.every((value, j) => sameContent(cmd.expected[i][j], value)))) return;
@@ -790,6 +800,7 @@ async function applyCommand(session: UniverWorkbookSession, bindings: TableBindi
             return;
         }
         case 'fill_formula': {
+            assertCellBudget(cmd.row_ids.length, limits.max_cells_per_command);
             const table = bindings.table(cmd.sheet_id, cmd.table_id);
             if (cmd.scope === 'current_rows') {
                 const current = bindings.members(table);
@@ -1122,7 +1133,7 @@ export async function runOperation(
     const ironcalcVerify = process.env.SHEETS_ENGINE_IRONCALC_VERIFY === '1' || request.ironcalc_verify === true;
     const limits: Limits = {
         max_commands: Math.min(request.limits?.max_commands ?? DEFAULT_LIMITS.max_commands, DEFAULT_LIMITS.max_commands),
-        max_cells_per_command: Math.min(request.limits?.max_cells_per_command ?? DEFAULT_LIMITS.max_cells_per_command, DEFAULT_LIMITS.max_cells_per_command),
+        max_cells_per_command: maxCellsPerCommand(request.limits),
         calculation_timeout_ms: Math.min(request.limits?.calculation_timeout_ms ?? DEFAULT_LIMITS.calculation_timeout_ms, DEFAULT_LIMITS.calculation_timeout_ms),
     };
     if (request.profile_id !== profile.id || canonicalize(request.workbook.profile) !== canonicalize(profile)) {

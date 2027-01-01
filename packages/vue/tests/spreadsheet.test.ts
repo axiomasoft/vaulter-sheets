@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { h } from 'vue'
 import type { Node, NodeAbilities } from '@vaulter/vue'
 import { SPREADSHEET_VIEWER_KEY, VaulterSpreadsheet, type ExchangeJob, type OpenedWorkbook, type WorkbooksClient } from '../src/index'
+import { useWorkbook } from '../src/composables/useWorkbook'
 import {
   cellCommands,
   clipboardValues,
@@ -133,6 +134,15 @@ describe('VaulterSpreadsheet', () => {
     expect(workbooks.open).toHaveBeenCalledTimes(1)
     expect(wrapper.emitted('save')).toEqual([[contiguous]])
     wrapper.unmount()
+  })
+
+  it('requires the observed base for a batch containing a merge', async () => {
+    const workbooks = client()
+    workbooks.open.mockResolvedValue({...snapshot, commands: [...snapshot.commands, 'merge_cells']})
+    const workbook = useWorkbook('20', workbooks)
+    await workbook.load()
+    await workbook.submit([command, {kind: 'merge_cells', sheet_id: 'detail', start_row: 1, start_column: 1, end_row: 1, end_column: 2}])
+    expect(workbooks.submit).toHaveBeenCalledWith('20', expect.objectContaining({policy: 'exact_base'}), snapshot.etag)
   })
 
   it('keeps the editor mounted for local and compatible remote updates, and remounts on format change', async () => {
