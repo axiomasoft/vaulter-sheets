@@ -139,6 +139,7 @@ final class RecoverWorkbookJobs extends Command
 
             if ($recovery) {
                 $commandIds = (clone $ledger)->where('state', 'running')
+                    ->whereJsonDoesntContainKey('intent->guarded')
                     ->where(static function (Builder $q) use ($now): void {
                         $q->whereNull('lease_until')->orWhere('lease_until', '<=', $now);
                     })

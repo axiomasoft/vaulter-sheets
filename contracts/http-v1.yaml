@@ -123,9 +123,10 @@ paths:
         - in: header
           name: If-Match
           description: >-
-            Required for exact_base (structural/sheet commands: insert_row_before, delete_row, insert_column_before,
-            delete_column, add_sheet, rename_sheet, delete_sheet) and rebase_cells (set_number, set_text, set_boolean,
-            set_formula, set_values, set_format, merge_cells, unmerge_cells, set_freeze). Omit for revalidate_by_id (fill_formula).
+            Required for exact_base (insert_row_before, delete_row, insert_column_before, delete_column, add_sheet,
+            rename_sheet, delete_sheet, merge_cells, define_table, append_table_row, sort_table) and rebase_cells
+            (set_number, set_text, set_boolean, set_formula, set_values, set_format, unmerge_cells, set_freeze).
+            Omit for revalidate_by_id (fill_formula).
             X-Vaulter-If-Match is accepted as a fallback when If-Match is absent.
           schema: {type: string}
         - $ref: '#/components/parameters/xVaulterIfMatch'

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Operations;
 
 use Closure;
+use Illuminate\Contracts\Auth\Access\Authorizable;
+use Illuminate\Database\Connection;
 use Illuminate\Support\Str;
 use stdClass;
 use Vaulter\Documents\Data\Documents\DocumentMetadata;
@@ -15,13 +17,18 @@ use Vaulter\Documents\Exceptions\NotADocumentException;
 use Vaulter\Drive\Enums\Access\Ability;
 use Vaulter\Drive\Exceptions\Access\PermissionDeniedException;
 use Vaulter\Drive\Exceptions\Nodes\NodeNotFoundException;
+use Vaulter\Drive\Exceptions\Nodes\StorageNotFoundException;
 use Vaulter\Drive\Exceptions\Profiles\ProfileRestrictionException;
 use Vaulter\Drive\Operations\DriveContext;
 use Vaulter\Drive\Operations\NodeEditAccess;
 use Vaulter\Drive\Vaulter;
+use Vaulter\Schema\SchemaHelpers;
 use Vaulter\Sheets\Actions\CommitWorkbookCommand;
+use Vaulter\Sheets\Actions\WorkbookCommitGuard;
 use Vaulter\Sheets\Content\WorkbookCodec;
 use Vaulter\Sheets\Content\WorkbookContent;
+use Vaulter\Sheets\Contracts\GuardedWorkbookOperations;
+use Vaulter\Sheets\Contracts\WorkbookCatalogReader;
 use Vaulter\Sheets\Contracts\WorkbookFormulaAddition;
 use Vaulter\Sheets\Contracts\WorkbookOperations;
 use Vaulter\Sheets\Contracts\WorkbookRangeReader;
@@ -40,8 +47,10 @@ use Vaulter\Sheets\Types\SpreadsheetDocumentType;
  * @phpstan-import-type ProjectionHead from ReadCellProjection
  * @phpstan-import-type Rectangle from ReadCellProjection
  */
-final readonly class LaravelWorkbookOperations implements WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
+final readonly class LaravelWorkbookOperations implements GuardedWorkbookOperations, WorkbookCatalogReader, WorkbookFormulaAddition, WorkbookOperations, WorkbookRangeReader, WorkbookSemanticReferenceReader
 {
+    private const int MAX_RANGES_PER_READ = 64;
+
     public function __construct(
         private DocumentsManager $documents,
         private WorkbookCodec $codec,
@@ -51,7 +60,68 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         private WorkbookExchange $exchange,
         private ReadCellProjection $projections,
         private Vaulter $vaulter,
+        private SchemaHelpers $schema,
     ) {}
+
+    public function catalogMany(Authorizable $actor, array $nodesByDrive): array
+    {
+        $count = 0;
+        foreach ($nodesByDrive as $nodes) {
+            $count += count($nodes);
+            if ($count > 50) {
+                throw new WorkbookProblem('limit_exceeded', 413);
+            }
+        }
+
+        // Keep both Drive authorization passes on the same primary as the projection read.
+        return $this->schema->dbConnection()->usingWritePdo(function (Connection $db) use ($actor, $nodesByDrive): array {
+            $visible = $this->visibleNodes($actor, $nodesByDrive);
+            if ($visible === []) {
+                return [];
+            }
+            $catalogs = $this->projections->catalogs(array_keys($visible));
+            if ($catalogs === []) {
+                return [];
+            }
+
+            // Direct grants can still authorize a node trashed during the projection query.
+            $visible = $this->visibleNodes($actor, $nodesByDrive);
+            $active = $db->table($this->schema->table('nodes'))->whereIn('id', array_keys($catalogs))
+                ->whereNull('trashed_at')->pluck('id', 'id')->all();
+
+            return array_intersect_key($catalogs, $visible, $active);
+        });
+    }
+
+    /**
+     * @param  array<array-key, list<string>> $nodesByDrive
+     * @return array<array-key, true>
+     */
+    private function visibleNodes(Authorizable $actor, array $nodesByDrive): array
+    {
+        $visible = [];
+        foreach ($nodesByDrive as $drive => $nodes) {
+            if ($nodes === []) {
+                continue;
+            }
+            try {
+                $handle = $this->vaulter->findDriveById($drive);
+                if ($handle === null) {
+                    continue;
+                }
+                $abilities = $handle->actingAs($actor)->nodes()->abilitiesMany($nodes);
+            } catch (NodeNotFoundException|StorageNotFoundException|PermissionDeniedException|ProfileRestrictionException) {
+                continue;
+            }
+            foreach ($abilities as $node => $access) {
+                if ($access->flags[Ability::View->value] ?? false) {
+                    $visible[$node] = true;
+                }
+            }
+        }
+
+        return $visible;
+    }
 
     /**
      * @return array<string, mixed>
@@ -194,15 +264,15 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         }
 
         $marker = self::revisionMarker($state, $revisionId);
-        $cachedHead = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
-        if ($cachedHead !== null) {
-            $ranges = $this->projections->ranges($cachedHead, $sheet, [$range => $bounds], $maxCells);
+        $ranges = $this->readPinned($state->documentId, $marker, function (?array $head) use ($state, $marker, $sheet, $range, $bounds, $maxCells): array {
+            if ($head === null) {
+                return $this->read($marker, $this->codec->snapshot($state->content), $sheet, [$range => $bounds], $maxCells);
+            }
+            $ranges = $this->projections->ranges($head, $sheet, [$range => $bounds], $maxCells);
             self::validateRangeReadback($ranges, $sheet, $range, $bounds, $marker->position);
-        } else {
-            $snapshot = $this->codec->snapshot($state->content);
-            $ranges = $this->read($marker, $snapshot, $sheet, [$range => $bounds], $maxCells);
-        }
 
+            return $ranges;
+        });
         $this->authorizeDelivery($context, $node);
 
         return ['marker' => $marker, 'ranges' => ReadWorkbookRange::selectFields($ranges, $fields)];
@@ -253,9 +323,9 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             }
             $marker = self::revisionMarker($state, $revisionId);
             $snapshot = $this->codec->snapshot($state->content);
-            $cached = $this->projections->findBySnapshot($state->documentId, $marker->generation, $marker->position, $marker->sha256);
-
-            $resolved = $this->resolveAgainstSnapshot($node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, $cached, $revisionId);
+            $resolved = $this->readPinned($state->documentId, $marker, fn (?array $head): array => $this->resolveAgainstSnapshot(
+                $node, $tableId, $rowIds, $columnIds, $effectiveFields, $marker, $snapshot, $head, $revisionId,
+            ));
             $this->authorizeDelivery($context, $node);
 
             return $resolved;
@@ -451,9 +521,15 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
             }
         }
 
-        $rawRanges = $cachedHead !== null
-            ? $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols)
-            : $this->read($marker, $snapshot, $sheetId, $ranges);
+        if ($cachedHead !== null) {
+            $rawRanges = $this->projections->ranges($cachedHead, $sheetId, $ranges, 10_000, $uniqueRows, $uniqueCols);
+        } else {
+            // The selection fits the cell budget, but disjoint rows and columns can exceed one runtime selector.
+            $rawRanges = [];
+            foreach (array_chunk($ranges, self::MAX_RANGES_PER_READ, true) as $batch) {
+                array_push($rawRanges, ...$this->read($marker, $snapshot, $sheetId, $batch));
+            }
+        }
 
         /** @var array<string, stdClass> $cellLookup */
         $cellLookup = [];
@@ -743,6 +819,16 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
         return $this->commitCommand->execute($context, $node, $command);
     }
 
+    public function commitGuarded(DriveContext $context, string $node, WorkbookCommand $command, Connection $connection, Closure $guard): array
+    {
+        return $this->commitCommand->execute($context, $node, $command, new WorkbookCommitGuard($connection, $guard));
+    }
+
+    public function guardedStatus(DriveContext $context, string $node, string $command, ?string $fingerprint = null): array
+    {
+        return $this->commitCommand->status($context, $node, $command, guarded: true, fingerprint: $fingerprint);
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -770,7 +856,7 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
      */
     private function read(WorkbookMarker $marker, stdClass $snapshot, string $sheet, array $ranges, int $limit = 10_000): array
     {
-        if (count($ranges) > 64) {
+        if (count($ranges) > self::MAX_RANGES_PER_READ) {
             throw new WorkbookProblem('limit_exceeded', 413);
         }
         if ($ranges === []) {
@@ -832,6 +918,35 @@ final readonly class LaravelWorkbookOperations implements WorkbookFormulaAdditio
     private static function marker(DocumentSnapshot $state): WorkbookMarker
     {
         return new WorkbookMarker($state->epoch, $state->stateVersion, $state->content->contentHash());
+    }
+
+    /**
+     * @template T of array<array-key, mixed>
+     *
+     * @param  Closure(ProjectionHead|null): T $read
+     * @return T
+     */
+    private function readPinned(string $document, WorkbookMarker $marker, Closure $read): array
+    {
+        $lookup = fn (): ?array => $this->projections->findBySnapshot($document, $marker->generation, $marker->position, $marker->sha256);
+        $head = $lookup();
+        if ($head === null) {
+            return $read(null);
+        }
+        try {
+            $result = $read($head);
+        } catch (WorkbookProblem $problem) {
+            $result = $problem;
+        }
+        // GC can remove dimensions or cells mid-read. Only trust results from the same ready build.
+        if (($lookup()['id'] ?? null) !== $head['id']) {
+            return $read(null);
+        }
+        if ($result instanceof WorkbookProblem) {
+            throw $result;
+        }
+
+        return $result;
     }
 
     /**

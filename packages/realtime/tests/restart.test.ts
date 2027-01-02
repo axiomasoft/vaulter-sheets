@@ -179,16 +179,17 @@ async function nativeRoom(t: TestContext) {
     await waitFor(() => replacements > 0);
     return {
         progress, ack(seq: number) {
-            socket.send(JSON.stringify({type: 'ack', receipt: {command_id: messages[0].intent.command_id, seq}}));
+            socket.send(JSON.stringify({type: 'ack', receipt: {command_id: messages.at(-1)!.intent.command_id, seq}}));
         },
         messages, client: binding.client, conflicts: () => conflicts, recovered: () => recovered,
         displayed: () => displayed,
-        edit(row: number, value: number) {
-            const mutation = {id: SetRangeValuesMutation.id, type: CommandType.MUTATION, params: {
-                unitId: 'budget-probe', subUnitId: 'detail', cellValue: {[row]: {2: {v: value, t: 2}}},
-            }};
+        mutate(id: string, params: object) {
+            const mutation = {id, type: CommandType.MUTATION, params: {unitId: 'budget-probe', subUnitId: 'detail', ...params}};
             before(mutation);
             after(mutation);
+        },
+        edit(row: number, value: number) {
+            this.mutate(SetRangeValuesMutation.id, {cellValue: {[row]: {2: {v: value, t: 2}}}});
         },
         openDraft(row: number) { editLocation.row = row; draftOpen = true; },
         commitDraft(value: number) {
@@ -196,12 +197,12 @@ async function nativeRoom(t: TestContext) {
         },
         draftOpen: () => draftOpen,
         location: () => [editLocation.row, editLocation.column],
-        async delta(commands: WorkbookDeltaUpdate['commands']) {
+        async delta(commands: WorkbookDeltaUpdate['commands'], delta: WorkbookDeltaUpdate['delta'] = {}) {
             const from = state.seq;
             state = {...state, seq: from + 1, etag: `"9.2.${10 + from}"`};
             socket.send(JSON.stringify({type: 'state', delta: {
                 generation: state.generation, from_seq: from, seq: state.seq, etag: state.etag,
-                marker, insertions: [], updates: [{seq: state.seq, update_id: 'structural', commands, delta: {}}],
+                marker, insertions: [], updates: [{seq: state.seq, update_id: 'structural', commands, delta}],
             }}));
             await waitFor(() => binding.client.state?.seq === state.seq);
         },
@@ -510,68 +511,40 @@ test('re-checks every peer with its own token and drops a revoked one, not only 
     assert.equal(first.closeCode(), null, 'the peer whose token is still valid stays');
 });
 
-test('captures format, freeze, and merge mutations in connectNativeWorkbook', {timeout: 5000}, async t => {
-    const peer = new WebSocketServer({port: 0, host: '127.0.0.1'});
-    await once(peer, 'listening');
-    const address = peer.address();
-    assert.ok(address && typeof address !== 'string');
-    const intents: {commands: unknown[]; policy: string}[] = [];
-    peer.on('connection', socket => socket.on('message', bytes => {
-        const message = JSON.parse(bytes.toString());
-        if (message.type === 'open') socket.send(JSON.stringify({type: 'state', state: initial}));
-        else if (message.type === 'intent') intents.push(message.intent);
-    }));
-    let before: CommandListener | undefined;
-    let after: CommandListener | undefined;
-    let readyResolve!: () => void;
-    const ready = new Promise<void>(resolve => { readyResolve = resolve; });
-    const binding = connectNativeWorkbook({
-        unitId: 'wb',
-        commands: {
-            beforeCommandExecuted(l) { before = l; return {dispose() {}}; },
-            onCommandExecuted(l) { after = l; return {dispose() {}}; },
-            async executeCommand() { return true; },
-        },
-        readCell: () => null,
-        replace() { readyResolve(); },
-    }, {session: async () => ({endpoint: `ws://127.0.0.1:${address.port}`, token: 'fixture', generation: 2, mode: 'write'})});
-    t.after(() => {
-        binding.dispose();
-        for (const client of peer.clients) client.terminate();
-        peer.close();
-    });
-    await ready;
-    await new Promise<void>(resolve => setImmediate(resolve));
-    await new Promise<void>(resolve => setImmediate(resolve));
-
-    const mutations = [
-        {id: SetRangeValuesMutation.id, type: CommandType.MUTATION, params: {unitId: 'wb', subUnitId: 'detail', cellValue: {1: {1: {s: {bl: 1}}}}}},
-        {id: SetFrozenMutation.id, type: CommandType.MUTATION, params: {unitId: 'wb', subUnitId: 'detail', startRow: 1, startColumn: 0, ySplit: 1, xSplit: 0}},
-        {id: AddWorksheetMergeMutation.id, type: CommandType.MUTATION, params: {unitId: 'wb', subUnitId: 'detail', ranges: [{startRow: 0, startColumn: 0, endRow: 0, endColumn: 1}]}},
-    ];
-    // The room client keeps one intent in flight until the peer acknowledges it, so the wire shows only
-    // the first intent; the translated commands are read where the adapter submits them. Each submit
-    // re-renders the pending view and the adapter cancels a mutation that arrives before that render
-    // lands, so the mutations are applied one settled render at a time.
-    const submitted: unknown[] = [];
-    const submit = binding.client.submit.bind(binding.client);
-    binding.client.submit = (...args: Parameters<typeof submit>) => {
-        submitted.push(args[0]);
-        return submit(...args);
-    };
-    for (const [index, m] of mutations.entries()) {
-        before?.(m);
-        after?.(m);
-        await waitFor(() => submitted.length === index + 1);
-        await new Promise<void>(resolve => setImmediate(resolve));
+test('waits for local edits before capturing a native merge against the confirmed ETag', {timeout: 5000}, async t => {
+    const room = await nativeRoom(t);
+    const ranges = [{startRow: 0, startColumn: 0, endRow: 0, endColumn: 1}];
+    const merge = () => room.mutate(AddWorksheetMergeMutation.id, {ranges});
+    async function confirm(seq: number, delta: WorkbookDeltaUpdate['delta'] = {}) {
+        await waitFor(() => room.messages.length === seq);
+        const message = room.messages[seq - 1];
+        assert.equal(message.if_match, room.client.state?.etag);
+        room.ack(seq);
+        await room.delta(message.intent.commands, delta);
+        assert.deepEqual(room.progress.at(-1), [seq, 0]);
     }
-    await waitFor(() => intents.length === 1);
-    assert.deepEqual(submitted, [
+
+    room.mutate(SetRangeValuesMutation.id, {cellValue: {1: {1: {s: {bl: 1}}}}});
+    await confirm(1);
+    room.mutate(SetFrozenMutation.id, {startRow: 1, startColumn: 0, ySplit: 1, xSplit: 0});
+    await confirm(2);
+    room.edit(2, 8);
+    await waitFor(() => room.messages.length === 3);
+    assert.throws(merge, CanceledError);
+    await confirm(3, {sheets: {detail: {cells: {2: {2: {v: 8, t: 2}}}}}});
+
+    merge();
+    await confirm(4, {sheets: {detail: {merge_data: ranges}}});
+    assert.deepEqual(room.messages.map(m => m.intent.policy), ['rebase_cells', 'rebase_cells', 'rebase_cells', 'exact_base']);
+    assert.deepEqual(room.messages.map(m => m.intent.commands), [
         [{kind: 'set_format', sheet_id: 'detail', start_row: 2, start_column: 2, end_row: 2, end_column: 2, format: {font: {bold: true}}}],
         [{kind: 'set_freeze', sheet_id: 'detail', row_count: 1, column_count: 0}],
+        [{kind: 'set_number', sheet_id: 'detail', row: 3, column: 3, expected: {number: 5}, value: 8}],
         [{kind: 'merge_cells', sheet_id: 'detail', start_row: 1, start_column: 1, end_row: 1, end_column: 2}],
     ]);
-    assert.deepEqual(intents[0].commands, submitted[0]);
+    const detail = room.displayed().native.sheets.detail;
+    assert.equal(detail.cellData[2][2].v, 8);
+    assert.deepEqual(detail.mergeData, ranges);
 });
 
 /** A socket on the guarded room of `startRoomServer`'s process that never presents a credential. */

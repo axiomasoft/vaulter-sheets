@@ -8,6 +8,7 @@ use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Str;
 use stdClass;
+use Throwable;
 use Vaulter\Documents\Contracts\AtomicDocumentMutation;
 use Vaulter\Documents\Contracts\DocumentContent;
 use Vaulter\Documents\Contracts\LockedDocumentMutation;
@@ -44,7 +45,7 @@ final readonly class CommitWorkbookCommand
     /**
      * @return array<string, mixed>
      */
-    public function execute(DriveContext $context, string $node, WorkbookCommand $command): array
+    public function execute(DriveContext $context, string $node, WorkbookCommand $command, ?WorkbookCommitGuard $guard = null): array
     {
         if (!config()->boolean('vaulter-sheets.commands', true)) {
             throw new WorkbookProblem('unsupported_content', 422);
@@ -55,16 +56,14 @@ final readonly class CommitWorkbookCommand
         $replaySeconds = $this->intConfig('vaulter-sheets.replay_seconds', 86_400);
 
         /** @var array{0: string, 1: array<string, mixed>|null} $claimResult */
-        $claimResult = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($context, $command, $fingerprint, $token, $node, $leaseSeconds, $replaySeconds): array {
+        $claimResult = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($context, $command, $fingerprint, $token, $node, $leaseSeconds, $replaySeconds, $guard): array {
             $state = $locked->snapshot();
             $db = $locked->connection();
+            $guard?->assertConnection($db);
             $scope = $this->scope($context, $state->documentId, $command->id);
             $previous = $this->records($db)->where($scope)->lockForUpdate()->first();
             if ($previous instanceof stdClass) {
-                $prevFingerprint = is_string($previous->fingerprint ?? null) ? $previous->fingerprint : '';
-                if (!hash_equals($prevFingerprint, $fingerprint)) {
-                    throw new WorkbookProblem('idempotency_conflict', 409);
-                }
+                self::assertIdentity($previous, $fingerprint, $guard !== null);
                 $prevId = self::str($previous->id ?? null);
                 $prevLease = is_string($previous->lease_until ?? null) ? $previous->lease_until : null;
                 if (($previous->state ?? null) !== 'running') {
@@ -80,12 +79,15 @@ final readonly class CommitWorkbookCommand
 
                 return [$prevId, null];
             }
+            $command->assertExecutable();
             $this->assertWritable($state);
             $id = (string) Str::uuid7();
             $this->records($db)->insert($scope + [
-                'id' => $id, 'fingerprint' => $fingerprint, 'generation' => $command->generation,
+                'id' => $id, 'fingerprint' => self::storedFingerprint($fingerprint, $guard !== null), 'generation' => $command->generation,
                 'base_position' => $state->position, 'state' => 'running',
-                'intent' => CanonicalJson::encode((object) [
+                // Guarded retries must supply the command and fresh authority. Even older
+                // recovery workers cannot reconstruct a command from this marker alone.
+                'intent' => $guard !== null ? '{"guarded":true}' : CanonicalJson::encode((object) [
                     'node_id' => $node, 'command_id' => $command->id,
                     'policy' => $command->policy, 'expected_generation' => $command->generation,
                     'if_match' => $command->ifMatch, 'commands' => $command->commands,
@@ -107,6 +109,8 @@ final readonly class CommitWorkbookCommand
             $base = $this->documents->forContext($context)->content($node);
             $baseMarker = new WorkbookMarker($base->epoch, $base->stateVersion, $base->content->contentHash());
             try {
+                // A reclaimed lease may predate the current rules. Finalize any rejection under this worker's token.
+                $command->assertExecutable();
                 $this->assertBase($base->documentId, $node, $baseMarker, $command);
                 $workbook = $this->codec->snapshot($base->content);
                 if ($command->policy === 'revalidate_by_id') {
@@ -141,9 +145,9 @@ final readonly class CommitWorkbookCommand
             }
             $structural = array_values(array_unique($structural));
             try {
-                $result = $this->finalize($context, $node, $id, $token, $baseMarker, null, $prepared, $response, $receipt, $structural, $command, $applied);
-            } catch (WorkbookProblem $problem) {
-                if ($problem->problem === 'runtime_failed') {
+                $result = $this->finalize($context, $node, $id, $token, $baseMarker, null, $prepared, $response, $receipt, $structural, $command, $applied, $guard);
+            } catch (Throwable $problem) {
+                if ($guard !== null || ($problem instanceof WorkbookProblem && $problem->problem === 'runtime_failed')) {
                     $this->release($context, $node, $id, $token);
                 }
                 throw $problem;
@@ -159,20 +163,45 @@ final readonly class CommitWorkbookCommand
     /**
      * @return array<string, mixed>
      */
-    public function status(DriveContext $context, string $node, string $command): array
+    public function status(DriveContext $context, string $node, string $command, bool $guarded = false, ?string $fingerprint = null): array
     {
-        $snapshot = $this->documents->forContext($context)->content($node);
-        if ($snapshot->type !== SpreadsheetDocumentType::KEY) {
-            throw new WorkbookProblem('resource_unavailable', 404);
-        }
-        $db = $this->schema->dbConnection();
-        $row = $this->records($db)->where($this->scope($context, $snapshot->documentId, $command))->first();
-        // Documents::content enforces live view before the receipt lookup, which is scoped to the original actor.
-        if (!$row instanceof stdClass || (($row->state ?? null) !== 'committed' && !$this->access->canEdit($context, $node))) {
-            throw new WorkbookProblem('resource_unavailable', 404);
-        }
+        // Both the document's view check and any edit check must be as current as the receipt.
+        return $this->schema->dbConnection()->usingWritePdo(function (Connection $db) use ($context, $node, $command, $guarded, $fingerprint): array {
+            $snapshot = $this->documents->forContext($context)->content($node);
+            if ($snapshot->type !== SpreadsheetDocumentType::KEY) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            $row = $this->records($db)->where($this->scope($context, $snapshot->documentId, $command))->first();
+            if (!$row instanceof stdClass || (($row->state ?? null) !== 'committed' && !$this->access->canEdit($context, $node))) {
+                throw new WorkbookProblem('resource_unavailable', 404);
+            }
+            if ($guarded) {
+                self::assertIdentity($row, $fingerprint, true);
+            }
 
-        return $this->outcome($row, $db);
+            return $this->outcome($row, $db);
+        });
+    }
+
+    private static function storedFingerprint(string $fingerprint, bool $guarded): string
+    {
+        // Older workers check only this field before reclaiming a command through the ordinary path.
+        return $guarded ? hash('sha256', 'guarded:'.$fingerprint) : $fingerprint;
+    }
+
+    private static function assertIdentity(stdClass $row, ?string $fingerprint, bool $guarded): void
+    {
+        if ($fingerprint !== null && !hash_equals(self::str($row->fingerprint ?? null), self::storedFingerprint($fingerprint, $guarded))) {
+            throw new WorkbookProblem('idempotency_conflict', 409);
+        }
+        // Expiry removes the intent. The tombstone always returns 410.
+        if (($row->state ?? null) === 'expired') {
+            return;
+        }
+        $intent = is_string($row->intent ?? null) ? json_decode($row->intent, false, 256, JSON_THROW_ON_ERROR) : null;
+        if (($intent instanceof stdClass && property_exists($intent, 'guarded')) !== $guarded) {
+            throw new WorkbookProblem('idempotency_conflict', 409);
+        }
     }
 
     /**
@@ -192,12 +221,13 @@ final readonly class CommitWorkbookCommand
         array $structural,
         ?WorkbookCommand $command = null,
         ?WorkbookContent $applied = null,
+        ?WorkbookCommitGuard $guard = null,
     ): ?array {
         $replaySeconds = $this->intConfig('vaulter-sheets.replay_seconds', 86_400);
         $evidenceSeconds = $this->intConfig('vaulter-sheets.evidence_seconds', 86_400);
 
         /** @var array<string, mixed>|null $finalized */
-        $finalized = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($id, $token, $base, $problem, $content, $response, $receipt, $structural, $command, $applied, $replaySeconds, $evidenceSeconds): ?array {
+        $finalized = $this->mutations->run($context, $node, function (LockedDocumentMutation $locked) use ($id, $token, $base, $problem, $content, $response, $receipt, $structural, $command, $applied, $replaySeconds, $evidenceSeconds, $guard): ?array {
             $state = $locked->snapshot();
             $db = $locked->connection();
             $row = $this->records($db)->where('id', $id)->lockForUpdate()->first();
@@ -226,7 +256,8 @@ final readonly class CommitWorkbookCommand
                     }
                     $response->checks->formula_bindings = WorkbookFormulaBindings::capture($formula, $applied->value(), $response);
                 }
-                $next = $locked->replace($content, $state->position);
+                $problem = $guard?->check($db, $base);
+                $next = $problem === null ? $locked->replace($content, $state->position) : $state;
             } else {
                 $next = $state;
             }

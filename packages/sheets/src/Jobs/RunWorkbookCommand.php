@@ -42,7 +42,7 @@ final class RunWorkbookCommand implements ShouldBeUnique, ShouldQueue
             return;
         }
         $intent = StrictJson::decode($row->intent);
-        if (!$intent instanceof stdClass) {
+        if (!$intent instanceof stdClass || property_exists($intent, 'guarded')) {
             return;
         }
         $nodeId = is_string($intent->node_id ?? null) ? $intent->node_id : '';

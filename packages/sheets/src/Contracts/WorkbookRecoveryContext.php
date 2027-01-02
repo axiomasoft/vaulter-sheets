@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Vaulter\Sheets\Contracts;
 
 use Closure;
+use Packman\Attributes\Spi;
+use Packman\Attributes\SpiKind;
 use Vaulter\Drive\Operations\DriveContext;
 
+#[Spi(SpiKind::Implement)]
 interface WorkbookRecoveryContext
 {
     /**

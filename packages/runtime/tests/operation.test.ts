@@ -66,6 +66,21 @@ test('bounds the cells inserted on an unbound sheet before applying the row inse
     assert.throws(() => decodeRequest(input), {code: 'limit_exceeded'});
 });
 
+test('rejects a two-cell formula fill under a one-cell budget', async () => {
+    const input = request('scope-changed');
+    const [fill] = input.commands as JsonObject[];
+    fill.scope = 'fixed_members';
+    input.limits = {max_cells_per_command: 1};
+    const rejected = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.equal(rejected.ok ? null : rejected.error.code, 'limit_exceeded');
+    assert.throws(() => decodeRequest(input), {code: 'limit_exceeded'});
+
+    input.limits = {max_cells_per_command: 2};
+    const allowed = await processFrame(Buffer.from(JSON.stringify(input) + '\n'));
+    assert.ok(allowed.ok && allowed.operation === 'apply');
+    assert.deepEqual(allowed.checks.cells.map(cell => cell.a1), ['D2', 'D4']);
+});
+
 test('calculates the authoritative value and rejects a changed logical row set', async () => {
     const applied = await processFrame(Buffer.from(JSON.stringify(request('apply')) + '\n'));
     assert.equal(applied.ok, true, JSON.stringify(applied));

@@ -51,6 +51,18 @@ different cells from two users commit in either order (no structural commands). 
 (only for `fill_formula`) addresses table rows by logical ID and fails with `scope_changed` or
 `version_conflict` when those rows or their inputs changed.
 
+**Guarded commits.** Call `GuardedWorkbookOperations::commitGuarded()` with the caller's
+database connection and a guard that returns `true` to authorize. Sheets verifies connection
+identity and invokes the guard under the document lock after the base marker matches, just
+before replacement. Returning `false` or throwing a 4xx `WorkbookProblem` records a rejection
+for the replay window. Other exceptions roll back the attempt. Use
+`guardedStatus()` with `WorkbookCommand::fingerprint()` to attribute a receipt to the intended
+command. Guarded and ordinary commands cannot claim each other's IDs.
+
+The existing `sheets_commands.intent` JSON holds `{"guarded":true}` and any terminal rejection.
+No migration is required. Recovery skips these rows. To retry an interrupted command, the
+caller must supply the original command and a fresh guard.
+
 ## Storage
 
 Workbook snapshots are ordinary Vaulter documents: small snapshots are inline in the document
@@ -73,6 +85,13 @@ publishes the build only if its generation, position and content hash still matc
 Range reads use the index when it matches the current calculated position and no generation is
 pending. Otherwise they ask the runtime to calculate the range once the current workbook state
 is available.
+
+**Bulk catalogs.** `WorkbookCatalogReader::catalogMany()` takes an actor and up to 50 node IDs
+grouped by drive ID. It checks View in each drive before reading metadata and again before
+delivery. One query reads current markers, sheet names, table IDs and the displayed text
+at bound header coordinates. It skips inaccessible, missing and stale projections without
+fetching snapshots or starting the runtime. The projection outbox consumer handles document
+creation so a new workbook can appear after the relay runs, even before its first edit.
 
 ## XLSX/CSV exchange
 

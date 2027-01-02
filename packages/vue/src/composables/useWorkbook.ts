@@ -43,7 +43,7 @@ function setNativeCell(
   rowObj[colKey] = merged
 }
 
-const STRUCTURAL_KINDS = new Set<Command['kind']>([
+const EXACT_BASE_KINDS = new Set<Command['kind']>([
   'insert_row_before',
   'delete_row',
   'insert_column_before',
@@ -51,6 +51,7 @@ const STRUCTURAL_KINDS = new Set<Command['kind']>([
   'add_sheet',
   'rename_sheet',
   'delete_sheet',
+  'merge_cells',
   'define_table',
   'append_table_row',
   'sort_table',
@@ -208,7 +209,7 @@ export function useWorkbook(node: string, client: WorkbooksClient) {
     if (!base || pending.value || commands.length === 0 || commands.some(command => !base.commands.includes(command.kind))) {
       return Promise.resolve(undefined)
     }
-    const policy: WorkbookIntent['policy'] = requireExactBase || commands.some(command => STRUCTURAL_KINDS.has(command.kind))
+    const policy: WorkbookIntent['policy'] = requireExactBase || commands.some(command => EXACT_BASE_KINDS.has(command.kind))
       ? 'exact_base'
       : commands.every(command => command.kind === 'fill_formula')
         ? 'revalidate_by_id'

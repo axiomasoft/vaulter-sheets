@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Vaulter\Sheets\Data;
 
+use Packman\Attributes\Api;
+
+#[Api]
 final readonly class WorkbookMarker
 {
     public function __construct(

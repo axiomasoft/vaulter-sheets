@@ -52,6 +52,7 @@ $providers = [
 $officeMigrations = [];
 if (is_string($officeSource) && $officeSource !== '') {
     $loader->addPsr4('Vaulter\\Ai\\Core\\', $officeSource.'/packages/core/src');
+    $loader->addPsr4('Vaulter\\Ai\\Drive\\', $officeSource.'/packages/drive/src');
     $loader->addPsr4('Vaulter\\Ai\\Documents\\', $officeSource.'/packages/documents/src');
     array_push($providers, OfficeServiceProvider::class, DocumentsAiServiceProvider::class);
     $officeMigrations = [

@@ -67,6 +67,7 @@ final readonly class AppendWorkbookMutation
             if ($replay !== null) {
                 return ['replay' => $replay];
             }
+            $command->assertExecutable();
             if ($base !== $head) {
                 throw new RoomWriteConflict('base_moved');
             }

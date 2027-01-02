@@ -17,6 +17,7 @@ use Vaulter\Drive\Testing\Drive\DriveTestHelpers;
 use Vaulter\Drive\Testing\Http\V1;
 use Vaulter\Exceptions\Database\ConcurrentUpdateException;
 use Vaulter\Media\Contracts\Cas\BlobPins;
+use Vaulter\Media\Contracts\Cas\BlobStore;
 use Vaulter\Media\Contracts\Cas\ContentStore;
 use Vaulter\Media\Contracts\Cas\StagedObject;
 use Vaulter\Schema\SchemaHelpers;
@@ -549,7 +550,8 @@ it('resolves a competing registration that inserts after the first request check
     $table = $schema->table('sheets_exchange_jobs');
     $separateConnection = $connection->getDriverName() === 'pgsql';
     if ($separateConnection) {
-        config(['database.connections.sheets_competitor' => $connection->getConfig()]);
+        // Eloquent saves hydrated blobs on the connection named in the config.
+        config(['database.connections.sheets_competitor' => ['name' => 'sheets_competitor'] + $connection->getConfig()]);
     }
     $competingId = null;
     $interleaved = false;
@@ -872,6 +874,9 @@ it('enforces the configured capacity for simultaneous exports across workbooks',
 it('returns retryable contention if exchange admission cannot obtain a fresh database snapshot', function (Throwable $conflict): void {
     $url = createExchangeWorkbookUrl($this);
     $head = $this->getJson($url)->assertOk();
+    $blobs = Mockery::mock(BlobStore::class);
+    $blobs->shouldNotReceive('commitStaged');
+    app()->when(WorkbookExchange::class)->needs(BlobStore::class)->give(fn () => $blobs);
     DB::connection()->beforeExecuting(static function (string $sql) use ($conflict): void {
         if (str_contains($sql, 'sheets_exchange_admissions') && str_starts_with($sql, 'insert into')) {
             throw $conflict;
